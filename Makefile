@@ -8,7 +8,7 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
+KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
@@ -23,7 +23,7 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all check test test-host test-console test-faults run run-serial debug clean
+.PHONY: all check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(BUILD):
@@ -47,7 +47,7 @@ $(ISO): $(KERNEL) boot/grub/grub.cfg Makefile
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \
 		cp "$(KERNEL)" "$$stage/root/boot/kernel.elf"; \
-		case "$(GRUB_DEFAULT)" in console|compact|serial) ;; *) exit 2;; esac; \
+		case "$(GRUB_DEFAULT)" in console|compact|desktop|serial) ;; *) exit 2;; esac; \
 		sed 's/@GRUB_DEFAULT@/$(GRUB_DEFAULT)/' boot/grub/grub.cfg > "$$stage/root/boot/grub/grub.cfg"; \
 		LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600 $(GRUB_MKRESCUE) \
 			-d "$(GRUB_PLATFORM)" -o "$$stage/boot.iso" "$$stage/root" \
@@ -68,6 +68,8 @@ $(BUILD)/host-tests: kernel/host_tests.rs $(KERNEL_INPUTS) rust-toolchain.toml M
 test-host: $(BUILD)/host-tests
 	"$<"
 
+# The desktop check runs here too, so CI, which runs test-console,
+# covers the desktop without a workflow change.
 test-console: $(ISO) test-host
 	$(MAKE) BUILD="$(BUILD)/compact" GRUB_DEFAULT=compact all
 	$(MAKE) BUILD="$(BUILD)/recovery" GRUB_DEFAULT=serial all
@@ -77,6 +79,7 @@ test-console: $(ISO) test-host
 		--resolution 800x600x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens-recovery" --iso "$(BUILD)/recovery/syllaslopos.iso" \
 		--qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+	$(MAKE) test-desktop
 
 # Each fatal fault halts the guest, so every kind gets its own boot. The
 # recovery ISO checks the COM1 report; the default ISO checks the crash screen.
@@ -90,11 +93,21 @@ test-faults: $(ISO)
 	$(PYTHON) tools/console-check.py --output "$(BUILD)/faults/screen" --iso "$(ISO)" \
 		--resolution 1024x768x32 --fault null --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 
+# The desktop image boots the `desktop` GRUB entry. The check drives the real
+# PS/2 keyboard and mouse and COM1 and captures the scanout.
+test-desktop:
+	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop all
+	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+		--desktop --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio
 
 run-serial: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)
+
+run-desktop:
+	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop run
 
 debug: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS) -S -gdb tcp:127.0.0.1:1234

@@ -13,6 +13,9 @@ import tty
 TIMEOUT = 15
 ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
 BACKDROP = bytes((12, 13, 17))
+# QEMU queues only a few PS/2 packets and keeps any remainder for the next
+# input event, so pointer motion is sent in steps one packet can carry.
+MOUSE_STEP = 100
 
 
 def read_available(fd, deadline):
@@ -84,6 +87,30 @@ class Guest:
         if message:
             raise RuntimeError(message)
         time.sleep(delay)
+
+    def mouse(self, dx, dy):
+        """Move the PS/2 mouse by (dx, dy) screen pixels."""
+        while dx or dy:
+            step_x = max(-MOUSE_STEP, min(MOUSE_STEP, dx))
+            step_y = max(-MOUSE_STEP, min(MOUSE_STEP, dy))
+            self.qmp("input-send-event", events=[
+                {"type": "rel", "data": {"axis": "x", "value": step_x}},
+                {"type": "rel", "data": {"axis": "y", "value": step_y}},
+            ])
+            dx -= step_x
+            dy -= step_y
+            time.sleep(0.05)
+        time.sleep(0.1)
+
+    def button(self, down):
+        self.qmp("input-send-event", events=[
+            {"type": "btn", "data": {"down": down, "button": "left"}},
+        ])
+        time.sleep(0.1)
+
+    def click(self):
+        self.button(True)
+        self.button(False)
 
     def serial(self, text):
         os.write(self.port, text)
@@ -244,6 +271,79 @@ def recovery(guest):
         guest.wait_for(marker, start)
 
 
+def desktop(guest, resolution):
+    """Drive the desktop with the real PS/2 keyboard and mouse and COM1.
+
+    Pointer targets follow the 1024x768 layout: the launcher button at
+    (6, 4, 104, 22), menu entries 24 px apart from y 34, and windows
+    cascading from (32, 50) in 36 x 30 steps.
+    """
+    guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0)
+    home = guest.screen("desktop")
+    pixels = home.split(b"\n", 3)[3]
+    console_fraction = pixels.count(BACKDROP) * 3 / len(pixels)
+    assert console_fraction < 0.05, f"the console backdrop covers {console_fraction:.3%}"
+
+    # COM1 still drives the Terminal and mirrors its output.
+    start = len(guest.serial_log)
+    guest.serial(b"echo desk\r")
+    guest.wait_for(b"\r\ndesk\r\n", start)
+
+    # PS/2 keys reach the focused window.
+    start = len(guest.serial_log)
+    guest.ps2("echo typed\n")
+    guest.wait_for(b"\r\ntyped\r\n", start)
+    assert home != guest.screen("terminal"), "the Terminal window did not redraw"
+
+    # Ctrl+Esc opens the launcher and the keyboard picks System Monitor.
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    guest.screen("launcher")
+    guest.key("down")
+    start = len(guest.serial_log)
+    guest.key("ret")
+    guest.wait_for(b"SLC DESKTOP open monitor", start)
+    guest.screen("monitor")
+
+    # Alt+Tab brings the Terminal forward again.
+    start = len(guest.serial_log)
+    guest.key("alt-tab")
+    guest.wait_for(b"SLC DESKTOP focus terminal", start)
+
+    # Park the pointer in the top-left corner, then click the launcher
+    # and its About entry.
+    guest.mouse(-700, -700)
+    guest.mouse(20, 12)
+    start = len(guest.serial_log)
+    guest.click()
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    guest.mouse(40, 82)
+    start = len(guest.serial_log)
+    guest.click()
+    guest.wait_for(b"SLC DESKTOP open about", start)
+    about = guest.screen("about")
+
+    # Drag About by its title bar from (160, 118) to (280, 198), which
+    # moves its frame from (104, 110) to (224, 190).
+    guest.mouse(100, 24)
+    guest.button(True)
+    guest.mouse(120, 80)
+    guest.button(False)
+    assert about != guest.screen("dragged"), "dragging did not move the window"
+
+    # Its close box is now at (230, 195, 14, 14).
+    guest.mouse(-43, 4)
+    start = len(guest.serial_log)
+    guest.click()
+    guest.wait_for(b"SLC DESKTOP close about", start)
+    guest.screen("closed")
+
+    start = len(guest.serial_log)
+    guest.serial(b"echo after\r")
+    guest.wait_for(b"\r\nafter\r\n", start)
+
+
 # Serial lines each fatal fault must produce, in order.
 FAULTS = {
     "null": [b"CPU EXCEPTION #PF page fault (vector 14)", b"null pointer guard"],
@@ -283,6 +383,7 @@ def main():
     parser.add_argument("--iso", required=True, type=Path)
     parser.add_argument("--resolution")
     parser.add_argument("--fault", choices=sorted(FAULTS))
+    parser.add_argument("--desktop", action="store_true", help="drive the windowed desktop")
     parser.add_argument("--qemu", nargs=argparse.REMAINDER, required=True)
     options = parser.parse_args()
     folder = options.output.resolve()
@@ -300,6 +401,10 @@ def main():
         if options.fault:
             fault(guest, options.fault, options.resolution)
             print(f"PASS: fault {options.fault} reported" + (f" on VGA {options.resolution}" if options.resolution else " on COM1"))
+        elif options.desktop:
+            resolution = options.resolution or "1024x768x32"
+            desktop(guest, resolution)
+            print(f"PASS: desktop pointer, windows and dock at {resolution}")
         elif options.resolution:
             graphical(guest, options.resolution)
             print(f"PASS: PS/2 and VGA {options.resolution}")

@@ -2,7 +2,8 @@
 
 An independent x86-64 hobby OS, successor to Slopix. Syllaslop Console
 (`slc`) opens at boot. It provides a graphical command prompt, searchable
-help, command history, and views of the running system.
+help, command history, and views of the running system. The Syllaslop
+Desktop boot entry starts a windowed desktop in the spirit of Syllable.
 
 ## Build and run
 
@@ -25,10 +26,12 @@ xorriso qemu-system-x86-core qemu-ui-gtk python3` and use the GRUB tool names
 | --- | --- |
 | `make` | Builds `build/kernel.elf` and `build/syllaslopos.iso` |
 | `make run` | Opens the VGA console and mirrors command results through COM1 |
+| `make run-desktop` | Boots the windowed desktop |
 | `make run-serial` | Boots headlessly with COM1 on stdio |
 | `make test` | Checks the ELF and original serial boot marker in QEMU |
 | `make test-faults` | Boots once per fatal fault kind and checks the COM1 report and the crash screen |
-| `make test-console` | Runs host tests, drives PS/2 and COM1 in the guest and captures VGA screenshots |
+| `make test-console` | Runs host tests, drives PS/2 and COM1 in the guest, checks the desktop and captures VGA screenshots |
+| `make test-desktop` | Drives the desktop with the PS/2 keyboard and mouse and captures screenshots |
 | `make debug` | Pauses QEMU for GDB on `127.0.0.1:1234` |
 
 A separate image configured for text-mode recovery can be built and run with
@@ -49,6 +52,14 @@ Try `calc (0xff & 15) * 4`, `base 4096`, `memmap`, and `sysinfo`.
 the crash report (and halts the machine).
 `keys` lists shortcuts. See [the console guide](docs/CONSOLE.md) for the
 controls and [CLI research](docs/CLI-RESEARCH.md) for the design choices.
+
+## Use the desktop
+
+The Dock along the top holds the launcher, a button per open window and a
+clock. Click the launcher or press Ctrl+Esc to open Terminal, System
+Monitor or About. Drag windows by their title bars, close them with the
+box on the left, and switch with Alt+Tab. The Terminal is the full console.
+See [the desktop guide](docs/DESKTOP.md).
 
 The kernel source is MIT-licensed. The ISO incorporates GRUB under its
 upstream licensing. The bundled glyph outlines are derived from DejaVu Sans Mono.
