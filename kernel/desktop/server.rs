@@ -273,8 +273,10 @@ impl Server {
         fx
     }
 
+    /// A clock reading. `None` means the RTC was mid-update, so the Dock
+    /// keeps showing the last time it read.
     pub fn tick(&mut self, time: Option<Time>) {
-        if time != self.clock {
+        if time.is_some() && time != self.clock {
             self.clock = time;
             self.damage.add(dock::clock(self.screen));
         }
@@ -383,6 +385,7 @@ impl Server {
         fx.notice = Some(Notice::Opened(program));
     }
 
+    /// Bring `program` to the top. Only a real change of focus is reported.
     fn raise(&mut self, program: Program, fx: &mut Effects) {
         let Some(index) = self.index(program) else {
             return;
@@ -396,8 +399,8 @@ impl Server {
             self.damage.add(window.frame);
             self.damage.add(previous);
             self.damage_dock();
+            fx.notice = Some(Notice::Focused(program));
         }
-        fx.notice = Some(Notice::Focused(program));
     }
 
     fn close(&mut self, program: Program, fx: &mut Effects) {
@@ -596,6 +599,8 @@ mod tests {
         assert_eq!(desk.focused(), Some(Program::Monitor));
         let again = desk.open(Program::Terminal, &services);
         assert_eq!(again.notice, Some(Notice::Focused(Program::Terminal)));
+        // Raising the window that already has focus reports nothing.
+        assert_eq!(desk.open(Program::Terminal, &services).notice, None);
         assert_eq!(desk.windows().len(), 2);
         let next = desk.key(Key::NextWindow, &services);
         assert_eq!(next.notice, Some(Notice::Focused(Program::Monitor)));
@@ -678,6 +683,14 @@ mod tests {
         let closed = desk.motion(moved(0, 0, true), &services);
         assert_eq!(closed.notice, Some(Notice::Closed(Program::About)));
         assert!(desk.windows().is_empty());
+    }
+
+    #[test]
+    fn a_skipped_clock_reading_keeps_the_last_time() {
+        let mut desk = Server::new(SCREEN, true);
+        desk.tick(None);
+        assert!(!desk.has_damage());
+        assert_eq!(desk.clock, None);
     }
 
     #[test]
