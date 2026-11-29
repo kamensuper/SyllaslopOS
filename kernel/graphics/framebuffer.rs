@@ -123,9 +123,13 @@ impl Framebuffer {
     }
 
     /// Draw monospaced text. Each glyph is rasterized from its outline at
-    /// the requested scale, so enlarged text keeps smooth edges.
+    /// the requested scale, so enlarged text keeps smooth edges. A zero
+    /// scale draws nothing.
     pub fn text(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, ink: Ink) {
-        let scale = scale.clamp(1, MAX_SCALE);
+        if scale == 0 {
+            return;
+        }
+        let scale = scale.min(MAX_SCALE);
         let (w, h) = (font.w * scale, font.h * scale);
         let bytes = (w * h) as usize;
         let mut glyph = [0u8; MAX_GLYPH_BYTES];
@@ -394,5 +398,29 @@ mod tests {
         let inked = |x: usize, y: usize| storage[y * 64 + x] != 0;
         assert!((0..18).any(|y| (0..18).any(|x| inked(x, y))));
         assert!((0..40).all(|y| (18..64).all(|x| !inked(x, y))));
+    }
+
+    #[test]
+    fn zero_scale_draws_nothing() {
+        let mut storage = [0x5a5a_5a5au32; 64 * 40];
+        let mut fb = Framebuffer {
+            base: storage.as_mut_ptr().cast(),
+            video: Video {
+                width: 64,
+                height: 40,
+                pitch: 64 * 4,
+                ..video()
+            },
+            writes: 0,
+            caching: Caching::Uncached,
+            glyphs: None,
+        };
+        let ink = Ink {
+            fore: Color(255, 255, 255),
+            back: Color(0, 0, 0),
+        };
+        fb.text(Rect::new(0, 0, 64, 40), b"MMMM", &BODY, 0, ink);
+        assert_eq!(fb.bytes_written(), 0);
+        assert!(storage.iter().all(|&pixel| pixel == 0x5a5a_5a5a));
     }
 }
