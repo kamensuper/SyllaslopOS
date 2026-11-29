@@ -14,6 +14,9 @@ QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
 PYTHON ?= python3
 FAULTS := null ud de gp stack
+# Passes output through; under GitHub Actions a failure also becomes
+# check-run annotations carrying the errors.
+ANNOTATE = $(PYTHON) tools/ci-annotate.py
 
 ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
@@ -33,7 +36,7 @@ $(BUILD)/boot.o: arch/x86_64/boot.S Makefile | $(BUILD)
 	$(AS) --64 -o $@ $<
 
 $(BUILD)/libkernel.a: kernel/main.rs $(KERNEL_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
-	$(RUSTC) --edition=2021 --crate-name syllaslopos --crate-type staticlib \
+	$(ANNOTATE) --title kernel-build -- $(RUSTC) --edition=2021 --crate-name syllaslopos --crate-type staticlib \
 		--target x86_64-unknown-none -C code-model=kernel -C relocation-model=static \
 		-C opt-level=2 -C panic=abort -C codegen-units=1 -o $@ $<
 
@@ -63,21 +66,21 @@ test: check $(ISO)
 	$(PYTHON) tools/boot-check.py "$(BUILD)/boot.log" -- $(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)
 
 $(BUILD)/host-tests: kernel/host_tests.rs $(KERNEL_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
-	$(RUSTC) --edition=2021 --test -o $@ $<
+	$(ANNOTATE) --title host-tests-build -- $(RUSTC) --edition=2021 --test -o $@ $<
 
 test-host: $(BUILD)/host-tests
-	"$<"
+	$(ANNOTATE) --title host-tests -- "$<"
 
 # The desktop check runs here too, so CI, which runs test-console,
 # covers the desktop without a workflow change.
 test-console: $(ISO) test-host
 	$(MAKE) BUILD="$(BUILD)/compact" GRUB_DEFAULT=compact all
 	$(MAKE) BUILD="$(BUILD)/recovery" GRUB_DEFAULT=serial all
-	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens" --iso "$(ISO)" \
+	$(ANNOTATE) --title console-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens" --iso "$(ISO)" \
 		--resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
-	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens-compact" --iso "$(BUILD)/compact/syllaslopos.iso" \
+	$(ANNOTATE) --title console-check-compact -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-compact" --iso "$(BUILD)/compact/syllaslopos.iso" \
 		--resolution 800x600x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
-	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens-recovery" --iso "$(BUILD)/recovery/syllaslopos.iso" \
+	$(ANNOTATE) --title recovery-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-recovery" --iso "$(BUILD)/recovery/syllaslopos.iso" \
 		--qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 	$(MAKE) test-desktop
 
@@ -97,7 +100,7 @@ test-faults: $(ISO)
 # PS/2 keyboard and mouse and COM1 and captures the scanout.
 test-desktop:
 	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop all
-	$(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+	$(ANNOTATE) --title desktop-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
 		--desktop --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 
 run: $(ISO)

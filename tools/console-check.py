@@ -1,14 +1,17 @@
 """Drive the guest through PS/2 and COM1 and capture its VGA scanout via QMP."""
 import argparse
+import base64
 import json
 import os
 from pathlib import Path
 import re
 import select
 import shlex
+import struct
 import subprocess
 import time
 import tty
+import zlib
 
 TIMEOUT = 15
 ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
@@ -16,6 +19,46 @@ BACKDROP = bytes((12, 13, 17))
 # QEMU queues only a few PS/2 packets and keeps any remainder for the next
 # input event, so pointer motion is sent in steps one packet can carry.
 MOUSE_STEP = 100
+# Screenshots named in this file are also published as check-run notices
+# (base64 PNG in parts) when the tests run under GitHub Actions.
+PUBLISH = Path(__file__).with_name("ci-screens.txt")
+PUBLISH_CHUNK = 60000
+
+
+def png(ppm):
+    """Encode a binary PPM as an RGB PNG using only the standard library."""
+    _, size, _, pixels = ppm.split(b"\n", 3)
+    width, height = map(int, size.split())
+    stride = width * 3
+    raw = bytearray()
+    previous = bytes(stride)
+    cost = lambda data: sum(v if v < 128 else 256 - v for v in data)
+    for y in range(height):
+        row = pixels[y * stride:(y + 1) * stride]
+        sub = bytes((row[i] - (row[i - 3] if i >= 3 else 0)) & 255 for i in range(stride))
+        up = bytes((a - b) & 255 for a, b in zip(row, previous))
+        kind, data = min(((1, sub), (2, up)), key=lambda item: cost(item[1]))
+        raw.append(kind)
+        raw += data
+        previous = row
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def publish(name, ppm):
+    if os.environ.get("GITHUB_ACTIONS") != "true" or not PUBLISH.exists():
+        return
+    if name not in PUBLISH.read_text().split():
+        return
+    text = base64.b64encode(png(ppm)).decode()
+    parts = [text[i:i + PUBLISH_CHUNK] for i in range(0, len(text), PUBLISH_CHUNK)]
+    for number, part in enumerate(parts, 1):
+        print(f"::notice title=shot {name} {number}/{len(parts)}::{part}", flush=True)
 
 
 def read_available(fd, deadline):
@@ -120,6 +163,7 @@ class Guest:
         self.qmp("screendump", filename=str(path), format="ppm")
         data = path.read_bytes()
         assert data.startswith(b"P6\n") and len(data) > 640 * 480 * 3, path
+        publish(name, data)
         return data
 
     def close(self):
@@ -275,8 +319,8 @@ def desktop(guest, resolution):
     """Drive the desktop with the real PS/2 keyboard and mouse and COM1.
 
     Pointer targets follow the 1024x768 layout: the launcher button at
-    (6, 4, 104, 22), menu entries 24 px apart from y 34, and windows
-    cascading from (32, 50) in 36 x 30 steps.
+    (4, 4, 116, 26), launcher entries 24 px apart from y 36 starting at
+    x 32, and About centred in the area below the Dock at (302, 256).
     """
     guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0)
     home = guest.screen("desktop")
@@ -312,32 +356,69 @@ def desktop(guest, resolution):
     guest.wait_for(b"SLC DESKTOP focus terminal", start)
 
     # Park the pointer in the top-left corner, then click the launcher
-    # and its About entry.
-    guest.mouse(-700, -700)
-    guest.mouse(20, 12)
+    # and its About entry, the sixth.
+    guest.mouse(-1100, -800)
+    guest.mouse(20, 14)
     start = len(guest.serial_log)
     guest.click()
     guest.wait_for(b"SLC DESKTOP menu open", start)
-    guest.mouse(40, 82)
+    guest.mouse(40, 156)
     start = len(guest.serial_log)
     guest.click()
     guest.wait_for(b"SLC DESKTOP open about", start)
     about = guest.screen("about")
 
-    # Drag About by its title bar from (160, 118) to (280, 198), which
-    # moves its frame from (104, 110) to (224, 190).
-    guest.mouse(100, 24)
+    # Drag About by its title bar from (450, 270) to (570, 350), which
+    # moves its frame from (302, 256) to (422, 336).
+    guest.mouse(390, 100)
     guest.button(True)
     guest.mouse(120, 80)
     guest.button(False)
     assert about != guest.screen("dragged"), "dragging did not move the window"
 
-    # Its close box is now at (230, 195, 14, 14).
-    guest.mouse(-43, 4)
+    # The zoom button at the right end of the title bar fills the area
+    # below the Dock, and pressed again restores the frame.
+    guest.mouse(257, 0)
+    start = len(guest.serial_log)
+    guest.click()
+    guest.wait_for(b"SLC DESKTOP zoom about", start)
+    guest.screen("zoomed")
+    guest.mouse(182, -301)
+    start = len(guest.serial_log)
+    guest.click()
+    guest.wait_for(b"SLC DESKTOP zoom about", start)
+
+    # Its close box is at (429, 343, 16, 16).
+    guest.mouse(-573, 301)
     start = len(guest.serial_log)
     guest.click()
     guest.wait_for(b"SLC DESKTOP close about", start)
     guest.screen("closed")
+
+    # Open the accessories from the launcher and use the Calculator.
+    for downs, name in [(2, b"calculator"), (3, b"clock"), (4, b"appearance")]:
+        start = len(guest.serial_log)
+        guest.key("ctrl-esc")
+        guest.wait_for(b"SLC DESKTOP menu open", start)
+        for _ in range(downs):
+            guest.key("down")
+        start = len(guest.serial_log)
+        guest.key("ret")
+        guest.wait_for(b"SLC DESKTOP open " + name, start)
+        if name == b"calculator":
+            guest.ps2("6")
+            guest.key("shift-8")
+            guest.ps2("7\n")
+    time.sleep(0.3)
+    guest.screen("showcase")
+
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    guest.screen("menu")
+    start = len(guest.serial_log)
+    guest.key("esc")
+    guest.wait_for(b"SLC DESKTOP menu closed", start)
 
     start = len(guest.serial_log)
     guest.serial(b"echo after\r")
