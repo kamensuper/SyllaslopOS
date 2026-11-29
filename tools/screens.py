@@ -9,11 +9,13 @@ best effort and never fails a test.
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import urllib.request
 import zlib
 
 PUBLISH = Path(__file__).with_name("ci-screens.txt")
+AGENT = "Mozilla/5.0 (syllaslopos-ci)"
 
 
 def png(ppm):
@@ -53,15 +55,9 @@ def post(url, field, name, data, extra=()):
     request = urllib.request.Request(
         url, data=bytes(body), method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                 "User-Agent": "Mozilla/5.0 (syllaslopos-ci)", "Accept": "*/*"})
+                 "User-Agent": AGENT, "Accept": "*/*"})
     with urllib.request.urlopen(request, timeout=40) as response:
         return response.read().decode().strip()
-
-
-def tmpfiles(name, data):
-    reply = json.loads(post("https://tmpfiles.org/api/v1/upload", "file", name, data))
-    # The page link becomes the direct download link with /dl/.
-    return reply["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
 
 
 def uguu(name, data):
@@ -69,12 +65,23 @@ def uguu(name, data):
     return reply["files"][0]["url"]
 
 
+def tmpfiles(name, data):
+    reply = json.loads(post("https://tmpfiles.org/api/v1/upload", "file", name, data))
+    page = reply["data"]["url"]
+    request = urllib.request.Request(page, headers={"User-Agent": AGENT})
+    with urllib.request.urlopen(request, timeout=40) as response:
+        html = response.read().decode("utf-8", "replace")
+    # The download page links the file under /dl/ with a token.
+    found = re.search(r'href="(https://tmpfiles\.org/dl/[^"]+)"', html)
+    return found.group(1) if found else page
+
+
 def catbox(name, data):
     return post("https://catbox.moe/user/api.php", "fileToUpload", name, data,
                 extra=(("reqtype", "fileupload"),))
 
 
-HOSTS = (tmpfiles, uguu, catbox)
+HOSTS = (uguu, tmpfiles, catbox)
 
 
 def publish(name, ppm):
