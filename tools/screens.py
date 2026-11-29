@@ -1,10 +1,10 @@
 """Publish QEMU screenshots from CI.
 
-Under GitHub Actions, the screenshots named in ci-screens.txt are encoded
-as PNG, uploaded to a temporary image host, and their links are reported
-as check-run notices, so a change to the desktop can be seen from the pull
-request. Locally, and for unlisted names, nothing happens. Publishing is
-best effort and never fails a test.
+On pull-request runs under GitHub Actions, the screenshots named in
+ci-screens.txt are encoded as PNG, uploaded to a temporary image host, and
+their links are reported as check-run notices, so a change to the desktop
+can be seen from the pull request. Locally, on other runs and for unlisted
+names, nothing happens. Publishing is best effort and never fails a test.
 """
 import json
 import os
@@ -87,7 +87,7 @@ HOSTS = (uguu, tmpfiles, catbox)
 def publish(name, ppm):
     """Upload the screenshot `name` if ci-screens.txt lists it, and report
     the link as a check-run notice."""
-    if os.environ.get("GITHUB_ACTIONS") != "true" or not PUBLISH.exists():
+    if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or not PUBLISH.exists():
         return
     if name not in PUBLISH.read_text().split():
         return

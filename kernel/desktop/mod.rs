@@ -43,6 +43,15 @@ pub fn run(
     let mut services = Services::collect(boot, Some(video), true);
     let mut desk = Server::new(frame.bounds(), pointer);
     desk.open(Program::Terminal, &services);
+    let terminal = desk.terminal_mut();
+    terminal.log(
+        Tone::Accent,
+        format_args!("Syllaslop Desktop with slc {}", console::VERSION),
+    );
+    terminal.log(
+        Tone::Muted,
+        format_args!("Type help for commands. Ctrl+Esc opens the launcher."),
+    );
     desk.tick(rtc::now());
     desk.invalidate();
     desk.repaint(&mut frame);

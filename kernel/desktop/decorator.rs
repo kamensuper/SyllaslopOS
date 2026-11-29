@@ -147,7 +147,7 @@ impl Decorator for Classic {
             &SMALL,
             ink,
             shadow,
-            true,
+            false,
             &back,
         );
     }

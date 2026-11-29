@@ -148,7 +148,7 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
                 &SMALL,
                 INK,
                 None,
-                focused,
+                false,
                 &back,
             );
         }
