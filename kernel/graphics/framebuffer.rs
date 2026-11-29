@@ -122,11 +122,38 @@ impl Framebuffer {
         }
     }
 
+    /// Write one pixel. Points outside the display are ignored.
+    pub fn pixel(&mut self, x: u32, y: u32, color: Color) {
+        if self.bounds().contains(x, y) {
+            let value = packed(color, self.video.channels);
+            self.store(x, y, value);
+        }
+    }
+
     /// Draw monospaced text. Each glyph is rasterized from its outline at
     /// the requested scale, so enlarged text keeps smooth edges. A zero
     /// scale draws nothing.
     pub fn text(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, ink: Ink) {
+        self.text_clipped(rect, rect, text, font, scale, ink);
+    }
+
+    /// Lay text out from the top-left of `rect`, clipped to `rect`, and
+    /// write only pixels that are also inside `clip`. A partial repaint uses
+    /// this so it cannot overdraw what lies outside its damage.
+    pub fn text_clipped(
+        &mut self,
+        rect: Rect,
+        clip: Rect,
+        text: &[u8],
+        font: &Font,
+        scale: u32,
+        ink: Ink,
+    ) {
         if scale == 0 {
+            return;
+        }
+        let clip = rect.intersect(clip);
+        if clip.is_empty() {
             return;
         }
         let scale = scale.min(MAX_SCALE);
@@ -135,6 +162,10 @@ impl Framebuffer {
         let mut glyph = [0u8; MAX_GLYPH_BYTES];
         for (index, &byte) in text.iter().take((rect.w / w) as usize).enumerate() {
             if byte == b' ' {
+                continue;
+            }
+            let at = (rect.x + index as u32 * w, rect.y);
+            if !Rect::new(at.0, at.1, w, h).intersects(clip) {
                 continue;
             }
             let code = if (32..=126).contains(&byte) {
@@ -146,13 +177,7 @@ impl Framebuffer {
                 Some(atlas) => glyph[..bytes].copy_from_slice(atlas.glyph(font, scale, code)),
                 None => render(font, scale, code, &mut glyph[..bytes]),
             }
-            self.mask(
-                (rect.x + index as u32 * w, rect.y),
-                (w, h),
-                &glyph[..bytes],
-                ink,
-                rect,
-            );
+            self.mask(at, (w, h), &glyph[..bytes], ink, clip);
         }
     }
 
@@ -323,6 +348,21 @@ mod tests {
         }
     }
 
+    fn canvas(storage: &mut [u32], width: u32, height: u32) -> Framebuffer {
+        Framebuffer {
+            base: storage.as_mut_ptr().cast(),
+            video: Video {
+                width,
+                height,
+                pitch: width * 4,
+                ..video()
+            },
+            writes: 0,
+            caching: Caching::Uncached,
+            glyphs: None,
+        }
+    }
+
     #[test]
     fn validates_pitch_and_channel_overlaps() {
         let mut fb = video();
@@ -378,18 +418,7 @@ mod tests {
     #[test]
     fn text_is_clipped_to_its_rectangle() {
         let mut storage = [0u32; 64 * 40];
-        let mut fb = Framebuffer {
-            base: storage.as_mut_ptr().cast(),
-            video: Video {
-                width: 64,
-                height: 40,
-                pitch: 64 * 4,
-                ..video()
-            },
-            writes: 0,
-            caching: Caching::Uncached,
-            glyphs: None,
-        };
+        let mut fb = canvas(&mut storage, 64, 40);
         let ink = Ink {
             fore: Color(255, 255, 255),
             back: Color(0, 0, 0),
@@ -401,20 +430,37 @@ mod tests {
     }
 
     #[test]
+    fn clipped_text_keeps_its_layout_and_respects_the_damage() {
+        let ink = Ink {
+            fore: Color(255, 255, 255),
+            back: Color(0, 0, 0),
+        };
+        let mut full = [0u32; 64 * 40];
+        canvas(&mut full, 64, 40).text(Rect::new(0, 0, 64, 18), b"MMMMMMM", &BODY, 1, ink);
+        let mut part = [0u32; 64 * 40];
+        let damage = Rect::new(20, 4, 20, 8);
+        canvas(&mut part, 64, 40).text_clipped(
+            Rect::new(0, 0, 64, 18),
+            damage,
+            b"MMMMMMM",
+            &BODY,
+            1,
+            ink,
+        );
+        for y in 0..40u32 {
+            for x in 0..64u32 {
+                let index = (y * 64 + x) as usize;
+                let expected = if damage.contains(x, y) { full[index] } else { 0 };
+                assert_eq!(part[index], expected, "pixel {x},{y}");
+            }
+        }
+        assert!(part.iter().any(|&pixel| pixel != 0));
+    }
+
+    #[test]
     fn zero_scale_draws_nothing() {
         let mut storage = [0x5a5a_5a5au32; 64 * 40];
-        let mut fb = Framebuffer {
-            base: storage.as_mut_ptr().cast(),
-            video: Video {
-                width: 64,
-                height: 40,
-                pitch: 64 * 4,
-                ..video()
-            },
-            writes: 0,
-            caching: Caching::Uncached,
-            glyphs: None,
-        };
+        let mut fb = canvas(&mut storage, 64, 40);
         let ink = Ink {
             fore: Color(255, 255, 255),
             back: Color(0, 0, 0),
@@ -422,5 +468,16 @@ mod tests {
         fb.text(Rect::new(0, 0, 64, 40), b"MMMM", &BODY, 0, ink);
         assert_eq!(fb.bytes_written(), 0);
         assert!(storage.iter().all(|&pixel| pixel == 0x5a5a_5a5a));
+    }
+
+    #[test]
+    fn pixels_outside_the_display_are_ignored() {
+        let mut storage = [0u32; 4 * 4];
+        let mut fb = canvas(&mut storage, 4, 4);
+        fb.pixel(3, 3, Color(1, 2, 3));
+        fb.pixel(4, 0, Color(1, 2, 3));
+        fb.pixel(0, 4, Color(1, 2, 3));
+        assert_eq!(fb.bytes_written(), 4);
+        assert_eq!(storage[15], 0x010203);
     }
 }

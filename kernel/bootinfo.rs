@@ -108,9 +108,19 @@ impl<'a> BootInfo<'a> {
             .then_some(text)
     }
 
-    pub fn serial_only(&self) -> bool {
+    /// Whether the kernel command line carries the word `name`.
+    fn flag(&self, name: &str) -> bool {
         self.text(1)
-            .is_some_and(|cmdline| cmdline.split_ascii_whitespace().any(|s| s == "serial"))
+            .is_some_and(|cmdline| cmdline.split_ascii_whitespace().any(|s| s == name))
+    }
+
+    pub fn serial_only(&self) -> bool {
+        self.flag("serial")
+    }
+
+    /// The `desktop` argument starts the windowed desktop instead of SLC.
+    pub fn desktop(&self) -> bool {
+        self.flag("desktop")
     }
 
     pub fn video(&self) -> Option<Video> {
@@ -211,12 +221,30 @@ mod tests {
         bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
         let boot = BootInfo::parse(0x1000, &bytes).unwrap();
         assert!(boot.serial_only());
+        assert!(!boot.desktop());
         assert_eq!(boot.address(), 0x1000);
         bytes[12] = 7;
         assert!(BootInfo::parse(0x1000, &bytes).is_none());
         bytes[12] = 15;
         bytes[28] = 16;
         assert!(BootInfo::parse(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn the_desktop_argument_is_a_whole_word() {
+        let boot_with = |cmdline: &[u8; 8]| {
+            let mut bytes = [0u8; 32];
+            bytes[0..4].copy_from_slice(&32u32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[12..16].copy_from_slice(&16u32.to_le_bytes());
+            bytes[16..24].copy_from_slice(cmdline);
+            bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
+            BootInfo::parse(0x1000, &bytes).map(|boot| (boot.desktop(), boot.serial_only()))
+        };
+        assert_eq!(boot_with(b"desktop\0"), Some((true, false)));
+        assert_eq!(boot_with(b"desktops"), None);
+        assert_eq!(boot_with(b"xdesktop"), None);
+        assert_eq!(boot_with(b"desk top"), Some((false, false)));
     }
 
     #[test]

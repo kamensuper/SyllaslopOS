@@ -24,15 +24,46 @@ pub enum Key {
     EraseToEnd,
     WordLeft,
     WordRight,
+    /// Ctrl+Esc or a Windows key: the desktop launcher.
+    Menu,
+    /// Alt+Tab: bring the next window forward.
+    NextWindow,
+    /// Alt+F4: close the focused window.
+    CloseWindow,
     Function(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Buttons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
+}
+
+/// One PS/2 mouse report. `dy` grows downward, as screen rows do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Motion {
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: Buttons,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Key(Key),
+    Pointer(Motion),
 }
 
 const STATUS: u16 = 0x64;
 const DATA: u16 = 0x60;
 const WAIT_LIMIT: usize = 10_000;
+/// Status bit set when the output byte came from the auxiliary port.
+const AUX_DATA: u8 = 0x20;
+const ACK: u8 = 0xfa;
 
 pub struct Keyboard {
     decoder: Set1,
+    mouse: Option<Packets>,
 }
 
 impl Keyboard {
@@ -50,7 +81,7 @@ impl Keyboard {
         }
         let status = (0..WAIT_LIMIT).find_map(|_| {
             let status = inb(STATUS);
-            (status & 1 != 0 && status & 0x20 == 0).then_some(status)
+            (status & 1 != 0 && status & AUX_DATA == 0).then_some(status)
         })?;
         let config = inb(DATA);
         if status & 0xc0 != 0 || !command(0x60) || !write_ready() {
@@ -62,26 +93,54 @@ impl Keyboard {
         }
         Some(Self {
             decoder: Set1::default(),
+            mouse: None,
         })
     }
 
+    /// Enable the auxiliary port and put a PS/2 mouse in stream mode.
+    /// IRQ12 stays masked; packets are polled with the keyboard bytes.
+    /// Returns whether a mouse acknowledged.
+    pub fn enable_mouse(&mut self) -> bool {
+        // SAFETY: this instance owns the i8042 controller. CPL0, IRQs masked.
+        let ready = unsafe {
+            command(0xa8)
+                && read_config().is_some_and(|config| write_config(config & !0x22))
+                && auxiliary(0xf6)
+                && auxiliary(0xf4)
+        };
+        if ready {
+            self.mouse = Some(Packets::default());
+        }
+        ready
+    }
+
     pub fn poll(&mut self) -> Option<Key> {
-        // SAFETY: initialization reserves the first i8042 port; CPL0, IRQs off.
-        unsafe {
+        match self.poll_event()? {
+            Event::Key(key) => Some(key),
+            Event::Pointer(_) => None,
+        }
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        // SAFETY: initialization reserves the i8042 ports; CPL0, IRQs off.
+        let (status, byte) = unsafe {
             let status = inb(STATUS);
             if status & 1 == 0 || status == 0xff {
                 return None;
             }
-            let byte = inb(DATA);
-            if status & 0x20 != 0 {
-                return None;
+            (status, inb(DATA))
+        };
+        if status & 0xc0 != 0 {
+            self.decoder = Set1::default();
+            if let Some(mouse) = self.mouse.as_mut() {
+                *mouse = Packets::default();
             }
-            if status & 0xc0 != 0 {
-                self.decoder = Set1::default();
-                return None;
-            }
-            self.decoder.feed(byte)
+            return None;
         }
+        if status & AUX_DATA != 0 {
+            return self.mouse.as_mut()?.feed(byte).map(Event::Pointer);
+        }
+        self.decoder.feed(byte).map(Event::Key)
     }
 
     pub fn reset_machine(&mut self) -> bool {
@@ -102,12 +161,77 @@ unsafe fn command(value: u8) -> bool {
     true
 }
 
+unsafe fn read_config() -> Option<u8> {
+    if !command(0x20) {
+        return None;
+    }
+    (0..WAIT_LIMIT).find_map(|_| (inb(STATUS) & 1 != 0).then(|| inb(DATA)))
+}
+
+unsafe fn write_config(value: u8) -> bool {
+    if !command(0x60) || !write_ready() {
+        return false;
+    }
+    outb(DATA, value);
+    true
+}
+
+/// Send one byte to the auxiliary device and wait for its acknowledgement.
+/// Keyboard bytes that arrive meanwhile are dropped.
+unsafe fn auxiliary(byte: u8) -> bool {
+    if !command(0xd4) || !write_ready() {
+        return false;
+    }
+    outb(DATA, byte);
+    (0..WAIT_LIMIT).any(|_| {
+        let status = inb(STATUS);
+        status & 1 != 0 && inb(DATA) == ACK && status & AUX_DATA != 0
+    })
+}
+
+/// Reassembles 3-byte PS/2 mouse packets. A first byte without the
+/// always-one bit 3 is dropped, which resynchronizes a torn stream.
+#[derive(Default)]
+struct Packets {
+    bytes: [u8; 3],
+    len: usize,
+}
+
+impl Packets {
+    fn feed(&mut self, byte: u8) -> Option<Motion> {
+        if self.len == 0 && byte & 0x08 == 0 {
+            return None;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        if self.len < 3 {
+            return None;
+        }
+        self.len = 0;
+        let [flags, x, y] = self.bytes;
+        if flags & 0xc0 != 0 {
+            return None;
+        }
+        let signed = |value: u8, negative: bool| i32::from(value) - if negative { 256 } else { 0 };
+        Some(Motion {
+            dx: signed(x, flags & 0x10 != 0),
+            dy: -signed(y, flags & 0x20 != 0),
+            buttons: Buttons {
+                left: flags & 1 != 0,
+                right: flags & 2 != 0,
+                middle: flags & 4 != 0,
+            },
+        })
+    }
+}
+
 #[derive(Default)]
 struct Set1 {
     extended: bool,
     pause_left: u8,
     shifts: u8,
     controls: u8,
+    alts: u8,
     caps: bool,
     caps_down: bool,
 }
@@ -142,6 +266,10 @@ impl Set1 {
                 set_modifier(&mut self.controls, if extended { 2 } else { 1 }, release);
                 return None;
             }
+            (_, 0x38) => {
+                set_modifier(&mut self.alts, if extended { 2 } else { 1 }, release);
+                return None;
+            }
             (false, 0x3a) => {
                 if !release && !self.caps_down {
                     self.caps = !self.caps;
@@ -154,6 +282,7 @@ impl Set1 {
         }
 
         let control = self.controls != 0;
+        let alt = self.alts != 0;
         if extended {
             return Some(match code {
                 0x1c => Key::Enter,
@@ -168,6 +297,7 @@ impl Set1 {
                 0x50 => Key::Down,
                 0x51 => Key::PageDown,
                 0x53 => Key::Delete,
+                0x5b | 0x5c => Key::Menu,
                 _ => return None,
             });
         }
@@ -183,11 +313,14 @@ impl Set1 {
             }
         };
         let ascii = match code {
+            0x01 if control => return Some(Key::Menu),
             0x01 => return Some(Key::Escape),
             0x0e if control => return Some(Key::EraseWord),
             0x0e => return Some(Key::Backspace),
+            0x0f if alt => return Some(Key::NextWindow),
             0x0f => return Some(Key::Tab),
             0x1c => return Some(Key::Enter),
+            0x3e if alt => return Some(Key::CloseWindow),
             0x3b..=0x3e => return Some(Key::Function(code - 0x3a)),
             0x02..=0x0d => pair(2, b"1234567890-=", b"!@#$%^&*()_+"),
             0x10..=0x1b => pair(0x10, b"qwertyuiop[]", b"QWERTYUIOP{}"),
@@ -410,5 +543,64 @@ mod tests {
         assert_eq!(keys.feed(0x9d), None);
         assert_eq!(keys.feed(0xe0), None);
         assert_eq!(keys.feed(0x4b), Some(Key::Left));
+    }
+
+    #[test]
+    fn desktop_chords_reach_the_window_manager() {
+        let mut keys = Set1::default();
+        assert_eq!(keys.feed(0x1d), None);
+        assert_eq!(keys.feed(0x01), Some(Key::Menu));
+        assert_eq!(keys.feed(0x9d), None);
+        assert_eq!(keys.feed(0x01), Some(Key::Escape));
+        assert_eq!(keys.feed(0x38), None);
+        assert_eq!(keys.feed(0x0f), Some(Key::NextWindow));
+        assert_eq!(keys.feed(0x3e), Some(Key::CloseWindow));
+        assert_eq!(keys.feed(0xb8), None);
+        assert_eq!(keys.feed(0x0f), Some(Key::Tab));
+        assert_eq!(keys.feed(0x3e), Some(Key::Function(4)));
+        assert_eq!(keys.feed(0xe0), None);
+        assert_eq!(keys.feed(0x5b), Some(Key::Menu));
+    }
+
+    #[test]
+    fn packets_decode_motion_buttons_and_resync() {
+        let mut packets = Packets::default();
+        let mut feed = |bytes: &[u8]| bytes.iter().find_map(|&b| packets.feed(b));
+        // A first byte without bit 3 is not a packet start and is dropped.
+        assert_eq!(feed(&[0x00]), None);
+        assert_eq!(
+            feed(&[0x09, 5, 3]),
+            Some(Motion {
+                dx: 5,
+                dy: -3,
+                buttons: Buttons {
+                    left: true,
+                    ..Buttons::default()
+                },
+            })
+        );
+        // Sign bits: left 5, down 2 on screen.
+        assert_eq!(
+            feed(&[0x38, 0xfb, 0xfe]),
+            Some(Motion {
+                dx: -5,
+                dy: 2,
+                buttons: Buttons::default(),
+            })
+        );
+        // Overflowed packets are discarded.
+        assert_eq!(feed(&[0x48, 1, 1]), None);
+        assert_eq!(
+            feed(&[0x0e, 0, 0]),
+            Some(Motion {
+                dx: 0,
+                dy: 0,
+                buttons: Buttons {
+                    left: false,
+                    right: true,
+                    middle: true,
+                },
+            })
+        );
     }
 }
