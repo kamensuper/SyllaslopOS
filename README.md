@@ -55,11 +55,14 @@ controls and [CLI research](docs/CLI-RESEARCH.md) for the design choices.
 
 ## Use the desktop
 
-The Dock along the top holds the launcher, a button per open window and a
-clock. Click the launcher or press Ctrl+Esc to open Terminal, System
-Monitor or About. Drag windows by their title bars, close them with the
-box on the left, and switch with Alt+Tab. The Terminal is the full console.
-See [the desktop guide](docs/DESKTOP.md).
+The desktop has the early-2000s Syllable look: grey bevelled widgets,
+gradient title bars, drawn icons, a wallpaper with the Syllaslop emblem,
+and a Dock along the top with the launcher, a button per open window and
+a clock. Click the launcher or press Ctrl+Esc to open Terminal, System
+Monitor, Calculator, Clock, Appearance or About, or double-click an icon
+on the desktop. Title bars have close, minimise and zoom buttons. Alt+Tab
+switches windows. The Terminal is the full console. See
+[the desktop guide](docs/DESKTOP.md).
 
 The kernel source is MIT-licensed. The ISO incorporates GRUB under its
 upstream licensing. The bundled glyph outlines are derived from DejaVu Sans Mono.
