@@ -242,8 +242,10 @@ mod tests {
             BootInfo::parse(0x1000, &bytes).map(|boot| (boot.desktop(), boot.serial_only()))
         };
         assert_eq!(boot_with(b"desktop\0"), Some((true, false)));
-        assert_eq!(boot_with(b"desktops"), None);
-        assert_eq!(boot_with(b"xdesktop"), None);
+        // A command line without its NUL terminator carries no flags.
+        assert_eq!(boot_with(b"desktopx"), Some((false, false)));
+        assert_eq!(boot_with(b"xdesktp\0"), Some((false, false)));
+        assert_eq!(boot_with(b"serial \0"), Some((false, true)));
         assert_eq!(boot_with(b"desk top"), Some((false, false)));
     }
 
