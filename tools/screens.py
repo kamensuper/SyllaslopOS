@@ -1,10 +1,12 @@
 """Publish QEMU screenshots from CI.
 
 Under GitHub Actions, the screenshots named in ci-screens.txt are encoded
-as PNG, uploaded to a temporary (72 hour) image host, and their links are
-reported as check-run notices, so a change to the desktop can be seen from
-the pull request. Locally, and for unlisted names, nothing happens.
+as PNG, uploaded to a temporary image host, and their links are reported
+as check-run notices, so a change to the desktop can be seen from the pull
+request. Locally, and for unlisted names, nothing happens. Publishing is
+best effort and never fails a test.
 """
+import json
 import os
 from pathlib import Path
 import struct
@@ -12,7 +14,6 @@ import urllib.request
 import zlib
 
 PUBLISH = Path(__file__).with_name("ci-screens.txt")
-PUBLISH_HOST = "https://litterbox.catbox.moe/resources/internals/api.php"
 
 
 def png(ppm):
@@ -40,34 +41,59 @@ def png(ppm):
             + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
 
 
-def upload(name, data):
-    """Post a PNG to a temporary (72 hour) image host and return its URL."""
+def post(url, field, name, data, extra=()):
     boundary = "----syllaslop" + os.urandom(8).hex()
     body = bytearray()
-    for key, value in (("reqtype", "fileupload"), ("time", "72h")):
+    for key, value in extra:
         body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n"
                  f"{value}\r\n").encode()
-    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"fileToUpload\"; "
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
              f"filename=\"{name}.png\"\r\nContent-Type: image/png\r\n\r\n").encode()
     body += data + f"\r\n--{boundary}--\r\n".encode()
     request = urllib.request.Request(
-        PUBLISH_HOST, data=bytes(body), method="POST",
+        url, data=bytes(body), method="POST",
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                 "User-Agent": "syllaslopos-ci"})
+                 "User-Agent": "Mozilla/5.0 (syllaslopos-ci)", "Accept": "*/*"})
     with urllib.request.urlopen(request, timeout=40) as response:
         return response.read().decode().strip()
 
 
+def tmpfiles(name, data):
+    reply = json.loads(post("https://tmpfiles.org/api/v1/upload", "file", name, data))
+    # The page link becomes the direct download link with /dl/.
+    return reply["data"]["url"].replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+
+
+def uguu(name, data):
+    reply = json.loads(post("https://uguu.se/upload", "files[]", name, data))
+    return reply["files"][0]["url"]
+
+
+def catbox(name, data):
+    return post("https://catbox.moe/user/api.php", "fileToUpload", name, data,
+                extra=(("reqtype", "fileupload"),))
+
+
+HOSTS = (tmpfiles, uguu, catbox)
+
+
 def publish(name, ppm):
-    """Under GitHub Actions, publish the screenshots named in ci-screens.txt
-    and report each link as a check-run notice."""
+    """Upload the screenshot `name` if ci-screens.txt lists it, and report
+    the link as a check-run notice."""
     if os.environ.get("GITHUB_ACTIONS") != "true" or not PUBLISH.exists():
         return
     if name not in PUBLISH.read_text().split():
         return
-    try:
-        url = upload(name, png(ppm))
-    except Exception as error:  # Publishing is best effort; the test goes on.
-        print(f"::warning title=shot {name}::upload failed: {error}", flush=True)
-        return
-    print(f"::notice title=shot {name}::{url}", flush=True)
+    data = png(ppm)
+    errors = []
+    for host in HOSTS:
+        try:
+            url = host(name, data)
+        except Exception as error:
+            errors.append(f"{host.__name__}: {error}")
+            continue
+        if url.startswith("https://") or url.startswith("http://"):
+            print(f"::notice title=shot {name}::{url}", flush=True)
+            return
+        errors.append(f"{host.__name__}: {url[:80]}")
+    print(f"::warning title=shot {name}::upload failed: {'; '.join(errors)}", flush=True)
