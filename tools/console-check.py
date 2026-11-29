@@ -1,17 +1,16 @@
 """Drive the guest through PS/2 and COM1 and capture its VGA scanout via QMP."""
 import argparse
-import base64
 import json
 import os
 from pathlib import Path
 import re
 import select
 import shlex
-import struct
 import subprocess
 import time
 import tty
-import zlib
+
+from screens import publish
 
 TIMEOUT = 15
 ANSI = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
@@ -19,46 +18,6 @@ BACKDROP = bytes((12, 13, 17))
 # QEMU queues only a few PS/2 packets and keeps any remainder for the next
 # input event, so pointer motion is sent in steps one packet can carry.
 MOUSE_STEP = 100
-# Screenshots named in this file are also published as check-run notices
-# (base64 PNG in parts) when the tests run under GitHub Actions.
-PUBLISH = Path(__file__).with_name("ci-screens.txt")
-PUBLISH_CHUNK = 60000
-
-
-def png(ppm):
-    """Encode a binary PPM as an RGB PNG using only the standard library."""
-    _, size, _, pixels = ppm.split(b"\n", 3)
-    width, height = map(int, size.split())
-    stride = width * 3
-    raw = bytearray()
-    previous = bytes(stride)
-    cost = lambda data: sum(v if v < 128 else 256 - v for v in data)
-    for y in range(height):
-        row = pixels[y * stride:(y + 1) * stride]
-        sub = bytes((row[i] - (row[i - 3] if i >= 3 else 0)) & 255 for i in range(stride))
-        up = bytes((a - b) & 255 for a, b in zip(row, previous))
-        kind, data = min(((1, sub), (2, up)), key=lambda item: cost(item[1]))
-        raw.append(kind)
-        raw += data
-        previous = row
-
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
-
-
-def publish(name, ppm):
-    if os.environ.get("GITHUB_ACTIONS") != "true" or not PUBLISH.exists():
-        return
-    if name not in PUBLISH.read_text().split():
-        return
-    text = base64.b64encode(png(ppm)).decode()
-    parts = [text[i:i + PUBLISH_CHUNK] for i in range(0, len(text), PUBLISH_CHUNK)]
-    for number, part in enumerate(parts, 1):
-        print(f"::notice title=shot {name} {number}/{len(parts)}::{part}", flush=True)
 
 
 def read_available(fd, deadline):
