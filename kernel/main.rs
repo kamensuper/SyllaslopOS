@@ -4,11 +4,13 @@
 mod bootinfo;
 mod console;
 mod crash;
+mod desktop;
 mod graphics;
 mod input;
 mod interrupts;
 mod io;
 mod paging;
+mod rtc;
 mod serial;
 
 use core::arch::asm;
@@ -79,7 +81,16 @@ pub extern "C" fn kernel_main(magic: u32, info_phys: u64) -> ! {
     }
     // SAFETY: the legacy PC i8042 ports are unclaimed and IRQs are masked.
     let keyboard = unsafe { input::Keyboard::init() };
-    console::run(serial, keyboard, framebuffer, boot.as_ref())
+    let wants_desktop = boot.as_ref().is_some_and(|info| info.desktop());
+    match (wants_desktop, framebuffer, keyboard) {
+        (true, Some(frame), Some(keys)) => desktop::run(serial, keys, frame, boot.as_ref()),
+        (wanted, framebuffer, keyboard) => {
+            if wanted {
+                serial.write(b"SYLLASLOPOS: the desktop needs a framebuffer and an i8042 keyboard\r\n");
+            }
+            console::run(serial, keyboard, framebuffer, boot.as_ref())
+        }
+    }
 }
 
 #[panic_handler]
