@@ -10,9 +10,11 @@ use crate::serial::Com1;
 
 use screen::Screen;
 
-// The desktop hosts this console in its Terminal window and reuses its
-// commands in System Monitor.
+// The desktop hosts this console in its Terminal window, reuses its
+// commands in System Monitor and Appearance, and its evaluator in
+// Calculator.
 pub(crate) use commands::{run as execute, Services, VERSION};
+pub(crate) use numbers::evaluate;
 pub(crate) use state::{Change, Console, Line, Theme, Tone, View};
 
 pub fn run(

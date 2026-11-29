@@ -1,29 +1,45 @@
 //! The native programs. Each draws only inside the content rectangle its
 //! decorator grants and answers the appserver's messages with a `Reply`.
-//! They reuse the console: Terminal is the SLC state machine itself, and
-//! System Monitor runs the console's inspection commands.
+//! They reuse the console: Terminal is the SLC state machine itself,
+//! System Monitor runs the console's inspection commands, Calculator its
+//! evaluator, and Appearance its `theme` command.
+use super::accessories::{self, Calculator};
 use super::canvas::{
-    on_dark, on_light, Painter, Style, EDGE, FACE, FIELD, GHOST, INK, LIGHT, MUTED_DARK,
-    MUTED_LIGHT, PAPER, TAB_FACE, TERM_BACK,
+    self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
+    HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
 };
-use crate::console::{self, Change, Console, Line, Services, Tone, View, VERSION};
+use crate::console::{self, Console, Line, Services, Tone, View};
 use crate::graphics::{Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
+use crate::rtc::Time;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Program {
     Terminal,
     Monitor,
+    Calculator,
+    Clock,
+    Appearance,
     About,
 }
 
 impl Program {
-    pub const ALL: [Self; 3] = [Self::Terminal, Self::Monitor, Self::About];
+    pub const ALL: [Self; 6] = [
+        Self::Terminal,
+        Self::Monitor,
+        Self::Calculator,
+        Self::Clock,
+        Self::Appearance,
+        Self::About,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal",
             Self::Monitor => "System Monitor",
+            Self::Calculator => "Calculator",
+            Self::Clock => "Clock",
+            Self::Appearance => "Appearance",
             Self::About => "About Syllaslop",
         }
     }
@@ -33,6 +49,9 @@ impl Program {
         match self {
             Self::Terminal => "terminal",
             Self::Monitor => "monitor",
+            Self::Calculator => "calculator",
+            Self::Clock => "clock",
+            Self::Appearance => "appearance",
             Self::About => "about",
         }
     }
@@ -40,10 +59,35 @@ impl Program {
     /// The preferred frame size, decorations included.
     pub fn size(self) -> (u32, u32) {
         match self {
-            Self::Terminal => (640, 420),
-            Self::Monitor => (440, 320),
-            Self::About => (380, 190),
+            Self::Terminal => (648, 430),
+            Self::Monitor => (488, 360),
+            Self::Calculator => (236, 316),
+            Self::Clock => (228, 268),
+            Self::Appearance => (380, 316),
+            Self::About => (420, 290),
         }
+    }
+
+    /// Where a `w` x `h` frame opens inside `area`: each program has its
+    /// own place, so a fresh desktop does not stack windows on one spot.
+    pub fn place(self, area: Rect, w: u32, h: u32) -> (u32, u32) {
+        let right = area.right().saturating_sub(w);
+        let bottom = area.bottom().saturating_sub(h);
+        let (x, y) = match self {
+            Self::Terminal => (area.x + 112, area.y + 18),
+            Self::Monitor => (right.saturating_sub(16), area.y + 30),
+            Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
+            Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
+            Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
+            Self::About => (
+                area.x + area.w.saturating_sub(w) / 2,
+                area.y + area.h.saturating_sub(h) / 2,
+            ),
+        };
+        (
+            x.clamp(area.x, right.max(area.x)),
+            y.clamp(area.y, bottom.max(area.y)),
+        )
     }
 }
 
@@ -53,7 +97,11 @@ pub enum Reply {
     Ignored,
     Redraw,
     /// The Terminal's console changed in this way.
-    Console(Change),
+    Console(console::Change),
+    /// The wallpaper changed: repaint everything.
+    Restyle,
+    /// The program asks for its window to close.
+    Close,
 }
 
 const TABS: [(&str, &str); 4] = [
@@ -80,6 +128,8 @@ impl Monitor {
 pub struct Apps {
     pub terminal: Console,
     monitor: Monitor,
+    calculator: Calculator,
+    pub wallpaper: Wallpaper,
 }
 
 impl Apps {
@@ -90,7 +140,13 @@ impl Apps {
                 console: Console::new(),
                 tab: 0,
             },
+            calculator: Calculator::new(),
+            wallpaper: Wallpaper::Ocean,
         }
+    }
+
+    pub fn calculator(&self) -> &Calculator {
+        &self.calculator
     }
 
     pub fn opened(&mut self, program: Program, services: &Services) {
@@ -112,7 +168,12 @@ impl Apps {
                 self.monitor.select(tab, services);
                 Reply::Redraw
             }
-            Program::About => Reply::Ignored,
+            Program::Calculator => self.calculator.key(key),
+            Program::About => match key {
+                Key::Enter | Key::Escape => Reply::Close,
+                _ => Reply::Ignored,
+            },
+            Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
 
@@ -124,29 +185,68 @@ impl Apps {
         y: u32,
         services: &Services,
     ) -> Reply {
-        if program != Program::Monitor {
-            return Reply::Ignored;
-        }
-        match (0..TABS.len()).find(|&tab| tab_rect(content, tab).contains(x, y)) {
-            Some(tab) => {
-                self.monitor.select(tab, services);
-                Reply::Redraw
-            }
-            None => Reply::Ignored,
+        match program {
+            Program::Monitor => match (0..TABS.len()).find(|&tab| tab_rect(content, tab).contains(x, y)) {
+                Some(tab) => {
+                    self.monitor.select(tab, services);
+                    Reply::Redraw
+                }
+                None => Reply::Ignored,
+            },
+            Program::Calculator => accessories::calculator_click(&mut self.calculator, content, x, y),
+            Program::Appearance => self.appearance_click(content, x, y, services),
+            Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
+            _ => Reply::Ignored,
         }
     }
 
-    pub fn draw(&self, program: Program, painter: &mut Painter<'_>, content: Rect, style: &Style) {
+    /// A scheme row runs the Terminal's `theme` command, so the console
+    /// and the desktop agree; a wallpaper row changes the backdrop.
+    fn appearance_click(&mut self, content: Rect, x: u32, y: u32, services: &Services) -> Reply {
+        if let Some(index) = (0..SCHEMES.len()).find(|&i| accessories::scheme_row(content, i).contains(x, y)) {
+            let theme = SCHEMES[index];
+            if theme == self.terminal.theme {
+                return Reply::Ignored;
+            }
+            self.terminal.fresh = 0;
+            let command = Line::format(Tone::Text, format_args!("theme {}", theme.label()));
+            return Reply::Console(console::execute(&mut self.terminal, services, command.text()));
+        }
+        if let Some(index) = (0..Wallpaper::ALL.len())
+            .find(|&i| accessories::wallpaper_row(content, i).contains(x, y))
+        {
+            let wallpaper = Wallpaper::ALL[index];
+            if wallpaper != self.wallpaper {
+                self.wallpaper = wallpaper;
+                return Reply::Restyle;
+            }
+        }
+        Reply::Ignored
+    }
+
+    pub fn draw(
+        &self,
+        program: Program,
+        painter: &mut Painter<'_>,
+        content: Rect,
+        style: &Style,
+        clock: Option<Time>,
+    ) {
         match program {
             Program::Terminal => terminal(painter, content, &self.terminal, style),
             Program::Monitor => monitor(painter, content, &self.monitor, style),
-            Program::About => about(painter, content, style),
+            Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
+            Program::Clock => accessories::clock(painter, content, clock),
+            Program::Appearance => {
+                accessories::appearance(painter, content, self.terminal.theme, self.wallpaper, style)
+            }
+            Program::About => accessories::about(painter, content, style),
         }
     }
 }
 
 fn tab_rect(content: Rect, tab: usize) -> Rect {
-    Rect::new(content.x + 10 + tab as u32 * 96, content.y + 8, 92, 20)
+    Rect::new(content.x + 8 + tab as u32 * 104, content.y + 8, 100, 24)
 }
 
 fn chunk(bytes: &[u8], offset: usize, cols: usize) -> &[u8] {
@@ -200,7 +300,10 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
     filled
 }
 
-fn terminal(painter: &mut Painter<'_>, area: Rect, console: &Console, style: &Style) {
+fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
+    painter.border(frame, 2, FACE);
+    painter.bevel(frame.inset(2), false);
+    let area = frame.inset(4);
     painter.fill(area, TERM_BACK);
     let scale = console.zoom.clamp(1, MAX_SCALE);
     let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
@@ -308,32 +411,34 @@ fn terminal(painter: &mut Painter<'_>, area: Rect, console: &Console, style: &St
 
 fn monitor(painter: &mut Painter<'_>, area: Rect, monitor: &Monitor, style: &Style) {
     painter.fill(area, FACE);
-    for (tab, (label, _)) in TABS.iter().enumerate() {
-        let rect = tab_rect(area, tab);
-        let back = if tab == monitor.tab {
-            style.accent
-        } else {
-            TAB_FACE
-        };
-        painter.fill(rect, back);
-        painter.outline(rect, EDGE);
-        painter.text(
-            Rect::new(rect.x + 8, rect.y + 2, rect.w.saturating_sub(12), SMALL.h),
-            label.as_bytes(),
-            &SMALL,
-            1,
-            INK,
-            back,
-        );
-    }
-    let list = Rect::new(
-        area.x + 10,
-        area.y + 36,
-        area.w.saturating_sub(20),
-        area.h.saturating_sub(46),
+    let panel = Rect::new(
+        area.x + 6,
+        area.y + 31,
+        area.w.saturating_sub(12),
+        area.h.saturating_sub(37),
     );
+    painter.bevel(panel, true);
+    for (tab, (label, _)) in TABS.iter().enumerate() {
+        let base = tab_rect(area, tab);
+        let chosen = tab == monitor.tab;
+        // The chosen tab stands taller and runs into the panel below it.
+        let rect = if chosen {
+            Rect::new(base.x - 2, base.y - 3, base.w + 4, base.h + 5)
+        } else {
+            Rect::new(base.x, base.y, base.w, base.h - 1)
+        };
+        let face = if chosen { FACE } else { FACE_DARK };
+        painter.fill(rect, face);
+        painter.fill(Rect::new(rect.x + 1, rect.y, rect.w - 2, 1), HIGHLIGHT);
+        painter.fill(Rect::new(rect.x, rect.y + 1, 1, rect.h - 1), HIGHLIGHT);
+        painter.fill(Rect::new(rect.right() - 1, rect.y + 1, 1, rect.h - 1), DARK);
+        painter.fill(Rect::new(rect.right() - 2, rect.y + 1, 1, rect.h - 1), SHADOW);
+        let text = canvas::centred(Rect::new(rect.x, rect.y, rect.w, base.h), label.as_bytes(), &SMALL);
+        painter.label(text, label.as_bytes(), &SMALL, INK, None, chosen, &|_| face);
+    }
+    let list = panel.inset(8);
     painter.fill(list, PAPER);
-    painter.outline(list, EDGE);
+    painter.bevel(list, false);
     let inner = list.inset(6);
     let line = BODY.h + 4;
     let cols = (inner.w / BODY.w).max(1) as usize;
@@ -350,46 +455,6 @@ fn monitor(painter: &mut Painter<'_>, area: Rect, monitor: &Monitor, style: &Sty
             1,
             on_light(row.tone, style),
             PAPER,
-        );
-    }
-}
-
-fn about(painter: &mut Painter<'_>, area: Rect, style: &Style) {
-    painter.fill(area, FACE);
-    let x = area.x + 20;
-    let y = area.y + 16;
-    painter.text(Rect::new(x, y, 90, BODY.h * 2), b"sylla", &BODY, 2, INK, FACE);
-    painter.text(
-        Rect::new(x + 90, y, 72, BODY.h * 2),
-        b"slop",
-        &BODY,
-        2,
-        style.deep,
-        FACE,
-    );
-    let version = Line::format(
-        Tone::Text,
-        format_args!("Syllaslop Desktop / slc {VERSION}"),
-    );
-    let lines: [&[u8]; 4] = [
-        version.bytes(),
-        b"Kernel appserver written in Rust.",
-        b"Inspired by Syllable and AtheOS.",
-        b"Glyphs: DejaVu Sans Mono.",
-    ];
-    for (number, text) in lines.iter().enumerate() {
-        painter.text(
-            Rect::new(
-                x,
-                y + 50 + number as u32 * 22,
-                area.w.saturating_sub(40),
-                SMALL.h,
-            ),
-            text,
-            &SMALL,
-            1,
-            if number == 0 { INK } else { MUTED_LIGHT },
-            FACE,
         );
     }
 }
@@ -422,21 +487,56 @@ mod tests {
         let reply = apps.key(Program::Monitor, Key::Right, &services);
         assert_eq!(reply, Reply::Redraw);
         assert_eq!(apps.monitor.console.view, View::Cpu);
-        let content = Rect::new(0, 0, 436, 294);
+        let content = Rect::new(0, 0, 480, 330);
         let memory = tab_rect(content, 2);
         let reply = apps.click(Program::Monitor, content, memory.x + 1, memory.y + 1, &services);
         assert_eq!(reply, Reply::Redraw);
         assert_eq!(apps.monitor.tab, 2);
         // Without a boot memory map the command explains what is missing.
         assert!(apps.monitor.console.row(0).unwrap().text().contains("unavailable"));
-        assert_eq!(apps.key(Program::About, Key::Enter, &services), Reply::Ignored);
+        assert_eq!(apps.key(Program::About, Key::Enter, &services), Reply::Close);
+        assert_eq!(apps.key(Program::Clock, Key::Enter, &services), Reply::Ignored);
     }
 
     #[test]
     fn monitor_tabs_fit_inside_the_window() {
         let (w, _) = Program::Monitor.size();
-        let content = Rect::new(0, 0, w - 4, 200);
+        let content = Rect::new(0, 0, w - 8, 200);
         let last = tab_rect(content, TABS.len() - 1);
-        assert!(last.right() <= content.right());
+        assert!(last.right() + 2 <= content.right());
+    }
+
+    #[test]
+    fn every_program_opens_inside_the_work_area() {
+        for area in [
+            Rect::new(0, 34, 640, 446),
+            Rect::new(0, 34, 800, 566),
+            Rect::new(0, 34, 1024, 734),
+        ] {
+            for program in Program::ALL {
+                let (w, h) = program.size();
+                let (w, h) = (w.min(area.w), h.min(area.h));
+                let (x, y) = program.place(area, w, h);
+                let frame = Rect::new(x, y, w, h);
+                assert_eq!(frame.intersect(area), frame, "{program:?} in {area:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_runs_the_theme_command_and_sets_the_wallpaper() {
+        let services = Services::default();
+        let mut apps = Apps::new();
+        let content = Rect::new(10, 40, 372, 286);
+        let amber = accessories::scheme_row(content, 1);
+        let reply = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
+        assert_eq!(reply, Reply::Console(console::Change::Full));
+        assert_eq!(apps.terminal.theme, SCHEMES[1]);
+        let again = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
+        assert_eq!(again, Reply::Ignored);
+        let teal = accessories::wallpaper_row(content, 2);
+        let reply = apps.click(Program::Appearance, content, teal.x + 5, teal.y + 5, &services);
+        assert_eq!(reply, Reply::Restyle);
+        assert_eq!(apps.wallpaper, Wallpaper::Teal);
     }
 }

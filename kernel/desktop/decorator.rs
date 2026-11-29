@@ -1,12 +1,14 @@
-//! Window decorators. As in Syllable's appserver, the frame, title tab and
-//! close box are drawn and hit-tested by a swappable decorator, not by the
-//! programs themselves.
-use super::canvas::{Painter, Style, INK};
+//! Window decorators. As in Syllable's appserver, the frame, title bar and
+//! its buttons are drawn and hit-tested by a swappable decorator, not by
+//! the programs themselves.
+use super::canvas::{self, Painter, Style, DARK, FACE, HIGHLIGHT, SHADOW, WHITE};
 use crate::graphics::{mix, Color, Rect, SMALL};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hit {
     Close,
+    Zoom,
+    Minimize,
     Title,
     Content,
     Border,
@@ -20,30 +22,77 @@ pub trait Decorator: Sync {
     fn draw(&self, painter: &mut Painter<'_>, frame: Rect, title: &str, focused: bool, style: &Style);
 }
 
-/// A bevelled tab with the close box on the left, after AtheOS and BeOS.
+/// After Syllable's default decorator: a gradient title bar across the
+/// frame, the close button on the left, minimise and zoom on the right,
+/// and a bevelled grey border.
 pub struct Classic;
 
 pub static CLASSIC: Classic = Classic;
 
-const TAB: u32 = 24;
-const EDGE: u32 = 2;
-const OUTLINE: Color = Color(18, 20, 28);
-const BORDER: Color = Color(184, 186, 198);
-const IDLE: Color = Color(152, 154, 166);
-const IDLE_INK: Color = Color(48, 50, 60);
-const WHITE: Color = Color(255, 255, 255);
+const BORDER: u32 = 4;
+const TITLE: u32 = 22;
+const BUTTON: u32 = 16;
+const IDLE_TOP: Color = Color(216, 213, 207);
+const IDLE_BOTTOM: Color = Color(176, 173, 167);
+const IDLE_INK: Color = Color(86, 86, 90);
+
+fn title_bar(frame: Rect) -> Rect {
+    Rect::new(
+        frame.x + BORDER,
+        frame.y + BORDER,
+        frame.w.saturating_sub(2 * BORDER),
+        TITLE,
+    )
+}
 
 fn close_box(frame: Rect) -> Rect {
-    Rect::new(frame.x + 6, frame.y + 5, 14, 14)
+    let bar = title_bar(frame);
+    Rect::new(bar.x + 3, bar.y + 3, BUTTON, BUTTON)
+}
+
+fn zoom_box(frame: Rect) -> Rect {
+    let bar = title_bar(frame);
+    Rect::new(bar.right().saturating_sub(BUTTON + 3), bar.y + 3, BUTTON, BUTTON)
+}
+
+fn minimize_box(frame: Rect) -> Rect {
+    let zoom = zoom_box(frame);
+    Rect::new(zoom.x.saturating_sub(BUTTON + 3), zoom.y, BUTTON, BUTTON)
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    Close,
+    Minimize,
+    Zoom,
+}
+
+fn button(painter: &mut Painter<'_>, rect: Rect, glyph: Glyph, top: Color, bottom: Color, ink: Color) {
+    painter.outline(rect, mix(bottom, DARK, 140));
+    let inner = rect.inset(1);
+    painter.gradient(inner, mix(top, WHITE, 110), mix(bottom, top, 60));
+    painter.edges(inner, mix(top, WHITE, 170), mix(bottom, DARK, 60));
+    let (x, y) = (rect.x as i32, rect.y as i32);
+    match glyph {
+        Glyph::Close => {
+            painter.line((x + 4, y + 4), (x + 10, y + 10), 2, ink);
+            painter.line((x + 10, y + 4), (x + 4, y + 10), 2, ink);
+        }
+        Glyph::Minimize => painter.fill(Rect::new(rect.x + 4, rect.y + 10, 8, 2), ink),
+        Glyph::Zoom => {
+            painter.outline(Rect::new(rect.x + 4, rect.y + 4, 8, 8), ink);
+            painter.fill(Rect::new(rect.x + 4, rect.y + 4, 8, 2), ink);
+        }
+    }
 }
 
 impl Decorator for Classic {
     fn content(&self, frame: Rect) -> Rect {
         Rect::new(
-            frame.x + EDGE,
-            frame.y + TAB,
-            frame.w.saturating_sub(2 * EDGE),
-            frame.h.saturating_sub(TAB + EDGE),
+            frame.x + BORDER,
+            frame.y + BORDER + TITLE,
+            frame.w.saturating_sub(2 * BORDER),
+            frame.h.saturating_sub(2 * BORDER + TITLE),
         )
     }
 
@@ -52,7 +101,11 @@ impl Decorator for Classic {
             Hit::Outside
         } else if close_box(frame).contains(x, y) {
             Hit::Close
-        } else if y < frame.y + TAB {
+        } else if zoom_box(frame).contains(x, y) {
+            Hit::Zoom
+        } else if minimize_box(frame).contains(x, y) {
+            Hit::Minimize
+        } else if y < frame.y + BORDER + TITLE {
             Hit::Title
         } else if self.content(frame).contains(x, y) {
             Hit::Content
@@ -62,40 +115,40 @@ impl Decorator for Classic {
     }
 
     fn draw(&self, painter: &mut Painter<'_>, frame: Rect, title: &str, focused: bool, style: &Style) {
-        let (face, ink) = if focused {
-            (style.accent, INK)
+        painter.outline(frame, DARK);
+        painter.edges(frame.inset(1), HIGHLIGHT, SHADOW);
+        painter.border(frame.inset(2), BORDER - 2, FACE);
+        let bar = title_bar(frame);
+        let (top, bottom, ink, shadow) = if focused {
+            (style.title_top, style.title_bottom, style.title_ink, style.title_shadow)
         } else {
-            (IDLE, IDLE_INK)
+            (IDLE_TOP, IDLE_BOTTOM, IDLE_INK, None)
         };
-        painter.fill(Rect::new(frame.x, frame.y, frame.w, TAB), face);
-        painter.fill(Rect::new(frame.x, frame.y, frame.w, 1), mix(face, WHITE, 140));
-        let body = frame.bottom().saturating_sub(frame.y + TAB);
-        painter.fill(Rect::new(frame.x, frame.y + TAB, EDGE, body), BORDER);
+        painter.gradient(bar, top, bottom);
+        painter.fill(Rect::new(bar.x, bar.y, bar.w, 1), mix(top, WHITE, 120));
         painter.fill(
-            Rect::new(frame.right().saturating_sub(EDGE), frame.y + TAB, EDGE, body),
-            BORDER,
+            Rect::new(bar.x, bar.bottom().saturating_sub(1), bar.w, 1),
+            mix(bottom, DARK, 100),
         );
-        painter.fill(
-            Rect::new(frame.x, frame.bottom().saturating_sub(EDGE), frame.w, EDGE),
-            BORDER,
-        );
-        painter.outline(frame, OUTLINE);
         let close = close_box(frame);
-        painter.fill(close, mix(face, WHITE, 110));
-        painter.outline(close, mix(face, OUTLINE, 150));
-        let text_x = close.right() + 8;
-        painter.text(
-            Rect::new(
-                text_x,
-                frame.y + 4,
-                frame.right().saturating_sub(text_x + 8),
-                SMALL.h,
-            ),
+        let minimize = minimize_box(frame);
+        for (rect, glyph) in [
+            (close, Glyph::Close),
+            (minimize, Glyph::Minimize),
+            (zoom_box(frame), Glyph::Zoom),
+        ] {
+            button(painter, rect, glyph, top, bottom, ink);
+        }
+        let back = |y: u32| canvas::shade(bar, top, bottom, y);
+        let text_x = close.right() + 7;
+        painter.label(
+            Rect::new(text_x, bar.y + 3, minimize.x.saturating_sub(text_x + 6), SMALL.h),
             title.as_bytes(),
             &SMALL,
-            1,
             ink,
-            face,
+            shadow,
+            true,
+            &back,
         );
     }
 }
@@ -108,12 +161,14 @@ mod tests {
     fn hits_follow_the_frame_layout() {
         let frame = Rect::new(100, 100, 300, 200);
         let content = CLASSIC.content(frame);
-        assert_eq!(content, Rect::new(102, 124, 296, 174));
+        assert_eq!(content, Rect::new(104, 126, 292, 170));
         assert_eq!(CLASSIC.hit(frame, 110, 110), Hit::Close);
+        assert_eq!(CLASSIC.hit(frame, 366, 115), Hit::Minimize);
+        assert_eq!(CLASSIC.hit(frame, 385, 115), Hit::Zoom);
         assert_eq!(CLASSIC.hit(frame, 250, 110), Hit::Title);
         assert_eq!(CLASSIC.hit(frame, 250, 200), Hit::Content);
-        assert_eq!(CLASSIC.hit(frame, 100, 200), Hit::Border);
+        assert_eq!(CLASSIC.hit(frame, 101, 200), Hit::Border);
         assert_eq!(CLASSIC.hit(frame, 99, 200), Hit::Outside);
-        assert_eq!(CLASSIC.hit(frame, 250, 299), Hit::Border);
+        assert_eq!(CLASSIC.hit(frame, 250, 298), Hit::Border);
     }
 }

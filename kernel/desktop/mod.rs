@@ -7,10 +7,12 @@
 //! decorator, the Dock along the top edge launches programs and lists open
 //! windows, and the text console runs as an ordinary program inside the
 //! desktop. Everything here is bounded: no heap, one window per program.
+mod accessories;
 mod apps;
 mod canvas;
 mod decorator;
 mod dock;
+mod icons;
 mod server;
 
 use core::fmt::Write;
@@ -28,7 +30,7 @@ use crate::serial::Com1;
 /// Input events handled before each repaint, so pointer motion coalesces.
 const BATCH: usize = 32;
 /// Idle loop iterations between clock reads.
-const CLOCK_PERIOD: u32 = 4096;
+const CLOCK_PERIOD: u32 = 2048;
 
 pub fn run(
     mut serial: Com1,
