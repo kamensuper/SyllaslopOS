@@ -42,7 +42,7 @@ SECTIONS
         __stack_guard = .;
         . += PAGE_SIZE;
         __stack_bottom = .;
-        . += 0x10000;
+        . += 0x40000;
         __stack_top = .;
     } :data
 

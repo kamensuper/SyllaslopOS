@@ -8,11 +8,13 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
+KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
 PYTHON ?= python3
+# Freedoom Phase 1, fetched once and shared by every image and the host tests.
+WAD ?= build/cache/freedoom1.wad
 FAULTS := null ud de gp stack
 # Passes output through; under GitHub Actions a failure also becomes
 # check-run annotations carrying the errors.
@@ -26,11 +28,15 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+.PHONY: all wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(BUILD):
 	mkdir -p $@
+
+# Never fails the build: offline, the desktop explains that DOOM has no data.
+wad:
+	$(PYTHON) tools/fetch-wad.py "$(WAD)"
 
 $(BUILD)/boot.o: arch/x86_64/boot.S Makefile | $(BUILD)
 	$(AS) --64 -o $@ $<
@@ -45,11 +51,13 @@ $(KERNEL): $(BUILD)/boot.o $(BUILD)/libkernel.a arch/x86_64/linker.ld Makefile
 		--build-id=none --strip-debug --fatal-warnings -z max-page-size=0x1000 -o $@ $(filter %.o %.a,$^)
 	$(GRUB_FILE) --is-x86-multiboot2 $@
 
-$(ISO): $(KERNEL) boot/grub/grub.cfg Makefile
+$(ISO): $(KERNEL) boot/grub/grub.cfg Makefile | wad
 	@set -eu; stage=$$(mktemp -d "$(BUILD)/iso.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \
 		cp "$(KERNEL)" "$$stage/root/boot/kernel.elf"; \
+		if [ "$(GRUB_DEFAULT)" = desktop ] && [ -f "$(WAD)" ]; then \
+			cp "$(WAD)" "$$stage/root/boot/doom.wad"; fi; \
 		case "$(GRUB_DEFAULT)" in console|compact|desktop|serial) ;; *) exit 2;; esac; \
 		sed 's/@GRUB_DEFAULT@/$(GRUB_DEFAULT)/' boot/grub/grub.cfg > "$$stage/root/boot/grub/grub.cfg"; \
 		LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600 $(GRUB_MKRESCUE) \
@@ -66,10 +74,12 @@ test: check $(ISO)
 	$(PYTHON) tools/boot-check.py "$(BUILD)/boot.log" -- $(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)
 
 $(BUILD)/host-tests: kernel/host_tests.rs $(KERNEL_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
-	$(ANNOTATE) --title host-tests-build -- $(RUSTC) --edition=2021 --test -o $@ $<
+	$(ANNOTATE) --title host-tests-build -- $(RUSTC) --edition=2021 --test -C opt-level=1 \
+		-C overflow-checks=on -C debug-assertions=on -o $@ $<
 
-test-host: $(BUILD)/host-tests
-	$(ANNOTATE) --title host-tests -- "$<"
+# With the WAD present, the DOOM test plays every map of the real data.
+test-host: $(BUILD)/host-tests | wad
+	SYLLASLOP_WAD="$(WAD)" $(ANNOTATE) --title host-tests -- "$<"
 
 # The desktop check runs here too, so CI, which runs test-console,
 # covers the desktop without a workflow change.

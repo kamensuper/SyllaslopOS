@@ -130,6 +130,19 @@ impl Framebuffer {
         }
     }
 
+    /// Write a run of pixels along row `y` from column `x`; whatever falls
+    /// off the display is dropped.
+    pub fn row(&mut self, x: u32, y: u32, colors: &[Color]) {
+        if y >= self.video.height || x >= self.video.width {
+            return;
+        }
+        let count = colors.len().min((self.video.width - x) as usize);
+        for (i, &color) in colors[..count].iter().enumerate() {
+            let value = packed(color, self.video.channels);
+            self.store(x + i as u32, y, value);
+        }
+    }
+
     /// Draw monospaced text. Each glyph is rasterized from its outline at
     /// the requested scale, so enlarged text keeps smooth edges. A zero
     /// scale draws nothing.

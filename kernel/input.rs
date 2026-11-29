@@ -143,6 +143,12 @@ impl Keyboard {
         self.decoder.feed(byte).map(Event::Key)
     }
 
+    /// Whether the key with this scan code is held down. Extended (E0)
+    /// codes are passed as `0x100 | code`.
+    pub fn held(&self, code: u16) -> bool {
+        self.decoder.held(code)
+    }
+
     pub fn reset_machine(&mut self) -> bool {
         // SAFETY: the i8042 command port belongs to this keyboard instance.
         unsafe { command(0xfe) }
@@ -227,6 +233,8 @@ impl Packets {
 
 #[derive(Default)]
 struct Set1 {
+    /// Keys held down, by scan code; extended codes sit 128 higher.
+    down: [u64; 4],
     extended: bool,
     pause_left: u8,
     shifts: u8,
@@ -237,6 +245,11 @@ struct Set1 {
 }
 
 impl Set1 {
+    fn held(&self, code: u16) -> bool {
+        let index = usize::from(code & 0x7f) + if code & 0x100 != 0 { 128 } else { 0 };
+        self.down[index / 64] & (1 << (index % 64)) != 0
+    }
+
     fn feed(&mut self, byte: u8) -> Option<Key> {
         if self.pause_left != 0 {
             self.pause_left -= 1;
@@ -257,6 +270,13 @@ impl Set1 {
         let extended = core::mem::take(&mut self.extended);
         let release = byte & 0x80 != 0;
         let code = byte & 0x7f;
+        let index = usize::from(code) + if extended { 128 } else { 0 };
+        let bit = 1u64 << (index % 64);
+        if release {
+            self.down[index / 64] &= !bit;
+        } else {
+            self.down[index / 64] |= bit;
+        }
         match (extended, code) {
             (false, 0x2a | 0x36) => {
                 set_modifier(&mut self.shifts, if code == 0x2a { 1 } else { 2 }, release);
@@ -484,6 +504,21 @@ mod tests {
             assert_eq!(keys.feed(b), None);
         }
         assert_eq!(keys.feed(0x26), Some(Key::Clear));
+    }
+
+    #[test]
+    fn held_keys_follow_make_and_break_codes() {
+        let mut keys = Set1::default();
+        keys.feed(0x11);
+        keys.feed(0xe0);
+        keys.feed(0x4b);
+        keys.feed(0x1d);
+        assert!(keys.held(0x11) && keys.held(0x14b) && keys.held(0x1d));
+        assert!(!keys.held(0x4b));
+        keys.feed(0x91);
+        keys.feed(0xe0);
+        keys.feed(0xcb);
+        assert!(!keys.held(0x11) && !keys.held(0x14b) && keys.held(0x1d));
     }
 
     #[test]

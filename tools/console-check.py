@@ -68,9 +68,9 @@ class Guest:
             if "error" in response:
                 raise RuntimeError(f"QMP {name}: {response['error']}")
 
-    def wait_for(self, needle, after=None):
+    def wait_for(self, needle, after=None, timeout=TIMEOUT):
         mark = len(self.serial_log) if after is None else after
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + timeout
         try:
             while needle not in ANSI.sub(b"", self.serial_log[mark:]):
                 self.serial_log.extend(read_available(self.port, deadline))
@@ -84,8 +84,8 @@ class Guest:
             key = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus"}.get(char, char)
             self.key(key)
 
-    def key(self, key, delay=0.045):
-        message = self.qmp("human-monitor-command", **{"command-line": f"sendkey {key} 25"})
+    def key(self, key, delay=0.045, hold=25):
+        message = self.qmp("human-monitor-command", **{"command-line": f"sendkey {key} {hold}"})
         if message:
             raise RuntimeError(message)
         time.sleep(delay)
@@ -281,7 +281,8 @@ def desktop(guest, resolution):
     (4, 4, 116, 26), launcher entries 24 px apart from y 36 starting at
     x 32, and About centred in the area below the Dock at (302, 256).
     """
-    guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0)
+    # GRUB also loads the 28 MB WAD from the CD, which takes a while in TCG.
+    guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0, timeout=90)
     home = guest.screen("desktop")
     pixels = home.split(b"\n", 3)[3]
     console_fraction = pixels.count(BACKDROP) * 3 / len(pixels)
@@ -379,9 +380,44 @@ def desktop(guest, resolution):
     guest.key("esc")
     guest.wait_for(b"SLC DESKTOP menu closed", start)
 
+    doom(guest)
+
     start = len(guest.serial_log)
     guest.serial(b"echo after\r")
     guest.wait_for(b"\r\nafter\r\n", start)
+
+
+def doom(guest):
+    """Open DOOM from the launcher, start E1M1, walk, show the automap."""
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    for _ in range(6):
+        guest.key("down")
+    start = len(guest.serial_log)
+    guest.key("ret")
+    guest.wait_for(b"SLC DESKTOP open doom", start)
+    time.sleep(0.5)
+    title = guest.screen("doom-title")
+    if b"SYLLASLOPOS: doom ready" in guest.serial_log:
+        start = len(guest.serial_log)
+        guest.key("ret")
+        guest.wait_for(b"SLC DESKTOP doom E1M1", start, timeout=30)
+        time.sleep(1.5)
+        level = guest.screen("doom-e1m1")
+        assert level != title, "starting E1M1 did not change the picture"
+        guest.key("up", delay=0.3, hold=700)
+        guest.key("left", delay=0.3, hold=300)
+        walked = guest.screen("doom-walk")
+        assert walked != level, "walking did not change the view"
+        guest.key("tab", delay=0.5)
+        guest.screen("doom-automap")
+        guest.key("tab", delay=0.2)
+    else:
+        print("note: no WAD in the image; checked DOOM's explanation only")
+    start = len(guest.serial_log)
+    guest.key("alt-f4")
+    guest.wait_for(b"SLC DESKTOP close doom", start)
 
 
 # Serial lines each fatal fault must produce, in order.
@@ -437,7 +473,7 @@ def main():
     guest = Guest(command, folder)
     try:
         guest.connect()
-        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0)
+        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0, timeout=90 if options.desktop else TIMEOUT)
         if options.fault:
             fault(guest, options.fault, options.resolution)
             print(f"PASS: fault {options.fault} reported" + (f" on VGA {options.resolution}" if options.resolution else " on COM1"))
