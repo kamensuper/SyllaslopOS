@@ -4,16 +4,19 @@
 //! (bevels, buttons, gradients, discs, rings and lines), the window
 //! schemes, the wallpapers, the Syllaslop emblem and the pointer.
 use super::dock;
+use super::theme;
 use crate::console::{Theme, Tone};
 use crate::graphics::{mix, Color, Font, Framebuffer, Ink, Rect, SMALL};
 
-pub const FACE: Color = Color(216, 213, 207);
-pub const FACE_DARK: Color = Color(198, 195, 188);
+// The widget kit takes its colours from the design tokens in theme.rs, so
+// programs, frames and the Dock share one palette.
+pub const FACE: Color = Color(234, 230, 222);
+pub const FACE_DARK: Color = Color(218, 213, 204);
 pub const HIGHLIGHT: Color = Color(255, 255, 255);
-pub const LIGHT_EDGE: Color = Color(238, 236, 232);
-pub const SHADOW: Color = Color(140, 137, 131);
-pub const DARK: Color = Color(58, 57, 55);
-pub const INK: Color = Color(16, 16, 20);
+pub const LIGHT_EDGE: Color = Color(246, 244, 239);
+pub const SHADOW: Color = theme::SOFT_LINE;
+pub const DARK: Color = theme::LINE;
+pub const INK: Color = theme::INK;
 pub const MUTED_LIGHT: Color = Color(98, 98, 106);
 pub const PAPER: Color = Color(255, 255, 255);
 pub const WHITE: Color = Color(255, 255, 255);
@@ -244,16 +247,22 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A push button with a centred label.
+    /// A push button with a centred label: a softly rounded, top-lit
+    /// shape that sinks (gradient reversed, label nudged) when `down`.
     pub fn button(&mut self, rect: Rect, label: &[u8], face: Color, ink: Color, down: bool) {
-        self.fill(rect.inset(2), face);
-        self.bevel(rect, !down);
+        let (top, bottom) = if down {
+            (mix(face, DARK, 30), mix(face, HIGHLIGHT, 60))
+        } else {
+            (mix(face, HIGHLIGHT, 150), mix(face, DARK, 18))
+        };
+        theme::rounded(self, rect, mix(face, DARK, 150), top, bottom);
         let mut text = centred(rect, label, &SMALL);
         if down {
             text.x += 1;
             text.y += 1;
         }
-        self.text(text, label, &SMALL, 1, ink, face);
+        let back = theme::rounded_back(rect, top, bottom);
+        self.label(text, label, &SMALL, ink, None, false, &back);
     }
 
     /// A radio button centred on (cx, cy).
