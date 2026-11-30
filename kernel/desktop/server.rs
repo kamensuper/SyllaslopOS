@@ -199,6 +199,36 @@ impl Server {
         self.selected_icon
     }
 
+    /// Hand DOOM its loaded game, or say why there is none.
+    pub fn attach_doom(&mut self, game: Result<crate::doom::Game, &'static str>) {
+        match game {
+            Ok(game) => self.apps.doom = Some(game),
+            Err(problem) => self.apps.doom_problem = problem,
+        }
+    }
+
+    /// Whether a DOOM window is showing and wants frames.
+    pub fn doom_visible(&self) -> bool {
+        self.apps.doom.is_some()
+            && self
+                .index(Program::Doom)
+                .is_some_and(|index| !self.stack[index].hidden)
+    }
+
+    /// Advance the game to `now_ms` with the keys held down. The world runs
+    /// only while its window has focus. Returns a map that just started.
+    pub fn animate(&mut self, now_ms: u64, controls: crate::doom::Controls) -> Option<[u8; 4]> {
+        if !self.doom_visible() {
+            return None;
+        }
+        let focused = self.focused() == Some(Program::Doom) && self.menu.is_none();
+        let game = self.apps.doom.as_mut()?;
+        if game.advance(now_ms, controls, focused) {
+            self.damage_content(Program::Doom);
+        }
+        self.apps.doom.as_mut()?.take_announcement()
+    }
+
     pub fn invalidate(&mut self) {
         self.damage.add(self.screen);
     }
@@ -333,9 +363,17 @@ impl Server {
         let mut painter = Painter::new(surface, clip);
         let style = Style::new(self.apps.terminal.theme);
         let wallpaper = self.apps.wallpaper;
-        canvas::backdrop(&mut painter, self.screen, wallpaper);
-        icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
-        for (index, window) in self.windows().iter().enumerate() {
+        // Every program fills its whole content area, so a clip inside the
+        // content of a window hides everything below that window.
+        let covering = self
+            .windows()
+            .iter()
+            .rposition(|w| !w.hidden && self.decorator.content(w.frame).intersect(clip) == clip);
+        if covering.is_none() {
+            canvas::backdrop(&mut painter, self.screen, wallpaper);
+            icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+        }
+        for (index, window) in self.windows().iter().enumerate().skip(covering.unwrap_or(0)) {
             if window.hidden || !painter.visible(window.frame) {
                 continue;
             }

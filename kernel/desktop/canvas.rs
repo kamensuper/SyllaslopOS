@@ -36,6 +36,12 @@ pub trait Surface {
     /// Lay text out in `rect` and write only inside `clip`.
     fn draw_text(&mut self, rect: Rect, clip: Rect, text: &[u8], font: &Font, scale: u32, ink: Ink);
     fn plot(&mut self, x: u32, y: u32, color: Color);
+    /// A run of pixels along row `y` from column `x`.
+    fn span(&mut self, x: u32, y: u32, colors: &[Color]) {
+        for (i, &color) in colors.iter().enumerate() {
+            self.plot(x + i as u32, y, color);
+        }
+    }
 }
 
 impl Surface for Framebuffer {
@@ -49,6 +55,10 @@ impl Surface for Framebuffer {
 
     fn plot(&mut self, x: u32, y: u32, color: Color) {
         self.pixel(x, y, color);
+    }
+
+    fn span(&mut self, x: u32, y: u32, colors: &[Color]) {
+        self.row(x, y, colors);
     }
 }
 
@@ -73,6 +83,21 @@ impl<'a> Painter<'a> {
 
     pub fn visible(&self, rect: Rect) -> bool {
         self.clip.intersects(rect)
+    }
+
+    /// A run of pixels starting at (x, y), cut to the clip.
+    pub fn pixels(&mut self, x: u32, y: u32, colors: &[Color]) {
+        let clip = self.clip;
+        if y < clip.y || y >= clip.bottom() {
+            return;
+        }
+        let start = x.max(clip.x);
+        let end = (x + colors.len() as u32).min(clip.right());
+        if start < end {
+            let skip = (start - x) as usize;
+            self.surface
+                .span(start, y, &colors[skip..skip + (end - start) as usize]);
+        }
     }
 
     pub fn fill(&mut self, rect: Rect, color: Color) {

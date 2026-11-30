@@ -1,10 +1,12 @@
 #![no_std]
 #![no_main]
 
+mod arena;
 mod bootinfo;
 mod console;
 mod crash;
 mod desktop;
+mod doom;
 mod graphics;
 mod input;
 mod interrupts;
@@ -12,6 +14,7 @@ mod io;
 mod paging;
 mod rtc;
 mod serial;
+mod timer;
 
 use core::arch::asm;
 use core::fmt::Write;

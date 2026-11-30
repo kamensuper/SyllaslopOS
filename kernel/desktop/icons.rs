@@ -14,6 +14,7 @@ pub enum Icon {
     Clock,
     Appearance,
     About,
+    Doom,
     Restart,
     Shutdown,
     Logo,
@@ -28,6 +29,7 @@ impl Icon {
             Program::Clock => Self::Clock,
             Program::Appearance => Self::Appearance,
             Program::About => Self::About,
+            Program::Doom => Self::Doom,
         }
     }
 }
@@ -92,6 +94,7 @@ pub fn draw(
             painter.fill(g.rect(15, 12, 3, 11), WHITE);
             painter.fill(g.rect(13, 22, 7, 2), WHITE);
         }
+        Icon::Doom => demon(painter, &g, back),
         Icon::Restart => power(painter, &g, Color(132, 218, 116), Color(26, 122, 40), true, back),
         Icon::Shutdown => power(painter, &g, Color(255, 136, 120), Color(168, 24, 20), false, back),
         Icon::Logo => {
@@ -222,14 +225,34 @@ fn power(
     }
 }
 
+/// A horned, grinning demon on a fiery badge.
+fn demon(p: &mut Painter<'_>, g: &Grid, back: &dyn Fn(u32) -> Color) {
+    let bone = Color(236, 224, 196);
+    p.line(g.point(9, 10), g.point(4, 1), g.len(3), mix(bone, DARK, 60));
+    p.line(g.point(23, 10), g.point(28, 1), g.len(3), mix(bone, DARK, 60));
+    p.line(g.point(9, 10), g.point(5, 2), g.len(2), bone);
+    p.line(g.point(23, 10), g.point(27, 2), g.len(2), bone);
+    badge(p, g, Color(255, 150, 60), Color(120, 12, 4), back);
+    let socket = Color(30, 0, 0);
+    p.fill(g.rect(9, 12, 6, 5), socket);
+    p.fill(g.rect(18, 12, 6, 5), socket);
+    p.fill(g.rect(11, 13, 2, 2), Color(255, 236, 80));
+    p.fill(g.rect(20, 13, 2, 2), Color(255, 236, 80));
+    p.fill(g.rect(9, 20, 15, 5), socket);
+    for tooth in 0..4 {
+        p.fill(g.rect(10 + tooth * 4, 20, 2, 3), bone);
+    }
+}
+
 /// The programs on the desktop, top to bottom.
-pub const DESKTOP: [Program; 6] = [
+pub const DESKTOP: [Program; 7] = [
     Program::Monitor,
     Program::Terminal,
     Program::Calculator,
     Program::Clock,
     Program::Appearance,
     Program::About,
+    Program::Doom,
 ];
 
 const SLOT_W: u32 = 88;
@@ -243,6 +266,7 @@ pub fn caption(program: Program) -> &'static str {
         Program::Clock => "Clock",
         Program::Appearance => "Appearance",
         Program::About => "About",
+        Program::Doom => "DOOM",
     }
 }
 

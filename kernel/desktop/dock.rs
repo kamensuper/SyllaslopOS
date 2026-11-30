@@ -21,7 +21,7 @@ const ROW: u32 = 24;
 const SEPARATOR: u32 = 9;
 const BANNER: u32 = 24;
 /// Menu entries before the separator: the programs.
-const PROGRAMS: usize = 6;
+const PROGRAMS: usize = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Item {
@@ -48,13 +48,14 @@ impl Item {
     }
 }
 
-pub const MENU: [Item; 8] = [
+pub const MENU: [Item; 9] = [
     Item::Launch(Program::Terminal),
     Item::Launch(Program::Monitor),
     Item::Launch(Program::Calculator),
     Item::Launch(Program::Clock),
     Item::Launch(Program::Appearance),
     Item::Launch(Program::About),
+    Item::Launch(Program::Doom),
     Item::Reboot,
     Item::Halt,
 ];

@@ -9,6 +9,8 @@ use super::canvas::{
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
 };
 use crate::console::{self, Console, Line, Services, Tone, View};
+use crate::doom::{self as game, Game};
+use crate::graphics::Color;
 use crate::graphics::{Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
 use crate::rtc::Time;
@@ -21,16 +23,18 @@ pub enum Program {
     Clock,
     Appearance,
     About,
+    Doom,
 }
 
 impl Program {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
         Self::Clock,
         Self::Appearance,
         Self::About,
+        Self::Doom,
     ];
 
     pub fn title(self) -> &'static str {
@@ -41,6 +45,7 @@ impl Program {
             Self::Clock => "Clock",
             Self::Appearance => "Appearance",
             Self::About => "About Syllaslop",
+            Self::Doom => "DOOM",
         }
     }
 
@@ -53,6 +58,7 @@ impl Program {
             Self::Clock => "clock",
             Self::Appearance => "appearance",
             Self::About => "about",
+            Self::Doom => "doom",
         }
     }
 
@@ -65,6 +71,8 @@ impl Program {
             Self::Clock => (228, 268),
             Self::Appearance => (380, 316),
             Self::About => (420, 290),
+            // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
+            Self::Doom => (648, 510),
         }
     }
 
@@ -79,7 +87,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About => (
+            Self::About | Self::Doom => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -130,6 +138,9 @@ pub struct Apps {
     monitor: Monitor,
     calculator: Calculator,
     pub wallpaper: Wallpaper,
+    pub doom: Option<Game>,
+    /// Why DOOM is unavailable, shown in its window.
+    pub doom_problem: &'static str,
 }
 
 impl Apps {
@@ -142,6 +153,8 @@ impl Apps {
             },
             calculator: Calculator::new(),
             wallpaper: Wallpaper::Ocean,
+            doom: None,
+            doom_problem: "No game data was loaded.",
         }
     }
 
@@ -173,6 +186,13 @@ impl Apps {
                 Key::Enter | Key::Escape => Reply::Close,
                 _ => Reply::Ignored,
             },
+            Program::Doom => {
+                // The game redraws on its next frame; nothing to repaint now.
+                if let Some(game) = self.doom.as_mut() {
+                    game.key(key);
+                }
+                Reply::Ignored
+            }
             Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
@@ -241,7 +261,72 @@ impl Apps {
                 accessories::appearance(painter, content, self.terminal.theme, self.wallpaper, style)
             }
             Program::About => accessories::about(painter, content, style),
+            Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
         }
+    }
+}
+
+/// The largest 4:3 rectangle centred in `area`.
+pub fn picture_rect(area: Rect) -> Rect {
+    let (w, h) = if area.w * 3 > area.h * 4 {
+        (area.h * 4 / 3, area.h)
+    } else {
+        (area.w, area.w * 3 / 4)
+    };
+    Rect::new(area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h)
+}
+
+/// DOOM's frame, scaled to fill the window at 4:3 with black bars.
+fn doom(painter: &mut Painter<'_>, content: Rect, game: Option<&Game>, problem: &str) {
+    let Some(game) = game else {
+        painter.fill(content, Color(0, 0, 0));
+        let lines: [&[u8]; 4] = [
+            b"DOOM needs its game data.",
+            problem.as_bytes(),
+            b"Put a DOOM 1 style IWAD (Freedoom works) at /boot/doom.wad;",
+            b"`make` fetches Freedoom 0.13 and adds it to the desktop image.",
+        ];
+        for (row, line) in lines.iter().enumerate() {
+            let y = content.y + 40 + row as u32 * (BODY.h + 8);
+            let fore = if row == 0 { Color(255, 80, 60) } else { LIGHT };
+            painter.text(Rect::new(content.x + 24, y, content.w.saturating_sub(48), BODY.h), line, &BODY, 1, fore, Color(0, 0, 0));
+        }
+        return;
+    };
+    let picture = picture_rect(content);
+    let black = Color(0, 0, 0);
+    painter.fill(Rect::new(content.x, content.y, content.w, picture.y - content.y), black);
+    painter.fill(Rect::new(content.x, picture.bottom(), content.w, content.bottom() - picture.bottom()), black);
+    painter.fill(Rect::new(content.x, picture.y, picture.x - content.x, picture.h), black);
+    painter.fill(Rect::new(picture.right(), picture.y, content.right() - picture.right(), picture.h), black);
+    let area = picture.intersect(painter.clip);
+    if area.is_empty() {
+        return;
+    }
+    let palette = game.palette();
+    let pixels = game.pixels();
+    let mut colors = [Color(0, 0, 0); 256];
+    for (index, color) in colors.iter_mut().enumerate() {
+        *color = Color(palette[index * 3], palette[index * 3 + 1], palette[index * 3 + 2]);
+    }
+    let mut row = [Color(0, 0, 0); 2048];
+    let width = (area.w as usize).min(row.len());
+    let mut columns = [0u16; 2048];
+    for (i, column) in columns[..width].iter_mut().enumerate() {
+        let x = area.x - picture.x + i as u32;
+        *column = (x as usize * game::WIDTH / picture.w as usize).min(game::WIDTH - 1) as u16;
+    }
+    let mut last = usize::MAX;
+    for y in area.y..area.bottom() {
+        let source = ((y - picture.y) as usize * game::HEIGHT / picture.h as usize).min(game::HEIGHT - 1);
+        if source != last {
+            let line = &pixels[source * game::WIDTH..(source + 1) * game::WIDTH];
+            for (out, &column) in row[..width].iter_mut().zip(&columns[..width]) {
+                *out = colors[usize::from(line[usize::from(column)])];
+            }
+            last = source;
+        }
+        painter.pixels(area.x, y, &row[..width]);
     }
 }
 

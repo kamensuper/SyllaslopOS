@@ -20,7 +20,10 @@ use core::fmt::Write;
 use apps::Program;
 use server::{Effects, Server};
 
-use crate::bootinfo::BootInfo;
+use crate::arena::Arena;
+use crate::bootinfo::{BootInfo, MAPPED_RAM};
+use crate::doom::{Controls, Game};
+use crate::timer::Clock;
 use crate::console::{self, Change, Services, Tone, View};
 use crate::graphics::Framebuffer;
 use crate::input::{Event, Keyboard, SerialKeys};
@@ -42,6 +45,16 @@ pub fn run(
     let video = frame.video();
     let mut services = Services::collect(boot, Some(video), true);
     let mut desk = Server::new(frame.bounds(), pointer);
+    // SAFETY: CPL0, interrupts masked; nothing else uses the PIT or port 0x61.
+    let clock = unsafe { Clock::calibrate() };
+    let game = load_doom(boot);
+    match &game {
+        Ok(_) => serial.write(b"SYLLASLOPOS: doom ready\r\n"),
+        Err(problem) => {
+            let _ = write!(serial, "SYLLASLOPOS: doom unavailable: {problem}\r\n");
+        }
+    }
+    desk.attach_doom(game);
     desk.open(Program::Terminal, &services);
     let terminal = desk.terminal_mut();
     terminal.log(
@@ -89,6 +102,12 @@ pub fn run(
             let effects = desk.serial_key(key, &services);
             settle(&mut serial, &mut keyboard, &mut desk, effects, true);
         }
+        if desk.doom_visible() {
+            if let Some(map) = desk.animate(clock.now_ms(), controls(&keyboard)) {
+                let name = core::str::from_utf8(&map).unwrap_or("?");
+                let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
+            }
+        }
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(rtc::now());
@@ -103,6 +122,51 @@ pub fn run(
         if !busy {
             core::hint::spin_loop();
         }
+    }
+}
+
+/// Find the WAD GRUB loaded as the `doom` module and give the game the
+/// largest stretch of free RAM above the kernel, the WAD and the boot data.
+fn load_doom(boot: Option<&BootInfo<'static>>) -> Result<Game, &'static str> {
+    const ALIGN: u64 = 2 << 20;
+    let boot = boot.ok_or("there is no boot information")?;
+    let module = boot
+        .module("doom")
+        .ok_or("GRUB loaded no WAD (expected /boot/doom.wad).")?;
+    if module.start < ALIGN {
+        return Err("the WAD overlaps the kernel");
+    }
+    let floor = module.end.max(boot.end()).max(ALIGN).div_ceil(ALIGN) * ALIGN;
+    let (start, end) = boot
+        .free_span(floor, MAPPED_RAM)
+        .ok_or("there is no free memory above the WAD")?;
+    // SAFETY: GRUB loaded the module into RAM inside the identity-mapped
+    // window and nothing writes it; it stays for the kernel's lifetime.
+    let data = unsafe {
+        core::slice::from_raw_parts(module.start as *const u8, (module.end - module.start) as usize)
+    };
+    // SAFETY: the span is usable RAM inside the identity map, above the
+    // kernel image, the module and the boot information; nothing else in
+    // the kernel allocates physical memory.
+    let mut arena = unsafe { Arena::new(start as usize, end as usize) };
+    Game::new(data, &mut arena)
+}
+
+/// The keys DOOM reads as held: arrows or WASD move, Alt or , and .
+/// strafe, Ctrl fires, Space or E opens doors, Shift runs.
+fn controls(keys: &Keyboard) -> Controls {
+    let held = |code: u16| i32::from(keys.held(code));
+    let (up, down) = (held(0x148) | held(0x11), held(0x150) | held(0x1f));
+    let (left, right) = (held(0x14b), held(0x14d));
+    let strafing = keys.held(0x38) || keys.held(0x138);
+    let sideways = held(0x20) - held(0x1e) + held(0x34) - held(0x33);
+    Controls {
+        forward: up - down,
+        strafe: sideways + if strafing { right - left } else { 0 },
+        turn: if strafing { 0 } else { left - right },
+        run: keys.held(0x2a) || keys.held(0x36),
+        fire: keys.held(0x1d) || keys.held(0x11d),
+        use_: keys.held(0x39) || keys.held(0x12),
     }
 }
 
