@@ -24,7 +24,16 @@ pub trait Decorator: Sync {
     /// The area a program may draw in, inside `frame`.
     fn content(&self, frame: Rect) -> Rect;
     fn hit(&self, frame: Rect, x: u32, y: u32) -> Hit;
-    fn draw(&self, painter: &mut Painter<'_>, frame: Rect, title: &str, focused: bool, style: &Style);
+    /// `hot` is the control under the pointer, which is drawn lit.
+    fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        frame: Rect,
+        title: &str,
+        focused: bool,
+        hot: Option<Hit>,
+        style: &Style,
+    );
     /// The resize grip, drawn over the content's bottom-right corner after
     /// the program has painted.
     fn grip(&self, painter: &mut Painter<'_>, frame: Rect, focused: bool);
@@ -122,10 +131,15 @@ impl Paint {
     }
 }
 
-fn control(painter: &mut Painter<'_>, rect: Rect, glyph: Glyph, paint: &Paint) {
-    theme::rounded(painter, rect, paint.edge, paint.face_top, paint.face_bottom);
+fn control(painter: &mut Painter<'_>, rect: Rect, glyph: Glyph, paint: &Paint, lit: bool) {
+    if lit {
+        // Under the pointer: brighter face, firmer edge, full-strength glyph.
+        theme::rounded(painter, rect, LINE, mix(paint.face_top, SHEEN, 160), paint.face_top);
+    } else {
+        theme::rounded(painter, rect, paint.edge, paint.face_top, paint.face_bottom);
+    }
     let (x, y) = (rect.x as i32, rect.y as i32);
-    let ink = paint.glyph;
+    let ink = if lit { LINE } else { paint.glyph };
     match glyph {
         Glyph::Close => {
             painter.line((x + 5, y + 5), (x + 10, y + 10), 2, ink);
@@ -169,7 +183,15 @@ impl Decorator for Meridian {
         }
     }
 
-    fn draw(&self, painter: &mut Painter<'_>, frame: Rect, title: &str, focused: bool, style: &Style) {
+    fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        frame: Rect,
+        title: &str,
+        focused: bool,
+        hot: Option<Hit>,
+        style: &Style,
+    ) {
         painter.outline(frame, LINE);
         painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
         painter.border(frame.inset(2), FRAME - 2, FACE_BOTTOM);
@@ -183,12 +205,12 @@ impl Decorator for Meridian {
         );
         let close = close_box(frame);
         let minimize = minimize_box(frame);
-        for (rect, glyph) in [
-            (close, Glyph::Close),
-            (minimize, Glyph::Minimize),
-            (zoom_box(frame), Glyph::Zoom),
+        for (rect, glyph, hit) in [
+            (close, Glyph::Close, Hit::Close),
+            (minimize, Glyph::Minimize, Hit::Minimize),
+            (zoom_box(frame), Glyph::Zoom, Hit::Zoom),
         ] {
-            control(painter, rect, glyph, &paint);
+            control(painter, rect, glyph, &paint, hot == Some(hit));
         }
         let (top, bottom) = (paint.top, paint.bottom);
         let back = |y: u32| canvas::shade(bar, top, bottom, y);

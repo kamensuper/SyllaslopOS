@@ -130,6 +130,8 @@ pub struct Server {
     pointer_enabled: bool,
     buttons: Buttons,
     drag: Option<Drag>,
+    /// The title bar control under the pointer, drawn lit.
+    hot: Option<(Program, Hit)>,
     /// The open launcher menu and its selected entry.
     menu: Option<usize>,
     clock: Option<Time>,
@@ -155,6 +157,7 @@ impl Server {
             pointer_enabled,
             buttons: Buttons::default(),
             drag: None,
+            hot: None,
             menu: None,
             clock: None,
             selected_icon: None,
@@ -316,6 +319,7 @@ impl Server {
         }
         let pressed = motion.buttons.left && !self.buttons.left;
         self.buttons = motion.buttons;
+        self.update_hot();
         match self.drag {
             Some(drag) if motion.buttons.left => self.drag_to(drag),
             Some(_) => self.drag = None,
@@ -385,6 +389,9 @@ impl Server {
                 window.frame,
                 window.program.title(),
                 focused,
+                self.hot
+                    .filter(|&(program, _)| program == window.program)
+                    .map(|(_, hit)| hit),
                 &style,
             );
             let content = self.decorator.content(window.frame);
@@ -627,6 +634,36 @@ impl Server {
             self.damage.add(old);
             self.damage.add(frame);
         }
+    }
+
+    /// Track which title bar control is under the pointer and repaint the
+    /// title bars whose highlight changes. Nothing is lit during a drag or
+    /// while the launcher menu is open.
+    fn update_hot(&mut self) {
+        let (x, y) = self.cursor;
+        let hot = if self.drag.is_some() || self.menu.is_some() {
+            None
+        } else {
+            self.windows()
+                .iter()
+                .rev()
+                .find(|window| !window.hidden && window.frame.contains(x, y))
+                .and_then(|window| match self.decorator.hit(window.frame, x, y) {
+                    hit @ (Hit::Close | Hit::Zoom | Hit::Minimize) => Some((window.program, hit)),
+                    _ => None,
+                })
+        };
+        if hot == self.hot {
+            return;
+        }
+        for (program, _) in [self.hot, hot].into_iter().flatten() {
+            if let Some(index) = self.index(program) {
+                let frame = self.stack[index].frame;
+                let top = self.decorator.content(frame).y.saturating_sub(frame.y);
+                self.damage.add(Rect::new(frame.x, frame.y, frame.w, top));
+            }
+        }
+        self.hot = hot;
     }
 
     /// Follow the pointer with the bottom-right corner of window `index`.
