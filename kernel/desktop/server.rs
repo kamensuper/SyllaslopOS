@@ -5,7 +5,7 @@ use core::fmt;
 
 use super::apps::{Apps, Program, Reply};
 use super::canvas::{self, Painter, Style, Surface};
-use super::decorator::{Decorator, Hit, CLASSIC};
+use super::decorator::{Decorator, Hit, MERIDIAN};
 use super::dock::{self, DockView, Item};
 use super::icons;
 use crate::console::{Change, Console, Services};
@@ -157,7 +157,7 @@ impl Server {
             clock: None,
             selected_icon: None,
             damage: Damage::new(),
-            decorator: &CLASSIC,
+            decorator: &MERIDIAN,
             apps: Apps::new(),
         }
     }
@@ -915,7 +915,7 @@ mod tests {
 
         desk.open(Program::Appearance, &services);
         let frame = desk.windows().last().unwrap().frame;
-        let content = CLASSIC.content(frame);
+        let content = MERIDIAN.content(frame);
         let amber = accessories::scheme_row(content, 1);
         point(&mut desk, &services, amber.x + 4, amber.y + 4);
         let effects = click(&mut desk, &services);

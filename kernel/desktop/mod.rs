@@ -14,6 +14,7 @@ mod decorator;
 mod dock;
 mod icons;
 mod server;
+mod theme;
 
 use core::fmt::Write;
 

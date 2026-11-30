@@ -5,7 +5,7 @@
 //! schemes, the wallpapers, the Syllaslop emblem and the pointer.
 use super::dock;
 use crate::console::{Theme, Tone};
-use crate::graphics::{mix, Color, Font, Framebuffer, Ink, Rect, BODY, SMALL};
+use crate::graphics::{mix, Color, Font, Framebuffer, Ink, Rect, SMALL};
 
 pub const FACE: Color = Color(216, 213, 207);
 pub const FACE_DARK: Color = Color(198, 195, 188);
@@ -561,7 +561,7 @@ impl Wallpaper {
     /// The colour `level` of the way down (0 at the top, 255 at the bottom).
     pub fn sample(self, level: u8) -> Color {
         let (a, b, c) = match self {
-            Self::Ocean => (Color(76, 130, 192), Color(30, 72, 132), Color(8, 22, 54)),
+            Self::Ocean => (Color(124, 152, 172), Color(68, 102, 132), Color(30, 48, 74)),
             Self::Dusk => (Color(30, 28, 82), Color(164, 82, 118), Color(250, 178, 104)),
             Self::Teal => return Color(0, 128, 128),
         };
@@ -578,33 +578,14 @@ impl Wallpaper {
     }
 }
 
-/// The desktop behind the windows: the wallpaper, and on the gradient
-/// wallpapers the emblem and wordmark in the lower right.
+/// The desktop behind the windows: the wallpaper alone. It carries no
+/// wordmark or emblem, so the desktop icons and windows are the only
+/// things that ask for attention.
 pub fn backdrop(painter: &mut Painter<'_>, screen: Rect, wallpaper: Wallpaper) {
     let clip = painter.clip;
     for y in clip.y.max(dock::HEIGHT)..clip.bottom() {
         painter.fill(Rect::new(clip.x, y, clip.w, 1), wallpaper.at(screen, y));
     }
-    if wallpaper == Wallpaper::Teal {
-        return;
-    }
-    let back = |y: u32| wallpaper.at(screen, y);
-    let r = 54;
-    let cx = screen.w as i32 - 170;
-    let cy = screen.h as i32 - 196;
-    emblem(painter, cx, cy, r, &back);
-    let mark = b"Syllaslop";
-    let width = mark.len() as u32 * BODY.w * 2;
-    let x = (cx - width as i32 / 2).max(0) as u32;
-    let y = (cy + r + 30).max(0) as u32;
-    let ink = mix(back(y), WHITE, 215);
-    painter.text_on(Rect::new(x, y, width, BODY.h * 2), mark, &BODY, 2, ink, &back);
-    let note = b"Desktop Edition";
-    let note_w = note.len() as u32 * SMALL.w;
-    let note_x = (cx - note_w as i32 / 2).max(0) as u32;
-    let note_y = y + BODY.h * 2 + 2;
-    let soft = mix(back(note_y), WHITE, 150);
-    painter.text_on(Rect::new(note_x, note_y, note_w, SMALL.h), note, &SMALL, 1, soft, &back);
 }
 
 /// The Syllaslop emblem: a glossy blue planet in a golden ring, whose far

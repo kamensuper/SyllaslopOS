@@ -2,7 +2,8 @@
 //! per open window and a tray clock, after Syllable's Dock. The launcher
 //! drops a menu with a lettered banner, as menus of that era did.
 use super::apps::Program;
-use super::canvas::{self, Painter, Style, DARK, FACE, HIGHLIGHT, INK, SHADOW};
+use super::canvas::{self, Painter, Style};
+use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, MENU_FACE, SHEEN, SOFT_LINE, WELL};
 use super::icons::{self, Icon};
 use crate::console::{Line, Tone};
 use crate::graphics::{mix, Color, Rect, SMALL};
@@ -10,10 +11,6 @@ use crate::rtc::Time;
 
 pub const HEIGHT: u32 = 34;
 
-const BAR_TOP: Color = Color(242, 240, 236);
-const BAR_BOTTOM: Color = Color(194, 191, 184);
-const TRAY: Color = Color(204, 201, 194);
-const PRESSED: Color = Color(236, 234, 230);
 const LAUNCHER_W: u32 = 116;
 const TRAY_W: u32 = 72;
 const TASK_MAX: u32 = 168;
@@ -107,26 +104,28 @@ pub const fn menu_item(screen: Rect, index: usize) -> Rect {
 pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockView) {
     let bar = bar(screen);
     if painter.visible(bar) {
-        painter.gradient(bar, BAR_TOP, BAR_BOTTOM);
-        painter.fill(Rect::new(0, 0, bar.w, 1), HIGHLIGHT);
-        painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SHADOW);
-        painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), DARK);
+        painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
+        painter.fill(Rect::new(0, 0, bar.w, 1), SHEEN);
+        painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SOFT_LINE);
+        painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), LINE);
 
         let button = launcher(screen);
         let open = view.menu.is_some();
-        let face = if open { mix(FACE, style.select, 48) } else { FACE };
-        painter.fill(button.inset(2), face);
-        painter.bevel(button, !open);
-        let shift = u32::from(open);
-        let back = |_: u32| face;
-        icons::draw(painter, Icon::Logo, button.x + 6 + shift, button.y + 5 + shift, 16, &back);
+        let (top, bottom) = if open {
+            (mix(MENU_FACE, style.select, 50), mix(FACE_BOTTOM, style.select, 80))
+        } else {
+            (MENU_FACE, FACE_BOTTOM)
+        };
+        theme::rounded(painter, button, SOFT_LINE, top, bottom);
+        let back = theme::rounded_back(button, top, bottom);
+        icons::draw(painter, Icon::Logo, button.x + 6, button.y + 5, 16, &back);
         painter.label(
-            Rect::new(button.x + 28 + shift, button.y + 5 + shift, button.w - 32, SMALL.h),
+            Rect::new(button.x + 28, button.y + 5, button.w - 32, SMALL.h),
             b"Syllaslop",
             &SMALL,
             INK,
             None,
-            true,
+            false,
             &back,
         );
 
@@ -137,14 +136,23 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
                 continue;
             }
             let focused = view.focused == Some(program);
-            let face = if focused { PRESSED } else { FACE };
-            painter.fill(rect.inset(2), face);
-            painter.bevel(rect, !focused);
-            let shift = u32::from(focused);
-            let back = |_: u32| face;
-            icons::draw(painter, Icon::of(program), rect.x + 5 + shift, rect.y + 5 + shift, 16, &back);
+            let (top, bottom, edge) = if focused {
+                (MENU_FACE, WELL, SOFT_LINE)
+            } else {
+                (FACE_TOP, FACE_BOTTOM, mix(SOFT_LINE, FACE_BOTTOM, 110))
+            };
+            theme::rounded(painter, rect, edge, top, bottom);
+            if focused {
+                // The focused window's task carries the scheme's accent.
+                painter.fill(
+                    Rect::new(rect.x + 4, rect.bottom() - 3, rect.w.saturating_sub(8), 2),
+                    style.select,
+                );
+            }
+            let back = theme::rounded_back(rect, top, bottom);
+            icons::draw(painter, Icon::of(program), rect.x + 5, rect.y + 5, 16, &back);
             painter.label(
-                Rect::new(rect.x + 26 + shift, rect.y + 5 + shift, rect.w.saturating_sub(30), SMALL.h),
+                Rect::new(rect.x + 26, rect.y + 5, rect.w.saturating_sub(30), SMALL.h),
                 program.title().as_bytes(),
                 &SMALL,
                 INK,
@@ -155,8 +163,8 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         }
 
         let tray = clock(screen);
-        painter.fill(tray.inset(1), TRAY);
-        painter.edges(tray, SHADOW, HIGHLIGHT);
+        let (top, bottom) = (WELL, mix(WELL, SHEEN, 90));
+        theme::rounded(painter, tray, SOFT_LINE, top, bottom);
         let label = match view.clock {
             Some(time) => Line::format(
                 Tone::Text,
@@ -165,7 +173,8 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             None => Line::format(Tone::Text, format_args!("--:--")),
         };
         let text = label.bytes();
-        painter.text(canvas::centred(tray, text, &SMALL), text, &SMALL, 1, INK, TRAY);
+        let back = theme::rounded_back(tray, top, bottom);
+        painter.label(canvas::centred(tray, text, &SMALL), text, &SMALL, INK, None, false, &back);
     }
 
     let Some(selected) = view.menu else {
@@ -175,9 +184,9 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
     if !painter.visible(frame) {
         return;
     }
-    painter.fill(frame.inset(2), FACE);
-    painter.outline(frame, DARK);
-    painter.edges(frame.inset(1), HIGHLIGHT, SHADOW);
+    painter.fill(frame.inset(2), MENU_FACE);
+    painter.outline(frame, LINE);
+    painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
     let banner = Rect::new(frame.x + 2, frame.y + 2, BANNER, frame.h - 4);
     painter.gradient(banner, style.title_bottom, style.title_top);
     let back = |y: u32| canvas::shade(banner, style.title_bottom, style.title_top, y);
@@ -204,23 +213,23 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             painter.separator(rect.x, rect.y - SEPARATOR / 2 - 1, rect.w);
         }
         let chosen = index == selected;
-        let (face, ink) = if chosen {
-            (style.select, style.select_ink)
-        } else {
-            (FACE, INK)
-        };
+        let (top, bottom) = (mix(style.select, SHEEN, 40), style.select);
         if chosen {
-            painter.fill(rect, face);
+            theme::rounded(painter, rect, mix(style.select, LINE, 70), top, bottom);
         }
-        let back = |_: u32| face;
-        icons::draw(painter, item.icon(), rect.x + 4, rect.y + 4, 16, &back);
-        painter.text(
+        let lit = theme::rounded_back(rect, top, bottom);
+        let plain = |_: u32| MENU_FACE;
+        let back: &dyn Fn(u32) -> Color = if chosen { &lit } else { &plain };
+        let ink = if chosen { style.select_ink } else { INK };
+        icons::draw(painter, item.icon(), rect.x + 4, rect.y + 4, 16, back);
+        painter.label(
             Rect::new(rect.x + 28, rect.y + 4, rect.w - 32, SMALL.h),
             item.label().as_bytes(),
             &SMALL,
-            1,
             ink,
-            face,
+            None,
+            false,
+            back,
         );
     }
 }
