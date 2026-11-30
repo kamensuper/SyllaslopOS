@@ -22,9 +22,11 @@ ANNOTATE = $(PYTHON) tools/ci-annotate.py
 
 ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
+DISK := $(BUILD)/disk.img
 IMAGE_DATE := 2025010100000000
 QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic user,model=e1000 \
+	-drive file="$(DISK)",format=raw,if=ide,index=0 -device AC97,audiodev=snd -audiodev none,id=snd \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
@@ -55,7 +57,19 @@ $(KERNEL): $(BUILD)/boot.o $(BUILD)/libkernel.a arch/x86_64/linker.ld Makefile
 		--build-id=none --strip-debug --fatal-warnings -z max-page-size=0x1000 -o $@ $(filter %.o %.a,$^)
 	$(GRUB_FILE) --is-x86-multiboot2 $@
 
-$(ISO): $(KERNEL) boot/grub/grub.cfg Makefile | wad
+# The FAT32 data disk. Rebuilt only when missing, so files saved inside
+# SyllaslopOS survive rebuilds of the kernel; `make disk` starts over.
+$(DISK): | tools/mkdisk.rs kernel/storage/fat.rs kernel/storage/sample.rs
+	mkdir -p "$(BUILD)"
+	rustc --edition=2021 -O -o "$(BUILD)/mkdisk" tools/mkdisk.rs
+	"$(BUILD)/mkdisk" "$(DISK)"
+
+.PHONY: disk
+disk:
+	rm -f "$(DISK)"
+	$(MAKE) "$(DISK)"
+
+$(ISO): $(KERNEL) $(DISK) boot/grub/grub.cfg Makefile | wad
 	@set -eu; stage=$$(mktemp -d "$(BUILD)/iso.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \
