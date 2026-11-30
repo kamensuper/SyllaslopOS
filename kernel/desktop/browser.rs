@@ -1,0 +1,507 @@
+//! Wander, the web browser: a toolbar with Back, Reload, Home and an
+//! address field, the page itself with a scroll bar, and a status line.
+//! Pages come from the built-in `about:` set or over HTTP from `net`.
+
+use super::apps::Reply;
+use super::canvas::{Painter, Style, FACE};
+use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, SHEEN, SOFT_LINE, WELL};
+use crate::graphics::{mix, Color, Rect, SMALL};
+use crate::input::Key;
+use crate::net;
+use crate::web::{self, pages, Page};
+
+const BAR: u32 = 34;
+const STATUS: u32 = 20;
+const SCROLL: u32 = 14;
+const MARGIN_X: u32 = 12;
+const MARGIN_Y: u32 = 8;
+const HISTORY: usize = 16;
+
+pub struct Browser {
+    page: Option<&'static mut Page>,
+    scroll: u32,
+    editing: bool,
+    address: [u8; 256],
+    address_len: usize,
+    history: [[u8; 256]; HISTORY],
+    history_len: [usize; HISTORY],
+    depth: usize,
+    status: [u8; 120],
+    status_len: usize,
+    /// The page width the last window size called for.
+    width: u32,
+    /// The viewport height, for paging and clamping the scroll.
+    view_h: u32,
+}
+
+pub fn toolbar(c: Rect) -> Rect {
+    Rect::new(c.x, c.y, c.w, BAR)
+}
+pub fn back_button(c: Rect) -> Rect {
+    Rect::new(c.x + 6, c.y + 5, 48, 24)
+}
+pub fn reload_button(c: Rect) -> Rect {
+    Rect::new(c.x + 58, c.y + 5, 60, 24)
+}
+pub fn home_button(c: Rect) -> Rect {
+    Rect::new(c.x + 122, c.y + 5, 52, 24)
+}
+pub fn go_button(c: Rect) -> Rect {
+    Rect::new(c.right().saturating_sub(44), c.y + 5, 38, 24)
+}
+pub fn address_field(c: Rect) -> Rect {
+    let x = c.x + 182;
+    Rect::new(x, c.y + 5, go_button(c).x.saturating_sub(x + 6), 24)
+}
+pub fn viewport(c: Rect) -> Rect {
+    Rect::new(c.x, c.y + BAR, c.w.saturating_sub(SCROLL), c.h.saturating_sub(BAR + STATUS))
+}
+fn scrollbar(c: Rect) -> Rect {
+    let v = viewport(c);
+    Rect::new(v.right(), v.y, SCROLL, v.h)
+}
+fn status_bar(c: Rect) -> Rect {
+    Rect::new(c.x, c.bottom().saturating_sub(STATUS), c.w, STATUS)
+}
+
+fn copy(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+impl Browser {
+    pub fn new() -> Self {
+        Self {
+            page: None,
+            scroll: 0,
+            editing: false,
+            address: [0; 256],
+            address_len: 0,
+            history: [[0; 256]; HISTORY],
+            history_len: [0; HISTORY],
+            depth: 0,
+            status: [0; 120],
+            status_len: 0,
+            width: 720,
+            view_h: 400,
+        }
+    }
+
+    fn set_status(&mut self, text: &[u8]) {
+        self.status_len = copy(&mut self.status, text);
+    }
+
+    /// First open: claim the page storage and show the start page.
+    pub fn opened(&mut self) {
+        if self.page.is_none() {
+            self.page = web::page();
+            if self.page.is_some() {
+                self.go(b"about:home", false);
+            } else {
+                self.set_status(b"No memory for pages.");
+            }
+        }
+    }
+
+    /// The window is now `content`: lay the page out to fit.
+    pub fn resized(&mut self, content: Rect) {
+        let v = viewport(content);
+        self.view_h = v.h;
+        self.width = v.w.saturating_sub(2 * MARGIN_X).max(120);
+        if let Some(page) = self.page.as_deref_mut() {
+            if page.width != self.width && page.source_len > 0 {
+                page.layout(self.width);
+            }
+        }
+        self.clamp();
+    }
+
+    fn clamp(&mut self) {
+        let height = self.page.as_deref().map_or(0, |p| p.out.height + MARGIN_Y);
+        self.scroll = self.scroll.min(height.saturating_sub(self.view_h));
+    }
+
+    /// Open `url`, following up to five redirects.
+    pub fn go(&mut self, url: &[u8], remember: bool) {
+        let mut target = [0u8; 256];
+        let mut len = {
+            let url = trim(url);
+            let has_scheme = url.windows(3).any(|w| w == b"://") || starts(url, b"about:");
+            if has_scheme {
+                copy(&mut target, url)
+            } else {
+                let n = copy(&mut target, b"http://");
+                n + copy(&mut target[n..], url)
+            }
+        };
+        let width = self.width;
+        let Some(page) = self.page.as_deref_mut() else {
+            return;
+        };
+        if remember && page.url_len > 0 {
+            if self.depth == HISTORY {
+                self.history.copy_within(1.., 0);
+                self.history_len.copy_within(1.., 0);
+                self.depth -= 1;
+            }
+            self.history_len[self.depth] = copy(&mut self.history[self.depth], page.url());
+            self.depth += 1;
+        }
+        let mut problem: Option<(&[u8], &[u8])> = None;
+        for _ in 0..5 {
+            let url = &target[..len];
+            if starts(url, b"about:") {
+                match pages::about(url) {
+                    Some(html) => page.load(html),
+                    None => problem = Some((b"No such page", b"Wander has no built-in page by that name.")),
+                }
+                break;
+            }
+            if starts(url, b"https://") {
+                problem = Some((
+                    b"Secure sites are not supported yet",
+                    b"This page needs HTTPS (TLS), which Wander does not speak yet. Try the http:// address, or open it through FrogFind, which fetches modern sites and simplifies them.",
+                ));
+                break;
+            }
+            match net::get(url, &mut page.source) {
+                Ok(response) if (300..400).contains(&response.status) && response.location_len > 0 => {
+                    let mut next = [0u8; 256];
+                    let n = web::resolve(url, &response.location[..response.location_len], &mut next);
+                    target = next;
+                    len = n;
+                    continue;
+                }
+                Ok(response) => {
+                    page.source_len = response.body_len;
+                    page.width = 0;
+                    if response.status >= 400 {
+                        let mut copy_head = [0u8; 2048];
+                        let n = response.body_len.min(copy_head.len());
+                        copy_head[..n].copy_from_slice(&page.source[..n]);
+                        if n == 0 {
+                            problem = Some((b"The server reported an error", b"The page could not be found or the server failed."));
+                        }
+                    }
+                    if !response.html {
+                        // Show plain text as preformatted, escaping nothing:
+                        // most text has no markup to misread.
+                    }
+                    break;
+                }
+                Err(message) => {
+                    problem = Some((b"Could not load the page", message.as_bytes()));
+                    break;
+                }
+            }
+        }
+        let url_now = target;
+        if let Some((heading, detail)) = problem {
+            let mut html = [0u8; 2048];
+            let n = pages::error(&mut html, heading, detail, &url_now[..len]);
+            page.load(&html[..n]);
+        }
+        page.set_url(&url_now[..len]);
+        page.layout(width);
+        self.address_len = copy(&mut self.address, &url_now[..len]);
+        self.scroll = 0;
+        self.editing = false;
+        let status: &[u8] = if page.js.status_len > 0 { page.js.status() } else if problem.is_some() { b"Failed" } else { b"Done" };
+        let mut s = [0u8; 120];
+        let n = copy(&mut s, status);
+        self.set_status(&s[..n]);
+    }
+
+    fn back(&mut self) -> bool {
+        if self.depth == 0 {
+            return false;
+        }
+        self.depth -= 1;
+        let mut url = [0u8; 256];
+        let n = self.history_len[self.depth];
+        url[..n].copy_from_slice(&self.history[self.depth][..n]);
+        self.go(&url[..n], false);
+        true
+    }
+
+    fn reload(&mut self) {
+        let mut url = [0u8; 256];
+        let n = self.page.as_deref().map_or(0, |p| copy(&mut url, p.url()));
+        if n > 0 {
+            self.go(&url[..n], false);
+        }
+    }
+
+    pub fn key(&mut self, key: Key) -> Reply {
+        if self.editing {
+            match key {
+                Key::Char(c) if (32..=126).contains(&c) && self.address_len < self.address.len() => {
+                    self.address[self.address_len] = c;
+                    self.address_len += 1;
+                }
+                Key::Backspace | Key::Erase => self.address_len = self.address_len.saturating_sub(1),
+                Key::Enter => {
+                    let mut url = [0u8; 256];
+                    let n = copy(&mut url, &self.address[..self.address_len]);
+                    self.go(&url[..n], true);
+                }
+                Key::Escape | Key::Tab => {
+                    self.editing = false;
+                    let n = self.page.as_deref().map_or(0, |p| copy(&mut self.address, p.url()));
+                    self.address_len = n;
+                }
+                _ => return Reply::Ignored,
+            }
+            return Reply::Redraw;
+        }
+        let line = 3 * 18;
+        let page = self.view_h.saturating_sub(36).max(line);
+        match key {
+            Key::Down => self.scroll += line,
+            Key::Up => self.scroll = self.scroll.saturating_sub(line),
+            Key::PageDown | Key::Char(b' ') => self.scroll += page,
+            Key::PageUp => self.scroll = self.scroll.saturating_sub(page),
+            Key::Home => self.scroll = 0,
+            Key::End => self.scroll = u32::MAX,
+            Key::Backspace => {
+                if !self.back() {
+                    return Reply::Ignored;
+                }
+            }
+            Key::Tab => {
+                self.editing = true;
+                self.address_len = 0;
+            }
+            Key::Char(b'r') => self.reload(),
+            _ => return Reply::Ignored,
+        }
+        self.clamp();
+        Reply::Redraw
+    }
+
+    pub fn click(&mut self, c: Rect, x: u32, y: u32) -> Reply {
+        if back_button(c).contains(x, y) {
+            self.back();
+        } else if reload_button(c).contains(x, y) {
+            self.reload();
+        } else if home_button(c).contains(x, y) {
+            self.go(b"about:home", true);
+        } else if address_field(c).contains(x, y) {
+            if !self.editing {
+                self.editing = true;
+                self.address_len = 0;
+            }
+        } else if go_button(c).contains(x, y) {
+            let mut url = [0u8; 256];
+            let n = copy(&mut url, &self.address[..self.address_len]);
+            self.go(&url[..n], true);
+        } else if scrollbar(c).contains(x, y) {
+            let thumb = self.thumb(c);
+            let page = self.view_h.saturating_sub(36);
+            if y < thumb.y {
+                self.scroll = self.scroll.saturating_sub(page);
+            } else if y >= thumb.bottom() {
+                self.scroll += page;
+            }
+            self.clamp();
+        } else if viewport(c).contains(x, y) {
+            let v = viewport(c);
+            let px = x.saturating_sub(v.x + MARGIN_X);
+            let py = (y - v.y + self.scroll).saturating_sub(MARGIN_Y);
+            let Some(page) = self.page.as_deref() else {
+                return Reply::Ignored;
+            };
+            let Some(href) = page.link_at(px, py) else {
+                if self.editing {
+                    self.editing = false;
+                    self.address_len = copy(&mut self.address, page.url());
+                    return Reply::Redraw;
+                }
+                return Reply::Ignored;
+            };
+            let mut url = [0u8; 256];
+            let n = web::resolve(page.url(), href, &mut url);
+            self.go(&url[..n], true);
+        } else {
+            return Reply::Ignored;
+        }
+        Reply::Redraw
+    }
+
+    fn thumb(&self, c: Rect) -> Rect {
+        let track = scrollbar(c);
+        let total = self.page.as_deref().map_or(1, |p| p.out.height + MARGIN_Y).max(1);
+        if total <= track.h {
+            return Rect::new(track.x + 2, track.y + 2, SCROLL - 4, track.h.saturating_sub(4));
+        }
+        let h = (track.h as u64 * track.h as u64 / total as u64).max(24) as u32;
+        let room = track.h.saturating_sub(h + 4);
+        let y = track.y + 2 + (room as u64 * self.scroll as u64 / (total - track.h).max(1) as u64) as u32;
+        Rect::new(track.x + 2, y.min(track.bottom().saturating_sub(h + 2)), SCROLL - 4, h)
+    }
+
+    pub fn draw(&self, painter: &mut Painter<'_>, c: Rect, style: &Style) {
+        // Toolbar.
+        let bar = toolbar(c);
+        painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
+        painter.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), SOFT_LINE);
+        let can_back = self.depth > 0;
+        painter.button(back_button(c), b"Back", FACE, if can_back { INK } else { SOFT_LINE }, false);
+        painter.button(reload_button(c), b"Reload", FACE, INK, false);
+        painter.button(home_button(c), b"Home", FACE, INK, false);
+        painter.button(go_button(c), b"Go", style.select, style.select_ink, false);
+        let field = address_field(c);
+        let edge = if self.editing { style.select } else { SOFT_LINE };
+        theme::rounded(painter, field, edge, Color(255, 255, 255), Color(250, 250, 248));
+        let text: &[u8] = if self.editing || self.page.is_none() {
+            &self.address[..self.address_len]
+        } else {
+            self.page.as_deref().map_or(&b""[..], |p| p.url())
+        };
+        let inner = Rect::new(field.x + 6, field.y + 4, field.w.saturating_sub(12), SMALL.h);
+        let fits = (inner.w / SMALL.w) as usize;
+        let shown = &text[text.len().saturating_sub(fits)..];
+        painter.text(inner, shown, &SMALL, 1, INK, Color(253, 253, 252));
+        if self.editing {
+            let caret_x = inner.x + shown.len() as u32 * SMALL.w;
+            painter.fill(Rect::new(caret_x.min(inner.right()), inner.y, 1, SMALL.h), INK);
+        }
+
+        // Page.
+        let v = viewport(c);
+        let (background, scroll) = match self.page.as_deref() {
+            Some(p) => (p.out.background, self.scroll),
+            None => (web::PAPER, 0),
+        };
+        painter.fill(v, background);
+        if let Some(page) = self.page.as_deref() {
+            let mut inside = painter.clipped(v);
+            let ox = v.x + MARGIN_X;
+            let top = scroll;
+            let bottom = scroll + v.h;
+            let place = |r: Rect| -> Option<Rect> {
+                let y = r.y + MARGIN_Y;
+                if y + r.h <= top || y >= bottom {
+                    return None;
+                }
+                Some(Rect::new(ox + r.x, (v.y + y).checked_sub(top)?, r.w, r.h))
+            };
+            for fill in &page.out.fills[..page.out.nfills] {
+                // Fills that start above the viewport are clipped from the top.
+                let r = fill.rect;
+                let y = r.y + MARGIN_Y;
+                if y + r.h <= top || y >= bottom {
+                    continue;
+                }
+                let screen_y = (v.y + y) as i64 - top as i64;
+                let (sy, sh) = if screen_y < v.y as i64 {
+                    (v.y, (r.h as i64 - (v.y as i64 - screen_y)).max(0) as u32)
+                } else {
+                    (screen_y as u32, r.h)
+                };
+                inside.fill(Rect::new(ox + r.x, sy, r.w, sh), fill.color);
+            }
+            for run in &page.out.runs[..page.out.nruns] {
+                let Some(r) = place(run.rect()) else {
+                    continue;
+                };
+                let text = page.text(run);
+                if run.big {
+                    inside.text(r, text, run.font(), 2, run.color, run.back);
+                } else {
+                    let back = run.back;
+                    inside.label(r, text, run.font(), run.color, None, run.bold, &move |_| back);
+                }
+                if run.underline {
+                    let skip = if text.first() == Some(&b' ') { run.font().w * run.scale() } else { 0 };
+                    inside.fill(Rect::new(r.x + skip, r.bottom().saturating_sub(2), r.w.saturating_sub(skip), 1), run.color);
+                }
+            }
+        }
+
+        // Scroll bar.
+        let track = scrollbar(c);
+        painter.fill(track, WELL);
+        painter.fill(Rect::new(track.x, track.y, 1, track.h), SOFT_LINE);
+        let thumb = self.thumb(c);
+        theme::rounded(painter, thumb, SOFT_LINE, mix(FACE_TOP, SHEEN, 80), FACE_BOTTOM);
+
+        // Status line.
+        let line = status_bar(c);
+        painter.fill(line, FACE_BOTTOM);
+        painter.fill(Rect::new(line.x, line.y, line.w, 1), SOFT_LINE);
+        let title = self.page.as_deref().map_or(&b""[..], |p| p.title());
+        let left = Rect::new(line.x + 8, line.y + 2, line.w.saturating_sub(16) / 2, SMALL.h);
+        painter.text(left, &self.status[..self.status_len], &SMALL, 1, INK, FACE_BOTTOM);
+        let tw = (title.len() as u32 * SMALL.w).min(line.w / 2 - 16);
+        let right = Rect::new(line.right().saturating_sub(tw + 8), line.y + 2, tw, SMALL.h);
+        painter.text(right, title, &SMALL, 1, mix(INK, FACE_BOTTOM, 90), FACE_BOTTOM);
+        let _ = LINE;
+    }
+}
+
+fn starts(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn trim(mut s: &[u8]) -> &[u8] {
+    while s.first().is_some_and(|b| b.is_ascii_whitespace()) {
+        s = &s[1..];
+    }
+    while s.last().is_some_and(|b| b.is_ascii_whitespace()) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_navigate_and_back_returns() {
+        let mut b = Browser::new();
+        b.opened();
+        let c = Rect::new(0, 0, 760, 500);
+        b.resized(c);
+        assert_eq!(b.page.as_deref().unwrap().url(), b"about:home");
+        // Find the "How Wander works" link and click it.
+        let (x, y) = {
+            let page = b.page.as_deref().unwrap();
+            let run = page.out.runs[..page.out.nruns]
+                .iter()
+                .find(|r| r.link != 0 && page.href(r.link) == Some(&b"about:help"[..]))
+                .copied()
+                .unwrap();
+            let v = viewport(c);
+            (v.x + MARGIN_X + run.x + 4, v.y + MARGIN_Y + run.y + 4)
+        };
+        assert_eq!(b.click(c, x, y), Reply::Redraw);
+        assert_eq!(b.page.as_deref().unwrap().url(), b"about:help");
+        assert_eq!(b.key(Key::Backspace), Reply::Redraw);
+        assert_eq!(b.page.as_deref().unwrap().url(), b"about:home");
+    }
+
+    #[test]
+    fn typed_addresses_and_failures_show_pages() {
+        let mut b = Browser::new();
+        b.opened();
+        b.resized(Rect::new(0, 0, 700, 480));
+        b.key(Key::Tab);
+        for &ch in b"example.com" {
+            b.key(Key::Char(ch));
+        }
+        b.key(Key::Enter);
+        let page = b.page.as_deref().unwrap();
+        assert_eq!(page.url(), b"http://example.com");
+        // The host build has no network card: an error page explains.
+        assert_eq!(page.title(), b"Problem loading page");
+        b.go(b"https://example.com", true);
+        let text: std::string::String = {
+            let page = b.page.as_deref().unwrap();
+            page.out.runs[..page.out.nruns].iter().map(|r| std::string::String::from_utf8_lossy(page.text(r)).into_owned()).collect()
+        };
+        assert!(text.contains("HTTPS"), "{text}");
+    }
+}

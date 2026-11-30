@@ -8,10 +8,12 @@ mod doom;
 mod graphics;
 mod input;
 mod io;
+mod net;
 mod paging;
 mod rtc;
 mod serial;
 mod timer;
+mod web;
 
 fn halt() -> ! {
     unreachable!("the host tests never halt the machine")

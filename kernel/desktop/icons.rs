@@ -17,6 +17,7 @@ pub enum Icon {
     Doom,
     Restart,
     Shutdown,
+    Browser,
     Logo,
 }
 
@@ -30,6 +31,7 @@ impl Icon {
             Program::Appearance => Self::Appearance,
             Program::About => Self::About,
             Program::Doom => Self::Doom,
+            Program::Browser => Self::Browser,
         }
     }
 }
@@ -38,7 +40,7 @@ impl Icon {
 /// `BAKED`, 16x16 then 32x32 pixels of straight RGBA.
 static BAKED_PIXELS: &[u8] = include_bytes!("assets/icons.bin");
 
-const BAKED: [Icon; 9] = [
+const BAKED: [Icon; 10] = [
     Icon::Computer,
     Icon::Terminal,
     Icon::Calculator,
@@ -48,6 +50,7 @@ const BAKED: [Icon; 9] = [
     Icon::Doom,
     Icon::Restart,
     Icon::Shutdown,
+    Icon::Browser,
 ];
 
 const SMALL_BYTES: usize = 16 * 16 * 4;
@@ -116,7 +119,7 @@ pub fn draw(
 }
 
 /// The programs on the desktop, top to bottom.
-pub const DESKTOP: [Program; 7] = [
+pub const DESKTOP: [Program; 8] = [
     Program::Monitor,
     Program::Terminal,
     Program::Calculator,
@@ -124,6 +127,7 @@ pub const DESKTOP: [Program; 7] = [
     Program::Appearance,
     Program::About,
     Program::Doom,
+    Program::Browser,
 ];
 
 const SLOT_W: u32 = 88;
@@ -138,6 +142,7 @@ pub fn caption(program: Program) -> &'static str {
         Program::Appearance => "Appearance",
         Program::About => "About",
         Program::Doom => "DOOM",
+        Program::Browser => "Wander",
     }
 }
 

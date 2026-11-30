@@ -9,6 +9,7 @@
 //! desktop. Everything here is bounded: no heap, one window per program.
 mod accessories;
 mod apps;
+mod browser;
 mod canvas;
 mod decorator;
 mod dock;

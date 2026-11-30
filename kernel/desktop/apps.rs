@@ -4,6 +4,7 @@
 //! System Monitor runs the console's inspection commands, Calculator its
 //! evaluator, and Appearance its `theme` command.
 use super::accessories::{self, Calculator};
+use super::browser::Browser;
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
@@ -24,10 +25,11 @@ pub enum Program {
     Appearance,
     About,
     Doom,
+    Browser,
 }
 
 impl Program {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
@@ -35,6 +37,7 @@ impl Program {
         Self::Appearance,
         Self::About,
         Self::Doom,
+        Self::Browser,
     ];
 
     pub fn title(self) -> &'static str {
@@ -46,6 +49,7 @@ impl Program {
             Self::Appearance => "Appearance",
             Self::About => "About Syllaslop",
             Self::Doom => "DOOM",
+            Self::Browser => "Wander",
         }
     }
 
@@ -59,6 +63,7 @@ impl Program {
             Self::Appearance => "appearance",
             Self::About => "about",
             Self::Doom => "doom",
+            Self::Browser => "browser",
         }
     }
 
@@ -73,6 +78,7 @@ impl Program {
             Self::About => (420, 290),
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
             Self::Doom => (648, 510),
+            Self::Browser => (800, 580),
         }
     }
 
@@ -87,7 +93,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom => (
+            Self::About | Self::Doom | Self::Browser => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -141,6 +147,7 @@ pub struct Apps {
     pub doom: Option<Game>,
     /// Why DOOM is unavailable, shown in its window.
     pub doom_problem: &'static str,
+    pub browser: Browser,
 }
 
 impl Apps {
@@ -155,6 +162,7 @@ impl Apps {
             wallpaper: Wallpaper::Ocean,
             doom: None,
             doom_problem: "No game data was loaded.",
+            browser: Browser::new(),
         }
     }
 
@@ -165,6 +173,16 @@ impl Apps {
     pub fn opened(&mut self, program: Program, services: &Services) {
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
+        }
+        if program == Program::Browser {
+            self.browser.opened();
+        }
+    }
+
+    /// The window of `program` now has `content` to draw in.
+    pub fn resized(&mut self, program: Program, content: Rect) {
+        if program == Program::Browser {
+            self.browser.resized(content);
         }
     }
 
@@ -193,6 +211,7 @@ impl Apps {
                 }
                 Reply::Ignored
             }
+            Program::Browser => self.browser.key(key),
             Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
@@ -216,6 +235,7 @@ impl Apps {
             Program::Calculator => accessories::calculator_click(&mut self.calculator, content, x, y),
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
+            Program::Browser => self.browser.click(content, x, y),
             _ => Reply::Ignored,
         }
     }
@@ -262,6 +282,7 @@ impl Apps {
             }
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
+            Program::Browser => self.browser.draw(painter, content, style),
         }
     }
 }

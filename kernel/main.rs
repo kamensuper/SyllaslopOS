@@ -11,10 +11,12 @@ mod graphics;
 mod input;
 mod interrupts;
 mod io;
+mod net;
 mod paging;
 mod rtc;
 mod serial;
 mod timer;
+mod web;
 
 use core::arch::asm;
 use core::fmt::Write;

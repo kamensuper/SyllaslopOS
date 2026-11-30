@@ -496,6 +496,7 @@ impl Server {
         };
         self.depth += 1;
         self.apps.opened(program, services);
+        self.apps.resized(program, self.decorator.content(frame));
         self.damage.add(frame);
         self.damage_dock();
         fx.notice = Some(Notice::Opened(program));
@@ -567,6 +568,7 @@ impl Server {
         let new = window.frame;
         self.damage.add(old);
         self.damage.add(new);
+        self.apps.resized(program, self.decorator.content(new));
         fx.notice = Some(Notice::Zoomed(program));
     }
 
@@ -745,6 +747,7 @@ impl Server {
             self.stack[index].restore = None;
             self.damage.add(old);
             self.damage.add(frame);
+            self.apps.resized(drag.program, self.decorator.content(frame));
         }
     }
 

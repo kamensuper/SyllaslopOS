@@ -24,7 +24,7 @@ ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
 IMAGE_DATE := 2025010100000000
 QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
-	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic none \
+	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic user,model=e1000 \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
