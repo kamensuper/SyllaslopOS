@@ -1,8 +1,8 @@
-//! Icons, drawn from shapes rather than stored bitmaps, so one design
-//! serves the 16-pixel menu and Dock size and the 32-pixel desktop size,
-//! and the desktop icons that open programs.
+//! Icons and the desktop icons that open programs. Program icons are
+//! Tango artwork (public domain) baked at 16 and 32 pixels by
+//! tools/bake-icons.py; the Syllaslop emblem is drawn from shapes.
 use super::apps::Program;
-use super::canvas::{self, Painter, Style, Wallpaper, DARK, SHADOW, WHITE};
+use super::canvas::{self, Painter, Style, Wallpaper, WHITE};
 use super::dock;
 use crate::graphics::{mix, Color, Rect, SMALL};
 
@@ -34,41 +34,68 @@ impl Icon {
     }
 }
 
-/// Maps the 32-unit design grid onto an icon `size` pixels square.
-#[derive(Clone, Copy)]
-struct Grid {
-    x: u32,
-    y: u32,
-    size: u32,
+/// The baked icon table (see tools/bake-icons.py): for each icon in
+/// `BAKED`, 16x16 then 32x32 pixels of straight RGBA.
+static BAKED_PIXELS: &[u8] = include_bytes!("assets/icons.bin");
+
+const BAKED: [Icon; 9] = [
+    Icon::Computer,
+    Icon::Terminal,
+    Icon::Calculator,
+    Icon::Clock,
+    Icon::Appearance,
+    Icon::About,
+    Icon::Doom,
+    Icon::Restart,
+    Icon::Shutdown,
+];
+
+const SMALL_BYTES: usize = 16 * 16 * 4;
+const LARGE_BYTES: usize = 32 * 32 * 4;
+
+/// The baked pixels of `icon` at `size`, if it has them at that size.
+fn bitmap(icon: Icon, size: u32) -> Option<&'static [u8]> {
+    let index = BAKED.iter().position(|&baked| baked == icon)?;
+    let base = index * (SMALL_BYTES + LARGE_BYTES);
+    let (start, len) = match size {
+        16 => (base, SMALL_BYTES),
+        32 => (base + SMALL_BYTES, LARGE_BYTES),
+        _ => return None,
+    };
+    BAKED_PIXELS.get(start..start + len)
 }
 
-impl Grid {
-    fn at(&self, unit: u32) -> u32 {
-        unit * self.size / 32
-    }
-
-    fn rect(&self, gx: u32, gy: u32, gw: u32, gh: u32) -> Rect {
-        let (x0, x1) = (self.at(gx), self.at(gx + gw));
-        let (y0, y1) = (self.at(gy), self.at(gy + gh));
-        Rect::new(
-            self.x + x0,
-            self.y + y0,
-            (x1 - x0).max(1),
-            (y1 - y0).max(1),
-        )
-    }
-
-    fn point(&self, gx: u32, gy: u32) -> (i32, i32) {
-        ((self.x + self.at(gx)) as i32, (self.y + self.at(gy)) as i32)
-    }
-
-    fn len(&self, units: u32) -> i32 {
-        self.at(units).max(1) as i32
+/// Blend straight-alpha pixels over the background `back` gives, writing
+/// only the runs that are not fully transparent.
+fn blit(painter: &mut Painter<'_>, pixels: &[u8], x: u32, y: u32, size: u32, back: &dyn Fn(u32) -> Color) {
+    let mut row = [Color(0, 0, 0); 32];
+    for r in 0..size {
+        let yy = y + r;
+        let behind = back(yy);
+        let mut run: Option<u32> = None;
+        for c in 0..=size {
+            let alpha = if c < size {
+                pixels[((r * size + c) * 4 + 3) as usize]
+            } else {
+                0
+            };
+            if alpha == 0 {
+                if let Some(start) = run.take() {
+                    painter.pixels(x + start, yy, &row[start as usize..c as usize]);
+                }
+                continue;
+            }
+            let at = ((r * size + c) * 4) as usize;
+            let ink = Color(pixels[at], pixels[at + 1], pixels[at + 2]);
+            row[c as usize] = mix(behind, ink, alpha);
+            run.get_or_insert(c);
+        }
     }
 }
 
 /// Draw `icon` at (x, y), `size` pixels square, over a background whose
-/// row colours `back` gives.
+/// row colours `back` gives. Program icons come from the baked Tango
+/// artwork; the Syllaslop emblem is drawn, since it scales to any size.
 pub fn draw(
     painter: &mut Painter<'_>,
     icon: Icon,
@@ -80,168 +107,12 @@ pub fn draw(
     if !painter.visible(Rect::new(x, y, size, size)) {
         return;
     }
-    let g = Grid { x, y, size };
-    match icon {
-        Icon::Computer => monitor(painter, &g, Color(208, 205, 198), false),
-        Icon::Terminal => monitor(painter, &g, Color(92, 94, 106), true),
-        Icon::Calculator => calculator(painter, &g),
-        Icon::Clock => clock(painter, &g, back),
-        Icon::Appearance => palette(painter, &g, back),
-        Icon::About => {
-            badge(painter, &g, Color(124, 184, 255), Color(20, 70, 176), back);
-            painter.fill(g.rect(15, 7, 3, 3), WHITE);
-            painter.fill(g.rect(13, 12, 5, 2), WHITE);
-            painter.fill(g.rect(15, 12, 3, 11), WHITE);
-            painter.fill(g.rect(13, 22, 7, 2), WHITE);
-        }
-        Icon::Doom => demon(painter, &g, back),
-        Icon::Restart => power(painter, &g, Color(132, 218, 116), Color(26, 122, 40), true, back),
-        Icon::Shutdown => power(painter, &g, Color(255, 136, 120), Color(168, 24, 20), false, back),
-        Icon::Logo => {
-            let (cx, cy) = g.point(16, 16);
-            canvas::emblem(painter, cx, cy, g.len(9), back);
-        }
+    if let Some(pixels) = bitmap(icon, size) {
+        blit(painter, pixels, x, y, size, back);
+        return;
     }
-}
-
-fn monitor(p: &mut Painter<'_>, g: &Grid, case: Color, terminal: bool) {
-    p.fill(g.rect(2, 2, 28, 21), DARK);
-    let body = g.rect(3, 3, 26, 19);
-    p.fill(body, case);
-    p.edges(body, mix(case, WHITE, 150), mix(case, DARK, 120));
-    let screen = g.rect(6, 6, 20, 13);
-    if terminal {
-        let glass = Color(6, 10, 8);
-        let green = Color(96, 236, 128);
-        p.fill(screen, glass);
-        p.fill(g.rect(8, 8, 6, 2), green);
-        p.fill(g.rect(8, 12, 12, 2), mix(glass, green, 150));
-        p.fill(g.rect(8, 16, 3, 2), green);
-        p.fill(g.rect(12, 16, 3, 2), WHITE);
-    } else {
-        let sky = Color(112, 172, 242);
-        p.gradient(screen, sky, Color(20, 52, 140));
-        p.fill(g.rect(8, 8, 9, 1), mix(sky, WHITE, 140));
-    }
-    p.fill(g.rect(13, 23, 6, 3), SHADOW);
-    p.fill(g.rect(7, 26, 18, 4), DARK);
-    p.fill(g.rect(8, 26, 16, 3), case);
-    p.fill(g.rect(24, 20, 2, 1), Color(70, 210, 90));
-}
-
-fn calculator(p: &mut Painter<'_>, g: &Grid) {
-    p.fill(g.rect(6, 1, 20, 30), DARK);
-    let body = g.rect(7, 2, 18, 28);
-    p.fill(body, Color(84, 88, 102));
-    p.edges(body, Color(140, 146, 160), Color(40, 42, 50));
-    p.fill(g.rect(9, 4, 14, 7), Color(30, 40, 30));
-    p.fill(g.rect(10, 5, 12, 5), Color(178, 208, 150));
-    p.fill(g.rect(16, 6, 5, 3), Color(40, 60, 36));
-    for row in 0..4 {
-        for col in 0..3 {
-            let face = if col == 2 && row >= 2 {
-                Color(240, 150, 60)
-            } else {
-                Color(226, 226, 230)
-            };
-            p.fill(g.rect(9 + col * 5, 13 + row * 4, 4, 3), face);
-        }
-    }
-}
-
-fn clock(p: &mut Painter<'_>, g: &Grid, back: &dyn Fn(u32) -> Color) {
-    let (cx, cy) = g.point(16, 16);
-    let rim = Color(70, 72, 82);
-    let (top, size) = (g.y, g.size);
-    let face = move |y: u32| {
-        mix(WHITE, Color(214, 210, 198), (y.saturating_sub(top) * 255 / size.max(1)).min(255) as u8)
-    };
-    p.disk(cx, cy, g.len(14), &|_| rim, back);
-    p.disk(cx, cy, g.len(12), &face, &|_| rim);
-    let ink = Color(40, 40, 48);
-    for (gx, gy, gw, gh) in [(15, 5, 2, 3), (15, 24, 2, 3), (5, 15, 3, 2), (24, 15, 3, 2)] {
-        p.fill(g.rect(gx, gy, gw, gh), ink);
-    }
-    let thick = (g.size / 16) as i32;
-    p.line((cx, cy), g.point(16, 8), thick, ink);
-    p.line((cx, cy), g.point(21, 19), thick, ink);
-    p.fill(g.rect(15, 15, 2, 2), Color(200, 30, 30));
-}
-
-fn palette(p: &mut Painter<'_>, g: &Grid, back: &dyn Fn(u32) -> Color) {
-    let (cx, cy) = g.point(15, 16);
-    let edge = Color(150, 112, 64);
-    let wood = Color(234, 208, 160);
-    p.disk(cx, cy, g.len(14), &|_| edge, back);
-    p.disk(cx, cy, g.len(13), &|_| wood, &|_| edge);
-    for (gx, gy, color) in [
-        (9, 12, Color(222, 46, 46)),
-        (16, 8, Color(52, 176, 72)),
-        (23, 12, Color(48, 96, 226)),
-        (10, 20, Color(250, 206, 40)),
-    ] {
-        let (dx, dy) = g.point(gx, gy);
-        p.disk(dx, dy, g.len(3), &|_| color, &|_| wood);
-    }
-    p.line(g.point(18, 29), g.point(28, 19), g.len(2), Color(120, 70, 30));
-    p.fill(g.rect(27, 16, 3, 3), Color(30, 30, 30));
-}
-
-fn badge(p: &mut Painter<'_>, g: &Grid, light: Color, dark: Color, back: &dyn Fn(u32) -> Color) {
-    let (cx, cy) = g.point(16, 16);
-    let (top, size) = (g.y, g.size);
-    let fill = move |y: u32| mix(light, dark, (y.saturating_sub(top) * 255 / size.max(1)).min(255) as u8);
-    let rim = mix(dark, Color(0, 0, 0), 90);
-    p.disk(cx, cy, g.len(14), &|_| rim, back);
-    p.disk(cx, cy, g.len(13), &fill, &|_| rim);
-    let glow = |y: u32| mix(fill(y), WHITE, 100);
-    p.disk(cx - g.len(3), cy - g.len(5), g.len(5), &glow, &fill);
-}
-
-fn power(
-    p: &mut Painter<'_>,
-    g: &Grid,
-    light: Color,
-    dark: Color,
-    restart: bool,
-    back: &dyn Fn(u32) -> Color,
-) {
-    badge(p, g, light, dark, back);
-    let (cx, cy) = g.point(16, 17);
-    let r = g.len(8);
-    p.ring(cx, cy, r, r, g.len(2), -r / 3, r, WHITE);
-    if restart {
-        // An arrowhead on the left end of the ring, pointing up.
-        let (ax, ay) = g.point(8, 14);
-        let n = g.len(3);
-        for step in 0..n {
-            let half = n - step;
-            let x = (ax - half).max(0) as u32;
-            let y = (ay - step).max(0) as u32;
-            p.fill(Rect::new(x, y, (2 * half) as u32, 1), WHITE);
-        }
-    } else {
-        p.fill(g.rect(15, 5, 2, 11), WHITE);
-    }
-}
-
-/// A horned, grinning demon on a fiery badge.
-fn demon(p: &mut Painter<'_>, g: &Grid, back: &dyn Fn(u32) -> Color) {
-    let bone = Color(236, 224, 196);
-    p.line(g.point(9, 10), g.point(4, 1), g.len(3), mix(bone, DARK, 60));
-    p.line(g.point(23, 10), g.point(28, 1), g.len(3), mix(bone, DARK, 60));
-    p.line(g.point(9, 10), g.point(5, 2), g.len(2), bone);
-    p.line(g.point(23, 10), g.point(27, 2), g.len(2), bone);
-    badge(p, g, Color(255, 150, 60), Color(120, 12, 4), back);
-    let socket = Color(30, 0, 0);
-    p.fill(g.rect(9, 12, 6, 5), socket);
-    p.fill(g.rect(18, 12, 6, 5), socket);
-    p.fill(g.rect(11, 13, 2, 2), Color(255, 236, 80));
-    p.fill(g.rect(20, 13, 2, 2), Color(255, 236, 80));
-    p.fill(g.rect(9, 20, 15, 5), socket);
-    for tooth in 0..4 {
-        p.fill(g.rect(10 + tooth * 4, 20, 2, 3), bone);
-    }
+    let (cx, cy) = (x as i32 + size as i32 / 2, y as i32 + size as i32 / 2);
+    canvas::emblem(painter, cx, cy, (size as i32 * 9 / 32).max(1), back);
 }
 
 /// The programs on the desktop, top to bottom.

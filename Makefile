@@ -8,7 +8,7 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
+KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
@@ -28,11 +28,15 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+.PHONY: all icons wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(BUILD):
 	mkdir -p $@
+
+# Rebake the desktop icons after changing assets/icons (output is committed).
+icons:
+	$(PYTHON) tools/bake-icons.py
 
 # Never fails the build: offline, the desktop explains that DOOM has no data.
 wad:
