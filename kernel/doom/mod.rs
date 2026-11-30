@@ -468,6 +468,7 @@ impl Game {
     }
 
     fn draw_intermission(&mut self) {
+        let name = self.map_name();
         let pixels = &mut *self.renderer.pixels;
         pixels.fill(0);
         let mut back = *b"WIMAP0\0\0";
@@ -476,7 +477,6 @@ impl Game {
             hud::picture(pixels, &self.gfx, b"INTERPIC", 0, 0);
         }
         hud::shade(pixels, &self.gfx, 40, 30, 240, 140, 22);
-        let name = self.map_name();
         let mut title = [0u8; 16];
         title[..4].copy_from_slice(&name);
         title[4..13].copy_from_slice(b" FINISHED");
