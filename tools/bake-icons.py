@@ -14,7 +14,7 @@ import sys
 import zlib
 from pathlib import Path
 
-ORDER = ["computer", "terminal", "calculator", "clock", "appearance", "about", "games", "restart", "shutdown", "browser"]
+ORDER = ["computer", "terminal", "calculator", "clock", "appearance", "about", "games", "restart", "shutdown", "browser", "folder", "textfile", "audiofile", "htmlfile", "files", "editor", "media"]
 SIZES = [16, 32]
 
 

@@ -5,6 +5,8 @@
 //! evaluator, and Appearance its `theme` command.
 use super::accessories::{self, Calculator};
 use super::browser::Browser;
+use super::editor::Editor;
+use super::files::{Files, Open};
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
@@ -26,10 +28,12 @@ pub enum Program {
     About,
     Doom,
     Browser,
+    Files,
+    Editor,
 }
 
 impl Program {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
@@ -38,6 +42,8 @@ impl Program {
         Self::About,
         Self::Doom,
         Self::Browser,
+        Self::Files,
+        Self::Editor,
     ];
 
     pub fn title(self) -> &'static str {
@@ -50,6 +56,8 @@ impl Program {
             Self::About => "About Syllaslop",
             Self::Doom => "DOOM",
             Self::Browser => "Wander",
+            Self::Files => "Files",
+            Self::Editor => "Text Editor",
         }
     }
 
@@ -64,6 +72,8 @@ impl Program {
             Self::About => "about",
             Self::Doom => "doom",
             Self::Browser => "browser",
+            Self::Files => "files",
+            Self::Editor => "editor",
         }
     }
 
@@ -79,6 +89,8 @@ impl Program {
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
             Self::Doom => (648, 510),
             Self::Browser => (800, 580),
+            Self::Files => (720, 470),
+            Self::Editor => (660, 480),
         }
     }
 
@@ -93,7 +105,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom | Self::Browser => (
+            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -116,6 +128,8 @@ pub enum Reply {
     Restyle,
     /// The program asks for its window to close.
     Close,
+    /// Open (or raise) another program.
+    Open(Program),
 }
 
 const TABS: [(&str, &str); 4] = [
@@ -148,6 +162,8 @@ pub struct Apps {
     /// Why DOOM is unavailable, shown in its window.
     pub doom_problem: &'static str,
     pub browser: Browser,
+    pub files: Files,
+    pub editor: Editor,
 }
 
 impl Apps {
@@ -163,6 +179,8 @@ impl Apps {
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
+            files: Files::new(),
+            editor: Editor::new(),
         }
     }
 
@@ -174,15 +192,42 @@ impl Apps {
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
         }
-        if program == Program::Browser {
-            self.browser.opened();
+        match program {
+            Program::Browser => self.browser.opened(),
+            Program::Files => self.files.refresh(),
+            Program::Editor => self.editor.opened(),
+            _ => {}
+        }
+    }
+
+    /// Act on what Files asked for: hand the path to the right program.
+    fn launch(&mut self, open: Option<Open>) -> Reply {
+        match open {
+            None => Reply::Ignored,
+            Some(Open::Nothing) => Reply::Redraw,
+            Some(Open::Program(program, path, n)) => {
+                match program {
+                    Program::Editor => self.editor.load(&path[..n]),
+                    Program::Browser => {
+                        self.browser.opened();
+                        let mut url = [0u8; 300];
+                        let k = storage_url(&path[..n], &mut url);
+                        self.browser.go(&url[..k], true);
+                    }
+                    _ => {}
+                }
+                Reply::Open(program)
+            }
         }
     }
 
     /// The window of `program` now has `content` to draw in.
     pub fn resized(&mut self, program: Program, content: Rect) {
-        if program == Program::Browser {
-            self.browser.resized(content);
+        match program {
+            Program::Browser => self.browser.resized(content),
+            Program::Files => self.files.resized(content),
+            Program::Editor => self.editor.resized(content),
+            _ => {}
         }
     }
 
@@ -212,6 +257,11 @@ impl Apps {
                 Reply::Ignored
             }
             Program::Browser => self.browser.key(key),
+            Program::Editor => self.editor.key(key),
+            Program::Files => {
+                let open = self.files.key(key);
+                self.launch(open)
+            }
             Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
@@ -236,6 +286,11 @@ impl Apps {
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser.click(content, x, y),
+            Program::Editor => self.editor.click(content, x, y),
+            Program::Files => {
+                let open = self.files.click(content, x, y);
+                self.launch(open)
+            }
             _ => Reply::Ignored,
         }
     }
@@ -283,6 +338,8 @@ impl Apps {
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
             Program::Browser => self.browser.draw(painter, content, style),
+            Program::Files => self.files.draw(painter, content, style),
+            Program::Editor => self.editor.draw(painter, content, style),
         }
     }
 }
@@ -645,4 +702,14 @@ mod tests {
         assert_eq!(reply, Reply::Restyle);
         assert_eq!(apps.wallpaper, Wallpaper::Teal);
     }
+}
+
+/// `file://` plus the disk path, for Wander.
+fn storage_url(path: &[u8], out: &mut [u8]) -> usize {
+    let prefix = b"file://";
+    let n = prefix.len().min(out.len());
+    out[..n].copy_from_slice(&prefix[..n]);
+    let k = path.len().min(out.len() - n);
+    out[n..n + k].copy_from_slice(&path[..k]);
+    n + k
 }

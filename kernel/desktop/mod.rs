@@ -10,6 +10,8 @@
 mod accessories;
 mod apps;
 mod browser;
+mod editor;
+mod files;
 mod canvas;
 mod decorator;
 mod dock;

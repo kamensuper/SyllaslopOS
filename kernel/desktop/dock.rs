@@ -218,7 +218,9 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
 
 /// The desktop's right-click menu: the programs worth opening from the
 /// desktop itself.
-pub const CONTEXT: [Program; 4] = [
+pub const CONTEXT: [Program; 6] = [
+    Program::Files,
+    Program::Browser,
     Program::Terminal,
     Program::Monitor,
     Program::Appearance,

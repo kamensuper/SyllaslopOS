@@ -612,10 +612,10 @@ impl Server {
 
     fn deliver(&mut self, program: Program, key: Key, services: &Services, fx: &mut Effects) {
         let reply = self.apps.key(program, key, services);
-        self.apply(program, reply, fx);
+        self.apply(program, reply, services, fx);
     }
 
-    fn apply(&mut self, program: Program, reply: Reply, fx: &mut Effects) {
+    fn apply(&mut self, program: Program, reply: Reply, services: &Services, fx: &mut Effects) {
         match reply {
             Reply::Ignored => {}
             Reply::Redraw => self.damage_content(program),
@@ -630,6 +630,13 @@ impl Server {
             }
             Reply::Restyle => self.invalidate(),
             Reply::Close => self.close(program, fx),
+            Reply::Open(other) => {
+                self.damage_content(program);
+                if self.is_open(other) {
+                    self.damage_content(other);
+                }
+                self.open_into(other, services, fx);
+            }
         }
     }
 
@@ -807,7 +814,7 @@ impl Server {
             Hit::Content => {
                 let content = self.decorator.content(window.frame);
                 let reply = self.apps.click(window.program, content, x, y, services);
-                self.apply(window.program, reply, fx);
+                self.apply(window.program, reply, services, fx);
             }
             Hit::Border | Hit::Outside => {}
         }
@@ -1000,7 +1007,7 @@ mod tests {
         desk.motion(right(true), &services);
         desk.motion(right(false), &services);
         let frame = dock::context_frame(SCREEN, 600, 400);
-        let about = dock::context_item(frame, 3);
+        let about = dock::context_item(frame, 5);
         point(&mut desk, &services, about.x + 30, about.y + 10);
         assert_eq!(
             click(&mut desk, &services).notice,
