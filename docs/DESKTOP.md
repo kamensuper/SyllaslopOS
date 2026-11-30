@@ -21,17 +21,21 @@ remains the default boot and the recovery path.
 
 ## Look
 
-Grey bevelled widgets, gradient title bars, etched group boxes, radio
-buttons and push buttons come from `desktop/canvas.rs`. Icons are drawn
-from shapes in `desktop/icons.rs`, so one design serves the 16-pixel menu
-and Dock size and the 32-pixel desktop size. Text over gradients is drawn
+The shared colour roles, window metrics and the rounded-box shape live in
+`desktop/theme.rs`, and the decorator, the Dock and the menus all draw
+with them. Windows use the Meridian decorator: a 3-pixel frame, a title
+bar in the scheme's colours with the title centred, rounded close,
+minimise and zoom controls, and a quieter, desaturated look when a window
+is in the background. Program icons are Tango artwork baked at 16 and 32
+pixels (see `docs/ASSETS.md`). Etched group boxes, radio buttons and push
+buttons come from `desktop/canvas.rs`. Text over gradients is drawn
 one scanline at a time against the colour really behind it, so the
 anti-aliased edges stay clean.
 
 Three window schemes follow the console themes: Syllable Blue
 (`graphite`), BeOS Amber (`ember`) and Photon Grey (`mono`). Three
-wallpapers are available: Deep Ocean and Dusk, both with the ringed
-Syllaslop emblem, and Classic Teal.
+plain wallpapers are available: Deep Ocean, Dusk and Classic Teal. None
+of them carries a wordmark or emblem.
 
 ## Programs
 
@@ -53,6 +57,7 @@ Syllaslop emblem, and Classic Teal.
 | Click a desktop icon, then click it again | Select it, then open its program |
 | Click a window | Focus and raise it |
 | Drag a title bar | Move the window inside the area below the Dock |
+| Drag the dotted corner grip | Resize the window, no smaller than its program's preferred size |
 | Title bar buttons | Close (left), minimise and zoom (right). Zoom again to restore |
 | Click a Dock task button | Raise that window, restore it if minimised, or minimise it if it is already in front |
 | Alt+Tab, Alt+F4 | Bring the next window forward, close the focused one |
@@ -68,11 +73,12 @@ Window events are logged on COM1 as `SLC DESKTOP open terminal`,
 | --- | --- |
 | `kernel/desktop/mod.rs` | Run loop: polls i8042 and COM1, dispatches, mirrors the Terminal, repaints damage |
 | `kernel/desktop/server.rs` | The appserver: stack, focus, minimise, zoom, drag, menu, desktop icons, damage list, back-to-front paint |
-| `kernel/desktop/decorator.rs` | `Decorator` trait and the `Classic` decorator |
+| `kernel/desktop/theme.rs` | Design tokens: colour roles, metrics, the rounded box |
+| `kernel/desktop/decorator.rs` | `Decorator` trait and the `Meridian` decorator, with its resize grip |
 | `kernel/desktop/dock.rs` | Dock layout, launcher menu entries and drawing |
 | `kernel/desktop/apps.rs` | Program list and placement, Terminal and System Monitor |
 | `kernel/desktop/accessories.rs` | Calculator, Clock, Appearance and About |
-| `kernel/desktop/icons.rs` | Shape-drawn icons and the desktop icon column |
+| `kernel/desktop/icons.rs` | Baked bitmap icons, the drawn emblem, and the desktop icon column |
 | `kernel/desktop/canvas.rs` | `Surface`, the clipping `Painter`, the widget kit, schemes, wallpapers, emblem and pointer |
 | `kernel/input.rs` | PS/2 mouse packets on the i8042 auxiliary port, desktop key chords |
 | `kernel/rtc.rs` | CMOS clock for the Dock and Clock |
@@ -88,7 +94,7 @@ paint with all programs open and checks it stays inside the clip.
 
 Input is polled because there are no device IRQs yet. The pointer is a
 PS/2 mouse; there is no USB HID or absolute tablet. Each program has at
-most one window, windows cannot be resized, and programs run inside the
+most one window, windows only grow beyond their preferred size, and programs run inside the
 kernel rather than as isolated processes. The clocks show the CMOS time,
 usually UTC in a VM. There is no file system yet, so there is no file
 manager. When IRQs, IPC and processes exist, the appserver can move out of
