@@ -212,31 +212,83 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         if index == PROGRAMS {
             painter.separator(rect.x, rect.y - SEPARATOR / 2 - 1, rect.w);
         }
-        let chosen = index == selected;
-        let (top, bottom) = (mix(style.select, SHEEN, 40), style.select);
-        if chosen {
-            theme::rounded(painter, rect, mix(style.select, LINE, 70), top, bottom);
-        }
-        let lit = theme::rounded_back(rect, top, bottom);
-        let plain = |_: u32| MENU_FACE;
-        let back: &dyn Fn(u32) -> Color = if chosen { &lit } else { &plain };
-        let ink = if chosen { style.select_ink } else { INK };
-        icons::draw(painter, item.icon(), rect.x + 4, rect.y + 4, 16, back);
-        painter.label(
-            Rect::new(rect.x + 28, rect.y + 4, rect.w - 32, SMALL.h),
-            item.label().as_bytes(),
-            &SMALL,
-            ink,
-            None,
-            false,
-            back,
-        );
+        row(painter, rect, item.icon(), item.label().as_bytes(), index == selected, style);
+    }
+}
+
+/// The desktop's right-click menu: the programs worth opening from the
+/// desktop itself.
+pub const CONTEXT: [Program; 4] = [
+    Program::Terminal,
+    Program::Monitor,
+    Program::Appearance,
+    Program::About,
+];
+
+const CONTEXT_W: u32 = 184;
+
+/// Where the context menu opens for a right click at (x, y): below and to
+/// the right of the pointer, pushed back inside the screen and below the
+/// Dock.
+pub fn context_frame(screen: Rect, x: u32, y: u32) -> Rect {
+    let h = 8 + CONTEXT.len() as u32 * ROW;
+    let x = x.min(screen.w.saturating_sub(CONTEXT_W));
+    let y = y.max(HEIGHT).min(screen.h.saturating_sub(h));
+    Rect::new(x, y, CONTEXT_W, h)
+}
+
+pub const fn context_item(frame: Rect, index: usize) -> Rect {
+    Rect::new(frame.x + 4, frame.y + 4 + index as u32 * ROW, frame.w - 8, ROW)
+}
+
+/// One menu row: an icon and a label, lit when `chosen`.
+fn row(painter: &mut Painter<'_>, rect: Rect, icon: Icon, label: &[u8], chosen: bool, style: &Style) {
+    let (top, bottom) = (mix(style.select, SHEEN, 40), style.select);
+    if chosen {
+        theme::rounded(painter, rect, mix(style.select, LINE, 70), top, bottom);
+    }
+    let lit = theme::rounded_back(rect, top, bottom);
+    let plain = |_: u32| MENU_FACE;
+    let back: &dyn Fn(u32) -> Color = if chosen { &lit } else { &plain };
+    let ink = if chosen { style.select_ink } else { INK };
+    icons::draw(painter, icon, rect.x + 4, rect.y + 4, 16, back);
+    painter.label(
+        Rect::new(rect.x + 28, rect.y + 4, rect.w.saturating_sub(32), SMALL.h),
+        label,
+        &SMALL,
+        ink,
+        None,
+        false,
+        back,
+    );
+}
+
+pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usize>, style: &Style) {
+    if !painter.visible(frame) {
+        return;
+    }
+    painter.fill(frame.inset(2), MENU_FACE);
+    painter.outline(frame, LINE);
+    painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
+    for (index, &program) in CONTEXT.iter().enumerate() {
+        let rect = context_item(frame, index);
+        row(painter, rect, Icon::of(program), program.title().as_bytes(), selected == Some(index), style);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_context_menu_stays_on_screen() {
+        let screen = Rect::new(0, 0, 640, 480);
+        for (x, y) in [(0, 0), (639, 479), (320, 10)] {
+            let frame = context_frame(screen, x, y);
+            assert_eq!(frame.intersect(screen), frame);
+            assert!(frame.y >= HEIGHT);
+        }
+    }
 
     #[test]
     fn dock_parts_fit_the_narrowest_display() {

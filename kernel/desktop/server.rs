@@ -27,6 +27,13 @@ pub struct Window {
     pub restore: Option<Rect>,
 }
 
+/// The open desktop context menu.
+#[derive(Clone, Copy, Debug)]
+struct Context {
+    frame: Rect,
+    selected: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     program: Program,
@@ -132,6 +139,8 @@ pub struct Server {
     drag: Option<Drag>,
     /// The title bar control under the pointer, drawn lit.
     hot: Option<(Program, Hit)>,
+    /// The desktop's right-click menu, when open.
+    context: Option<Context>,
     /// The open launcher menu and its selected entry.
     menu: Option<usize>,
     clock: Option<Time>,
@@ -158,6 +167,7 @@ impl Server {
             buttons: Buttons::default(),
             drag: None,
             hot: None,
+            context: None,
             menu: None,
             clock: None,
             selected_icon: None,
@@ -318,8 +328,17 @@ impl Server {
             }
         }
         let pressed = motion.buttons.left && !self.buttons.left;
+        let secondary = motion.buttons.right && !self.buttons.right;
         self.buttons = motion.buttons;
         self.update_hot();
+        if self.context.is_some() {
+            self.context_motion(x, y, pressed || secondary, services, &mut fx);
+            return fx;
+        }
+        if secondary && self.drag.is_none() {
+            self.open_context(x, y);
+            return fx;
+        }
         match self.drag {
             Some(drag) if motion.buttons.left => self.drag_to(drag),
             Some(_) => self.drag = None,
@@ -409,6 +428,9 @@ impl Server {
             clock: self.clock,
         };
         dock::draw(&mut painter, self.screen, &style, &view);
+        if let Some(context) = self.context {
+            dock::draw_context(&mut painter, context.frame, context.selected, &style);
+        }
         if self.pointer_enabled {
             canvas::cursor(&mut painter, self.cursor);
         }
@@ -636,12 +658,51 @@ impl Server {
         }
     }
 
+    /// A right click on bare desktop opens the context menu there.
+    fn open_context(&mut self, x: u32, y: u32) {
+        let on_window = self
+            .windows()
+            .iter()
+            .any(|window| !window.hidden && window.frame.contains(x, y));
+        if self.menu.is_some() || on_window || dock::bar(self.screen).contains(x, y) {
+            return;
+        }
+        self.select_icon(None);
+        let frame = dock::context_frame(self.screen, x, y);
+        self.context = Some(Context {
+            frame,
+            selected: None,
+        });
+        self.damage.add(frame);
+    }
+
+    /// With the context menu open, the pointer selects its rows; any click
+    /// closes it, and a click on a row opens that program.
+    fn context_motion(&mut self, x: u32, y: u32, clicked: bool, services: &Services, fx: &mut Effects) {
+        let Some(mut context) = self.context else {
+            return;
+        };
+        let item = (0..dock::CONTEXT.len()).find(|&i| dock::context_item(context.frame, i).contains(x, y));
+        if item != context.selected {
+            context.selected = item;
+            self.context = Some(context);
+            self.damage.add(context.frame);
+        }
+        if clicked {
+            self.context = None;
+            self.damage.add(context.frame);
+            if let Some(index) = item {
+                self.open_into(dock::CONTEXT[index], services, fx);
+            }
+        }
+    }
+
     /// Track which title bar control is under the pointer and repaint the
     /// title bars whose highlight changes. Nothing is lit during a drag or
     /// while the launcher menu is open.
     fn update_hot(&mut self) {
         let (x, y) = self.cursor;
-        let hot = if self.drag.is_some() || self.menu.is_some() {
+        let hot = if self.drag.is_some() || self.menu.is_some() || self.context.is_some() {
             None
         } else {
             self.windows()
@@ -918,6 +979,37 @@ mod tests {
         assert_eq!((about.x + 28, about.y + 14), (60, 170));
         let frame = desk.windows().last().unwrap().frame;
         assert_eq!((frame.x, frame.y), (302, 256));
+    }
+
+    #[test]
+    fn right_clicking_the_desktop_offers_programs() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        let right = |down: bool| Motion {
+            dx: 0,
+            dy: 0,
+            buttons: Buttons {
+                right: down,
+                ..Buttons::default()
+            },
+        };
+        point(&mut desk, &services, 600, 400);
+        desk.motion(right(true), &services);
+        desk.motion(right(false), &services);
+        let frame = dock::context_frame(SCREEN, 600, 400);
+        let about = dock::context_item(frame, 3);
+        point(&mut desk, &services, about.x + 30, about.y + 10);
+        assert_eq!(
+            click(&mut desk, &services).notice,
+            Some(Notice::Opened(Program::About))
+        );
+        // A click away closes it without opening anything.
+        point(&mut desk, &services, 600, 400);
+        desk.motion(right(true), &services);
+        desk.motion(right(false), &services);
+        point(&mut desk, &services, 5, SCREEN.h - 5);
+        assert_eq!(click(&mut desk, &services).notice, None);
+        assert_eq!(desk.windows().len(), 1);
     }
 
     #[test]
