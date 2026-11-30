@@ -14,6 +14,7 @@ pub enum Hit {
     Zoom,
     Minimize,
     Title,
+    Resize,
     Content,
     Border,
     Outside,
@@ -24,6 +25,9 @@ pub trait Decorator: Sync {
     fn content(&self, frame: Rect) -> Rect;
     fn hit(&self, frame: Rect, x: u32, y: u32) -> Hit;
     fn draw(&self, painter: &mut Painter<'_>, frame: Rect, title: &str, focused: bool, style: &Style);
+    /// The resize grip, drawn over the content's bottom-right corner after
+    /// the program has painted.
+    fn grip(&self, painter: &mut Painter<'_>, frame: Rect, focused: bool);
 }
 
 /// The Syllaslop decorator: a slim frame, a title bar in the scheme's
@@ -40,6 +44,18 @@ fn title_bar(frame: Rect) -> Rect {
         frame.y + FRAME,
         frame.w.saturating_sub(2 * FRAME),
         TITLE,
+    )
+}
+
+/// Side of the resize grip in the bottom-right corner.
+const GRIP: u32 = 13;
+
+fn grip_box(frame: Rect) -> Rect {
+    Rect::new(
+        frame.right().saturating_sub(GRIP + 1),
+        frame.bottom().saturating_sub(GRIP + 1),
+        GRIP,
+        GRIP,
     )
 }
 
@@ -142,6 +158,8 @@ impl Decorator for Meridian {
             Hit::Zoom
         } else if minimize_box(frame).contains(x, y) {
             Hit::Minimize
+        } else if grip_box(frame).contains(x, y) {
+            Hit::Resize
         } else if y < frame.y + FRAME + TITLE {
             Hit::Title
         } else if self.content(frame).contains(x, y) {
@@ -179,6 +197,23 @@ impl Decorator for Meridian {
         let text = canvas::centred(area, title.as_bytes(), &SMALL);
         painter.label(text, title.as_bytes(), &SMALL, paint.ink, paint.shadow, false, &back);
     }
+
+    fn grip(&self, painter: &mut Painter<'_>, frame: Rect, focused: bool) {
+        let rect = grip_box(frame);
+        if !painter.visible(rect) {
+            return;
+        }
+        // Six raised dots in a triangle, as engraved into the corner.
+        let dot = if focused { mix(SOFT_LINE, LINE, 90) } else { SOFT_LINE };
+        for row in 0..3u32 {
+            for column in 0..=row {
+                let x = rect.right() - 4 - 4 * column;
+                let y = rect.bottom() - 4 - 4 * (2 - row);
+                painter.fill(Rect::new(x, y, 2, 2), dot);
+                painter.plot(x + 2, y + 2, SHEEN);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -198,5 +233,7 @@ mod tests {
         assert_eq!(MERIDIAN.hit(frame, 101, 200), Hit::Border);
         assert_eq!(MERIDIAN.hit(frame, 99, 200), Hit::Outside);
         assert_eq!(MERIDIAN.hit(frame, 250, 298), Hit::Border);
+        assert_eq!(MERIDIAN.hit(frame, 395, 295), Hit::Resize);
+        assert_eq!(MERIDIAN.hit(frame, 380, 280), Hit::Content);
     }
 }

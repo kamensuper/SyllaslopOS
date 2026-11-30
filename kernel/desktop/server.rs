@@ -30,8 +30,10 @@ pub struct Window {
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     program: Program,
-    /// Pointer offset from the frame's top-left corner when the drag began.
+    /// For a move, the pointer's offset from the frame's top-left corner
+    /// when the drag began; for a resize, its offset from the bottom-right.
     grab: (u32, u32),
+    resize: bool,
 }
 
 /// A window-system event worth reporting outside the screen.
@@ -391,6 +393,7 @@ impl Server {
                 self.apps
                     .draw(window.program, &mut inside, content, &style, self.clock);
             }
+            self.decorator.grip(&mut painter, window.frame, focused);
         }
         let view = DockView {
             menu: self.menu,
@@ -606,6 +609,10 @@ impl Server {
         };
         let old = self.stack[index].frame;
         let area = self.work_area();
+        if drag.resize {
+            self.resize_to(index, drag);
+            return;
+        }
         let x = self.cursor.0.saturating_sub(drag.grab.0).clamp(
             area.x,
             area.right().saturating_sub(old.w).max(area.x),
@@ -617,6 +624,27 @@ impl Server {
         if (x, y) != (old.x, old.y) {
             let frame = Rect::new(x, y, old.w, old.h);
             self.stack[index].frame = frame;
+            self.damage.add(old);
+            self.damage.add(frame);
+        }
+    }
+
+    /// Follow the pointer with the bottom-right corner of window `index`.
+    /// A window never shrinks below its program's preferred size, so every
+    /// layout keeps the room it was designed for, and never leaves the work
+    /// area. Resizing a zoomed window makes the new size its own.
+    fn resize_to(&mut self, index: usize, drag: Drag) {
+        let old = self.stack[index].frame;
+        let area = self.work_area();
+        let (min_w, min_h) = drag.program.size();
+        let right_max = area.right().max(old.x + 1);
+        let bottom_max = area.bottom().max(old.y + 1);
+        let right = (self.cursor.0 + drag.grab.0).clamp((old.x + min_w).min(right_max), right_max);
+        let bottom = (self.cursor.1 + drag.grab.1).clamp((old.y + min_h).min(bottom_max), bottom_max);
+        let frame = Rect::new(old.x, old.y, right - old.x, bottom - old.y);
+        if frame != old {
+            self.stack[index].frame = frame;
+            self.stack[index].restore = None;
             self.damage.add(old);
             self.damage.add(frame);
         }
@@ -665,6 +693,14 @@ impl Server {
                 self.drag = Some(Drag {
                     program: window.program,
                     grab: (x - window.frame.x, y - window.frame.y),
+                    resize: false,
+                });
+            }
+            Hit::Resize => {
+                self.drag = Some(Drag {
+                    program: window.program,
+                    grab: (window.frame.right() - x, window.frame.bottom() - y),
+                    resize: true,
                 });
             }
             Hit::Content => {
@@ -845,6 +881,29 @@ mod tests {
         assert_eq!((about.x + 28, about.y + 14), (60, 170));
         let frame = desk.windows().last().unwrap().frame;
         assert_eq!((frame.x, frame.y), (302, 256));
+    }
+
+    #[test]
+    fn the_corner_grip_resizes_within_limits() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        desk.open(Program::Monitor, &services);
+        let frame = desk.windows()[0].frame;
+        point(&mut desk, &services, frame.right() - 5, frame.bottom() - 5);
+        desk.motion(moved(0, 0, true), &services);
+        desk.motion(moved(-60, 40, true), &services);
+        desk.motion(moved(0, 0, false), &services);
+        let grown = desk.windows()[0].frame;
+        assert_eq!((grown.x, grown.y), (frame.x, frame.y));
+        assert_eq!(grown.w, frame.w, "never narrower than the preferred size");
+        assert_eq!(grown.h, (frame.h + 40).min(desk.work_area().bottom() - frame.y));
+        point(&mut desk, &services, grown.right() - 5, grown.bottom() - 5);
+        desk.motion(moved(0, 0, true), &services);
+        desk.motion(moved(5000, 5000, true), &services);
+        desk.motion(moved(0, 0, false), &services);
+        let big = desk.windows()[0].frame;
+        assert_eq!(big.right(), desk.work_area().right());
+        assert_eq!(big.bottom(), desk.work_area().bottom());
     }
 
     #[test]
