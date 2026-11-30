@@ -13,6 +13,8 @@ mod browser;
 mod editor;
 mod files;
 mod media;
+mod customize;
+pub mod prefs;
 mod canvas;
 mod decorator;
 mod dock;

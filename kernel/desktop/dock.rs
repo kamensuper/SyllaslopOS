@@ -65,16 +65,27 @@ pub struct DockView {
     pub clock: Option<Time>,
 }
 
-pub const fn bar(screen: Rect) -> Rect {
-    Rect::new(0, 0, screen.w, HEIGHT)
+pub fn bar(screen: Rect) -> Rect {
+    let y = if super::prefs::get().dock_bottom { screen.h.saturating_sub(HEIGHT) } else { 0 };
+    Rect::new(0, y, screen.w, HEIGHT)
 }
 
-pub const fn launcher(_: Rect) -> Rect {
-    Rect::new(4, 4, LAUNCHER_W, HEIGHT - 8)
+/// The screen apart from the Dock: where windows and icons live.
+pub fn work(screen: Rect) -> Rect {
+    let h = screen.h.saturating_sub(HEIGHT);
+    if super::prefs::get().dock_bottom {
+        Rect::new(0, 0, screen.w, h)
+    } else {
+        Rect::new(0, HEIGHT, screen.w, h)
+    }
 }
 
-pub const fn clock(screen: Rect) -> Rect {
-    Rect::new(screen.w.saturating_sub(TRAY_W + 4), 4, TRAY_W, HEIGHT - 8)
+pub fn launcher(screen: Rect) -> Rect {
+    Rect::new(4, bar(screen).y + 4, LAUNCHER_W, HEIGHT - 8)
+}
+
+pub fn clock(screen: Rect) -> Rect {
+    Rect::new(screen.w.saturating_sub(TRAY_W + 4), bar(screen).y + 4, TRAY_W, HEIGHT - 8)
 }
 
 /// Task button `slot` when `count` windows are open. Buttons share the
@@ -83,14 +94,17 @@ pub fn task(screen: Rect, slot: usize, count: usize) -> Rect {
     let start = LAUNCHER_W + 12;
     let room = clock(screen).x.saturating_sub(start + 8);
     let width = (room / count.max(1) as u32).min(TASK_MAX);
-    Rect::new(start + slot as u32 * width, 4, width.saturating_sub(4), HEIGHT - 8)
+    Rect::new(start + slot as u32 * width, bar(screen).y + 4, width.saturating_sub(4), HEIGHT - 8)
 }
 
-pub const fn menu(_: Rect) -> Rect {
-    Rect::new(4, HEIGHT - 2, 228, 8 + MENU.len() as u32 * ROW + SEPARATOR)
+pub fn menu(screen: Rect) -> Rect {
+    let h = 8 + MENU.len() as u32 * ROW + SEPARATOR;
+    let bar = bar(screen);
+    let y = if bar.y > 0 { (bar.y + 2).saturating_sub(h) } else { HEIGHT - 2 };
+    Rect::new(4, y, 228, h)
 }
 
-pub const fn menu_item(screen: Rect, index: usize) -> Rect {
+pub fn menu_item(screen: Rect, index: usize) -> Rect {
     let frame = menu(screen);
     let gap = if index >= PROGRAMS { SEPARATOR } else { 0 };
     Rect::new(
@@ -105,9 +119,14 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
     let bar = bar(screen);
     if painter.visible(bar) {
         painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
-        painter.fill(Rect::new(0, 0, bar.w, 1), SHEEN);
-        painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SOFT_LINE);
-        painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), LINE);
+        if bar.y == 0 {
+            painter.fill(Rect::new(0, 0, bar.w, 1), SHEEN);
+            painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SOFT_LINE);
+            painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), LINE);
+        } else {
+            painter.fill(Rect::new(0, bar.y, bar.w, 1), LINE);
+            painter.fill(Rect::new(0, bar.y + 1, bar.w, 1), SHEEN);
+        }
 
         let button = launcher(screen);
         let open = view.menu.is_some();
@@ -168,7 +187,7 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         let label = match view.clock {
             Some(time) => Line::format(
                 Tone::Text,
-                format_args!("{:02}:{:02}", time.hour, time.minute),
+                format_args!("{:02}:{:02}{}", time.hour, time.minute, Seconds(time.second)),
             ),
             None => Line::format(Tone::Text, format_args!("--:--")),
         };
@@ -235,7 +254,8 @@ const CONTEXT_W: u32 = 184;
 pub fn context_frame(screen: Rect, x: u32, y: u32) -> Rect {
     let h = 8 + CONTEXT.len() as u32 * ROW;
     let x = x.min(screen.w.saturating_sub(CONTEXT_W));
-    let y = y.max(HEIGHT).min(screen.h.saturating_sub(h));
+    let work = work(screen);
+    let y = y.max(work.y).min(work.bottom().saturating_sub(h));
     Rect::new(x, y, CONTEXT_W, h)
 }
 
@@ -275,6 +295,19 @@ pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usi
     for (index, &program) in CONTEXT.iter().enumerate() {
         let rect = context_item(frame, index);
         row(painter, rect, Icon::of(program), program.title().as_bytes(), selected == Some(index), style);
+    }
+}
+
+/// ":ss" when the clock shows seconds.
+struct Seconds(u8);
+
+impl core::fmt::Display for Seconds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if super::prefs::get().seconds {
+            write!(f, ":{:02}", self.0)
+        } else {
+            Ok(())
+        }
     }
 }
 

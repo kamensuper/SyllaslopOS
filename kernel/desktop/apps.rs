@@ -14,8 +14,7 @@ use super::canvas::{
 };
 use crate::console::{self, Console, Line, Services, Tone, View};
 use crate::doom::{self as game, Game};
-use crate::graphics::Color;
-use crate::graphics::{Rect, BODY, MAX_SCALE, SMALL};
+use crate::graphics::{Color, Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
 use crate::rtc::Time;
 
@@ -89,7 +88,7 @@ impl Program {
             Self::Monitor => (488, 360),
             Self::Calculator => (236, 316),
             Self::Clock => (228, 268),
-            Self::Appearance => (380, 316),
+            Self::Appearance => (440, 400),
             Self::About => (420, 290),
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
             Self::Doom => (648, 510),
@@ -171,6 +170,8 @@ pub struct Apps {
     pub files: Files,
     pub editor: Editor,
     pub media: Media,
+    /// 0 the Theme page, 1 the Customize page.
+    pub appearance_page: u8,
 }
 
 impl Apps {
@@ -182,13 +183,14 @@ impl Apps {
                 tab: 0,
             },
             calculator: Calculator::new(),
-            wallpaper: Wallpaper::Ocean,
+            wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
             files: Files::new(),
             editor: Editor::new(),
             media: Media::new(),
+            appearance_page: 0,
         }
     }
 
@@ -309,7 +311,31 @@ impl Apps {
 
     /// A scheme row runs the Terminal's `theme` command, so the console
     /// and the desktop agree; a wallpaper row changes the backdrop.
+    /// The window style: the scheme, with the accent the user picked.
+    pub fn style(&self) -> Style {
+        let mut style = Style::new(self.terminal.theme);
+        let accent = super::prefs::get().accent;
+        if accent > 0 {
+            style.select = super::prefs::PALETTE[(accent - 1) as usize % 12];
+            style.select_ink = Color(255, 255, 255);
+        }
+        style
+    }
+
     fn appearance_click(&mut self, content: Rect, x: u32, y: u32, services: &Services) -> Reply {
+        for page in 0..2u8 {
+            if accessories::appearance_tab(content, page).contains(x, y) {
+                if self.appearance_page == page {
+                    return Reply::Ignored;
+                }
+                self.appearance_page = page;
+                return Reply::Redraw;
+            }
+        }
+        let content = accessories::appearance_body(content);
+        if self.appearance_page == 1 {
+            return if super::customize::click(content, x, y) { Reply::Restyle } else { Reply::Ignored };
+        }
         if let Some(index) = (0..SCHEMES.len()).find(|&i| accessories::scheme_row(content, i).contains(x, y)) {
             let theme = SCHEMES[index];
             if theme == self.terminal.theme {
@@ -323,8 +349,12 @@ impl Apps {
             .find(|&i| accessories::wallpaper_row(content, i).contains(x, y))
         {
             let wallpaper = Wallpaper::ALL[index];
-            if wallpaper != self.wallpaper {
+            let mut p = super::prefs::get();
+            if wallpaper != self.wallpaper || p.custom_wall {
                 self.wallpaper = wallpaper;
+                p.wallpaper = index as u8;
+                p.custom_wall = false;
+                super::prefs::save(p);
                 return Reply::Restyle;
             }
         }
@@ -345,7 +375,13 @@ impl Apps {
             Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
             Program::Clock => accessories::clock(painter, content, clock),
             Program::Appearance => {
-                accessories::appearance(painter, content, self.terminal.theme, self.wallpaper, style)
+                accessories::appearance_tabs(painter, content, self.appearance_page, style);
+                let body = accessories::appearance_body(content);
+                if self.appearance_page == 1 {
+                    super::customize::draw(painter, body, style, Style::new(self.terminal.theme).select);
+                } else {
+                    accessories::appearance(painter, body, self.terminal.theme, self.wallpaper, style);
+                }
             }
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
@@ -704,13 +740,13 @@ mod tests {
         let services = Services::default();
         let mut apps = Apps::new();
         let content = Rect::new(10, 40, 372, 286);
-        let amber = accessories::scheme_row(content, 1);
+        let amber = accessories::scheme_row(accessories::appearance_body(content), 1);
         let reply = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(reply, Reply::Console(console::Change::Full));
         assert_eq!(apps.terminal.theme, SCHEMES[1]);
         let again = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(again, Reply::Ignored);
-        let teal = accessories::wallpaper_row(content, 2);
+        let teal = accessories::wallpaper_row(accessories::appearance_body(content), 2);
         let reply = apps.click(Program::Appearance, content, teal.x + 5, teal.y + 5, &services);
         assert_eq!(reply, Reply::Restyle);
         assert_eq!(apps.wallpaper, Wallpaper::Teal);

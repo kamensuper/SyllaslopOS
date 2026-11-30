@@ -172,7 +172,7 @@ pub fn caption(program: Program) -> &'static str {
 /// The area of desktop icon `index`: a column down the left edge, wrapping
 /// into a second column on short displays.
 pub fn slot(screen: Rect, index: usize) -> Rect {
-    let top = dock::HEIGHT + 12;
+    let top = dock::work(screen).y + 12;
     let rows = (screen.h.saturating_sub(top + 8) / SLOT_H).max(1) as usize;
     let (col, row) = ((index / rows) as u32, (index % rows) as u32);
     Rect::new(8 + col * SLOT_W, top + row * SLOT_H, SLOT_W, SLOT_H)

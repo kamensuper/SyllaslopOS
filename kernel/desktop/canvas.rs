@@ -569,6 +569,15 @@ impl Wallpaper {
 
     /// The colour `level` of the way down (0 at the top, 255 at the bottom).
     pub fn sample(self, level: u8) -> Color {
+        let prefs = super::prefs::get();
+        if prefs.custom_wall {
+            return prefs.wall(level);
+        }
+        self.base(level)
+    }
+
+    /// The built-in look, ignoring any custom background.
+    pub fn base(self, level: u8) -> Color {
         let (a, b, c) = match self {
             Self::Ocean => (Color(124, 152, 172), Color(68, 102, 132), Color(30, 48, 74)),
             Self::Dusk => (Color(30, 28, 82), Color(164, 82, 118), Color(250, 178, 104)),
@@ -592,7 +601,8 @@ impl Wallpaper {
 /// things that ask for attention.
 pub fn backdrop(painter: &mut Painter<'_>, screen: Rect, wallpaper: Wallpaper) {
     let clip = painter.clip;
-    for y in clip.y.max(dock::HEIGHT)..clip.bottom() {
+    let work = dock::work(screen);
+    for y in clip.y.max(work.y)..clip.bottom().min(work.bottom()) {
         painter.fill(Rect::new(clip.x, y, clip.w, 1), wallpaper.at(screen, y));
     }
 }

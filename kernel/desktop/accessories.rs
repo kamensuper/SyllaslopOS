@@ -301,6 +301,26 @@ fn option(painter: &mut Painter<'_>, rect: Rect, chosen: bool, name: &[u8], styl
     swatch
 }
 
+/// Appearance's page tabs: Theme and Customize.
+pub fn appearance_tab(content: Rect, page: u8) -> Rect {
+    Rect::new(content.x + 10 + page as u32 * 100, content.y + 6, 96, 24)
+}
+
+pub fn appearance_body(content: Rect) -> Rect {
+    Rect::new(content.x, content.y + 34, content.w, content.h.saturating_sub(34))
+}
+
+pub fn appearance_tabs(painter: &mut Painter<'_>, content: Rect, page: u8, style: &Style) {
+    painter.fill(Rect::new(content.x, content.y, content.w, 34), FACE);
+    painter.fill(Rect::new(content.x, content.y + 33, content.w, 1), SHADOW);
+    for (i, label) in [&b"Theme"[..], b"Customize"].iter().enumerate() {
+        let on = page as usize == i;
+        let face = if on { style.select } else { FACE };
+        let ink = if on { style.select_ink } else { INK };
+        painter.button(appearance_tab(content, i as u8), label, face, ink, on);
+    }
+}
+
 pub fn appearance(painter: &mut Painter<'_>, area: Rect, theme: Theme, wallpaper: Wallpaper, style: &Style) {
     painter.fill(area, FACE);
     painter.group(scheme_group(area), b"Window scheme");
@@ -325,7 +345,7 @@ pub fn appearance(painter: &mut Painter<'_>, area: Rect, theme: Theme, wallpaper
         let span = swatch.h.saturating_sub(1).max(1);
         for line in 0..swatch.h {
             let level = (line * 255 / span) as u8;
-            painter.fill(Rect::new(swatch.x, swatch.y + line, swatch.w, 1), choice.sample(level));
+            painter.fill(Rect::new(swatch.x, swatch.y + line, swatch.w, 1), choice.base(level));
         }
     }
     let tip = b"Tip: Terminal's theme command works too.";

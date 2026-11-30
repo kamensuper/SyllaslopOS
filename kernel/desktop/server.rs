@@ -386,7 +386,7 @@ impl Server {
             return;
         }
         let mut painter = Painter::new(surface, clip);
-        let style = Style::new(self.apps.terminal.theme);
+        let style = self.apps.style();
         let wallpaper = self.apps.wallpaper;
         // Every program fills its whole content area, so a clip inside the
         // content of a window hides everything below that window.
@@ -396,7 +396,9 @@ impl Server {
             .rposition(|w| !w.hidden && self.decorator.content(w.frame).intersect(clip) == clip);
         if covering.is_none() {
             canvas::backdrop(&mut painter, self.screen, wallpaper);
-            icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+            if super::prefs::get().icons {
+                icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+            }
         }
         for (index, window) in self.windows().iter().enumerate().skip(covering.unwrap_or(0)) {
             if window.hidden || !painter.visible(window.frame) {
@@ -452,12 +454,7 @@ impl Server {
 
     /// The screen below the Dock, where windows live.
     fn work_area(&self) -> Rect {
-        Rect::new(
-            0,
-            dock::HEIGHT,
-            self.screen.w,
-            self.screen.h.saturating_sub(dock::HEIGHT),
-        )
+        dock::work(self.screen)
     }
 
     fn damage_content(&mut self, program: Program) {
@@ -833,7 +830,8 @@ impl Server {
     /// A click on the desktop selects an icon; a click on the selected icon
     /// opens its program.
     fn press_desktop(&mut self, x: u32, y: u32, services: &Services, fx: &mut Effects) {
-        match icons::hit(self.screen, x, y) {
+        let hit = if super::prefs::get().icons { icons::hit(self.screen, x, y) } else { None };
+        match hit {
             Some(index) if self.selected_icon == Some(index) => {
                 self.open_into(icons::DESKTOP[index], services, fx);
             }
@@ -1124,12 +1122,12 @@ mod tests {
         desk.open(Program::Appearance, &services);
         let frame = desk.windows().last().unwrap().frame;
         let content = MERIDIAN.content(frame);
-        let amber = accessories::scheme_row(content, 1);
+        let amber = accessories::scheme_row(accessories::appearance_body(content), 1);
         point(&mut desk, &services, amber.x + 4, amber.y + 4);
         let effects = click(&mut desk, &services);
         assert_eq!(effects.terminal, Some(Change::Full));
         assert_eq!(desk.terminal().theme, SCHEMES[1]);
-        let teal = accessories::wallpaper_row(content, 2);
+        let teal = accessories::wallpaper_row(accessories::appearance_body(content), 2);
         point(&mut desk, &services, teal.x + 4, teal.y + 4);
         click(&mut desk, &services);
         assert_eq!(desk.apps.wallpaper, Wallpaper::Teal);
