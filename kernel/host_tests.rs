@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 mod arena;
+mod audio;
 mod bootinfo;
 mod console;
 mod desktop;

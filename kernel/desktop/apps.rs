@@ -6,6 +6,7 @@
 use super::accessories::{self, Calculator};
 use super::browser::Browser;
 use super::editor::Editor;
+use super::media::Media;
 use super::files::{Files, Open};
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
@@ -30,10 +31,11 @@ pub enum Program {
     Browser,
     Files,
     Editor,
+    Media,
 }
 
 impl Program {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
@@ -44,6 +46,7 @@ impl Program {
         Self::Browser,
         Self::Files,
         Self::Editor,
+        Self::Media,
     ];
 
     pub fn title(self) -> &'static str {
@@ -58,6 +61,7 @@ impl Program {
             Self::Browser => "Wander",
             Self::Files => "Files",
             Self::Editor => "Text Editor",
+            Self::Media => "Media Player",
         }
     }
 
@@ -74,6 +78,7 @@ impl Program {
             Self::Browser => "browser",
             Self::Files => "files",
             Self::Editor => "editor",
+            Self::Media => "media",
         }
     }
 
@@ -91,6 +96,7 @@ impl Program {
             Self::Browser => (800, 580),
             Self::Files => (720, 470),
             Self::Editor => (660, 480),
+            Self::Media => (620, 530),
         }
     }
 
@@ -105,7 +111,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor => (
+            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -164,6 +170,7 @@ pub struct Apps {
     pub browser: Browser,
     pub files: Files,
     pub editor: Editor,
+    pub media: Media,
 }
 
 impl Apps {
@@ -181,6 +188,7 @@ impl Apps {
             browser: Browser::new(),
             files: Files::new(),
             editor: Editor::new(),
+            media: Media::new(),
         }
     }
 
@@ -196,6 +204,7 @@ impl Apps {
             Program::Browser => self.browser.opened(),
             Program::Files => self.files.refresh(),
             Program::Editor => self.editor.opened(),
+            Program::Media => self.media.opened(),
             _ => {}
         }
     }
@@ -208,6 +217,7 @@ impl Apps {
             Some(Open::Program(program, path, n)) => {
                 match program {
                     Program::Editor => self.editor.load(&path[..n]),
+                    Program::Media => self.media.open_path(&path[..n]),
                     Program::Browser => {
                         self.browser.opened();
                         let mut url = [0u8; 300];
@@ -258,6 +268,7 @@ impl Apps {
             }
             Program::Browser => self.browser.key(key),
             Program::Editor => self.editor.key(key),
+            Program::Media => self.media.key(key),
             Program::Files => {
                 let open = self.files.key(key);
                 self.launch(open)
@@ -287,6 +298,7 @@ impl Apps {
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser.click(content, x, y),
             Program::Editor => self.editor.click(content, x, y),
+            Program::Media => self.media.click(content, x, y),
             Program::Files => {
                 let open = self.files.click(content, x, y);
                 self.launch(open)
@@ -340,6 +352,7 @@ impl Apps {
             Program::Browser => self.browser.draw(painter, content, style),
             Program::Files => self.files.draw(painter, content, style),
             Program::Editor => self.editor.draw(painter, content, style),
+            Program::Media => self.media.draw(painter, content, style),
         }
     }
 }

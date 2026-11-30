@@ -12,6 +12,7 @@ mod apps;
 mod browser;
 mod editor;
 mod files;
+mod media;
 mod canvas;
 mod decorator;
 mod dock;
@@ -112,6 +113,7 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
             }
         }
+        desk.pump_media();
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(rtc::now());

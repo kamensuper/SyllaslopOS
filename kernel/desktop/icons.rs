@@ -41,6 +41,7 @@ impl Icon {
             Program::Browser => Self::Browser,
             Program::Files => Self::Files,
             Program::Editor => Self::Editor,
+            Program::Media => Self::Media,
         }
     }
 }
@@ -135,7 +136,7 @@ pub fn draw(
 }
 
 /// The programs on the desktop, top to bottom.
-pub const DESKTOP: [Program; 10] = [
+pub const DESKTOP: [Program; 11] = [
     Program::Monitor,
     Program::Terminal,
     Program::Calculator,
@@ -146,6 +147,7 @@ pub const DESKTOP: [Program; 10] = [
     Program::Browser,
     Program::Files,
     Program::Editor,
+    Program::Media,
 ];
 
 const SLOT_W: u32 = 88;
@@ -163,6 +165,7 @@ pub fn caption(program: Program) -> &'static str {
         Program::Browser => "Wander",
         Program::Files => "Files",
         Program::Editor => "Editor",
+        Program::Media => "Media",
     }
 }
 

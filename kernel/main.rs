@@ -2,6 +2,7 @@
 #![no_main]
 
 mod arena;
+mod audio;
 mod bootinfo;
 mod console;
 mod crash;

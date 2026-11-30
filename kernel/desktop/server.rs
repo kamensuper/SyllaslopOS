@@ -573,6 +573,9 @@ impl Server {
     }
 
     fn close(&mut self, program: Program, fx: &mut Effects) {
+        if program == Program::Media {
+            self.apps.media.stop();
+        }
         let Some(index) = self.index(program) else {
             return;
         };
@@ -664,6 +667,13 @@ impl Server {
             self.stack[index].frame = frame;
             self.damage.add(old);
             self.damage.add(frame);
+        }
+    }
+
+    /// Keep music playing; repaint the player while it is open.
+    pub fn pump_media(&mut self) {
+        if self.apps.media.pump() && self.is_open(Program::Media) {
+            self.damage_content(Program::Media);
         }
     }
 

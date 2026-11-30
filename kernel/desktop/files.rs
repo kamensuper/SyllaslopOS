@@ -219,10 +219,7 @@ impl Files {
         }
         let program = match icon_for(&e) {
             Icon::HtmlFile => Program::Browser,
-            Icon::AudioFile => {
-                self.say(b"The Media Player opens WAV files (coming in the next commit).");
-                return Open::Nothing;
-            }
+            Icon::AudioFile => Program::Media,
             _ => Program::Editor,
         };
         Open::Program(program, full, n)
