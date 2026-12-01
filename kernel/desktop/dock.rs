@@ -132,8 +132,17 @@ pub fn launcher(screen: Rect) -> Rect {
 
 /// The tray with the clock; wider when it shows the date or 12-hour time.
 pub fn clock(screen: Rect) -> Rect {
+    // Measured on the widest text the current settings can show.
     let prefs = super::prefs::get();
-    let w = TRAY_W + if prefs.show_date { 64 } else { 0 } + if prefs.hour12 { 22 } else { 0 } + if prefs.seconds { 18 } else { 0 };
+    let widest = crate::time::DateTime { year: 2026, month: 9, day: 30, weekday: 2, hour: 23, minute: 58, second: 58, offset: 0 };
+    let mut buf = [0u8; 40];
+    let mut out = crate::time::Out::new(&mut buf);
+    if prefs.show_date {
+        let _ = crate::time::write_short_date(&mut out, &widest);
+        let _ = core::fmt::Write::write_str(&mut out, "  ");
+    }
+    let _ = crate::time::write_time(&mut out, &widest, prefs.hour12, prefs.seconds);
+    let w = (super::canvas::text_width(out.text(), &SMALL) + 20).max(TRAY_W);
     Rect::new(screen.w.saturating_sub(w + 4), bar(screen).y + 4, w, HEIGHT - 8)
 }
 
