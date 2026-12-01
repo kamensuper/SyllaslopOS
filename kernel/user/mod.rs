@@ -71,6 +71,11 @@ pub mod nr {
     pub const KILL: u64 = 1006;
     /// A pipe a program hands to its children (see `spawn_child`).
     pub const PIPE: u64 = 1007;
+    /// READDIR(path, buf, len): a folder's entries, one per line, folders
+    /// ending in '/'. Returns the bytes written (whole lines only).
+    pub const READDIR: u64 = 1008;
+    /// WALLPAPER(path): ask the desktop to make that picture the wallpaper.
+    pub const WALLPAPER: u64 = 1009;
 }
 
 /// Error numbers, returned negated.

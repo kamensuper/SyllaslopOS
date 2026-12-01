@@ -42,7 +42,7 @@ Three window schemes follow the console themes: Syllable Blue
 Wallpapers: three gradients (Deep Ocean, Dusk, Classic Teal), three
 bundled photographs (Orion Nebula, the default; High Tatras; Boundary
 Waters; sources and licences in `docs/ASSETS.md`), a custom two-colour
-background, or any PNG/PPM picture set from the Image Viewer. Photos and
+background, or any PNG, JPEG or PPM picture set from the Image Viewer (`/bin/view`). Photos and
 pictures are scaled with Fill, Fit, Stretch, Center or Tile
 (`desktop/photo.rs`). All choices persist in `/Settings/desktop.cfg`, and a
 picture's path in `/Settings/wallpaper.txt`.
@@ -68,7 +68,7 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | Text Editor | Edit and save text files |
 | Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |
 | Wander | The web browser: HTTP/1.0 and HTTPS (TLS 1.3, certificates checked against Mozilla's roots), a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |
-| Image Viewer | PNG and binary PPM pictures, Fit or 1:1 with arrow-key panning, Set as Wallpaper (F, 1, W) |
+| Image Viewer | `/bin/view`, a ring-3 program (the kernel's codecs built in): PNG, baseline JPEG and binary PPM; Fit (box-filtered) or 1:1 with arrow keys or drag to pan; Open lists a folder's pictures (o); Set as Wallpaper (w) uses the WALLPAPER call. Each launch, and each picture opened from Files, is its own process |
 
 ## Controls
 
@@ -104,7 +104,7 @@ Window events are logged on COM1 as `SLC DESKTOP open terminal`,
 | `kernel/desktop/canvas.rs` | `Surface`, the clipping `Painter`, the widget kit, schemes, wallpapers, emblem and pointer |
 | `kernel/desktop/photo.rs` | Baked 256-colour photos and RGB pictures, mapped onto any screen with five scale modes |
 | `kernel/desktop/sans.rs` | The proportional interface font: measuring, ellipsis fitting, blended drawing |
-| `kernel/desktop/viewer.rs` | Image Viewer and the picture wallpaper buffer |
+| `kernel/desktop/viewer.rs` | Picture decoding for the wallpaper (and Wander's buffers); the Image Viewer is `/bin/view` |
 | `kernel/codec/` | DEFLATE/zlib and PNG decoding into caller buffers (no allocator) |
 | `kernel/input.rs` | PS/2 mouse packets on the i8042 auxiliary port, desktop key chords |
 | `kernel/rtc.rs` | CMOS clock for the Dock and Clock |
@@ -123,8 +123,9 @@ PS/2 mouse; there is no USB HID or absolute tablet. Each program has at
 most one window, windows only grow beyond their preferred size, and programs run inside the
 kernel rather than as isolated processes. The clocks show the CMOS time,
 usually UTC in a VM. The Image Viewer keeps pictures up to 1024x768
-(larger ones are reduced while decoding), reads files up to 4 MiB and does
-not decode interlaced PNGs. When IRQs, IPC and processes exist, the appserver can move out of
+(larger ones are reduced while decoding by keeping every k-th pixel),
+reads files up to 4 MiB and does not decode interlaced PNGs or
+progressive JPEGs. When IRQs, IPC and processes exist, the appserver can move out of
 the kernel and serve programs over messages, as Syllable's does.
 
 ## Verification

@@ -88,7 +88,7 @@ USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.r
 USER_TARGET := x86_64-unknown-linux-gnu
 USER_LLD := $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(shell $(RUSTC) -vV | sed -n 's/^host: //p')/bin/rust-lld
 
-$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml
+$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
 	mkdir -p "$(BUILD)/bin"
 	$(RUSTC) --edition=2021 --crate-name $* --target $(USER_TARGET) -C opt-level=2 \
 		-C panic=abort -C relocation-model=static -C strip=symbols \

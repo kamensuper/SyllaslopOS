@@ -138,7 +138,8 @@ pub struct Event {
     pub c: u32,
 }
 
-/// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape.
+/// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape,
+/// 127 Delete, 15 Ctrl+O, 0x11-0x14 the arrows Up, Down, Left, Right.
 pub const EV_KEY: u32 = 1;
 /// A mouse button went down at (a, b) in the window.
 pub const EV_DOWN: u32 = 2;

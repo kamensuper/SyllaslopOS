@@ -632,12 +632,14 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
-        // Clock and Calculator are ring-3 programs (/bin/clock, /bin/calc):
+        // Clock, Calculator and Image Viewer are ring-3 programs
+        // (/bin/clock, /bin/calc, /bin/view):
         // each launch starts one, and its window arrives through the
         // program-window path.
         let program_file: Option<(&[u8], &[u8])> = match program {
             Program::Clock => Some((b"/bin/clock", b"clock")),
             Program::Calculator => Some((b"/bin/calc", b"calc")),
+            Program::Viewer => Some((b"/bin/view", b"view")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -844,11 +846,6 @@ impl Server {
             Reply::OpenNew(other) => {
                 self.damage_content(program);
                 self.open_window(other, true, services, fx);
-                // All its windows were up: the first one shows it instead.
-                if self.apps.take_pending_view() {
-                    self.damage_content(Win { program: other, inst: 0 });
-                    self.open_into(other, services, fx);
-                }
             }
         }
     }
@@ -897,6 +894,12 @@ impl Server {
         }
         while let Some(slot) = window::take_gone() {
             self.close(Win { program: Program::User, inst: slot as u8 }, fx);
+        }
+        // /bin/view asked for its picture as the wallpaper.
+        if let Some((path, n)) = window::take_wallpaper() {
+            if self.apps.picture_wallpaper(&path[..n]) {
+                self.invalidate();
+            }
         }
         for slot in 0..window::MAX as u8 {
             if window::take_dirty(usize::from(slot)) {
@@ -1373,10 +1376,12 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        // Clock and Calculator are ring-3 programs: no kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 2);
+        // Clock, Calculator and Image Viewer are ring-3 programs: no
+        // kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 3);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
+        assert!(desk.index(Program::Viewer).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }

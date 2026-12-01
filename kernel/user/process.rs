@@ -29,7 +29,7 @@ const STACK_PAGES: u64 = 32;
 /// How far the heap (`brk`) may grow.
 const HEAP_MAX: u64 = 256 << 20;
 /// Frames for all programs' memory and page tables (16 MiB).
-const POOL_FRAMES: usize = 4096;
+const POOL_FRAMES: usize = 6144;
 const KSTACK: usize = 64 * 1024;
 const OUT: usize = 4096;
 const FILES: usize = 8;
@@ -667,7 +667,7 @@ fn frames() -> Option<&'static mut Frames> {
                     POOL_READY = true;
                     break;
                 }
-                want /= 2;
+                want = if want > 4096 { 4096 } else { want / 2 };
             }
         }
         POOL_READY.then(|| &mut *addr_of_mut!(FRAMES))
@@ -1095,6 +1095,14 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
             _ => -EINVAL,
         },
+        nr::READDIR => readdir(p, a, b, c),
+        nr::WALLPAPER => match user_path(p, a) {
+            Ok(path) => {
+                super::window::request_wallpaper(path.bytes());
+                0
+            }
+            Err(e) => e,
+        },
         nr::WAIT => {
             let pid = a as u32;
             if let Some(code) = take_exit(p.pid, pid) {
@@ -1135,6 +1143,52 @@ fn errno_of(e: Error) -> i64 {
         Error::BadName => -ENAMETOOLONG,
         _ => -EIO,
     }
+}
+
+/// READDIR: list the folder at `va` into the program's buffer.
+fn readdir(p: &mut Process, va: u64, buf: u64, len: u64) -> i64 {
+    const MAX: usize = 96;
+    let path = match user_path(p, va) {
+        Ok(path) => path,
+        Err(e) => return e,
+    };
+    let listed = storage::with_fs(|fs| {
+        let folder = fs.open(path.bytes())?;
+        if !folder.dir {
+            return Ok(None);
+        }
+        let mut entries = [fs.root_entry(); MAX];
+        let n = fs.list(folder.cluster, &mut entries)?;
+        Ok(Some((entries, n)))
+    });
+    let (entries, n) = match listed {
+        Some(Ok(Some(l))) => l,
+        Some(Ok(None)) => return -ENOTDIR,
+        Some(Err(e)) => return errno_of(e),
+        None => return -EIO,
+    };
+    let mut out = [0u8; 2048];
+    let mut used = 0;
+    let room = (len as usize).min(out.len());
+    for e in &entries[..n.min(MAX)] {
+        let name = &e.name[..usize::from(e.name_len)];
+        let line = name.len() + usize::from(e.dir) + 1;
+        if used + line > room {
+            break;
+        }
+        out[used..used + name.len()].copy_from_slice(name);
+        used += name.len();
+        if e.dir {
+            out[used] = b'/';
+            used += 1;
+        }
+        out[used] = b'\n';
+        used += 1;
+    }
+    if !p.space.write(buf, &out[..used]) {
+        return -EFAULT;
+    }
+    used as i64
 }
 
 /// A NUL-terminated path from the program, resolved against its folder.

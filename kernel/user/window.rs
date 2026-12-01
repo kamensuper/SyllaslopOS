@@ -187,6 +187,30 @@ pub fn take_gone() -> Option<usize> {
 }
 
 /// The desktop closed window `slot`: the program loses it.
+/// A picture path a program asked to have as the wallpaper (WALLPAPER),
+/// waiting for the desktop.
+static mut WALLPAPER: ([u8; 256], usize) = ([0; 256], 0);
+
+pub fn request_wallpaper(path: &[u8]) {
+    let n = path.len().min(256);
+    // SAFETY: system calls and the desktop run on CPU 0, one at a time.
+    unsafe {
+        let w = &mut *core::ptr::addr_of_mut!(WALLPAPER);
+        w.0[..n].copy_from_slice(&path[..n]);
+        w.1 = n;
+    }
+}
+
+/// The desktop's side: the waiting wallpaper request, if any.
+pub fn take_wallpaper() -> Option<([u8; 256], usize)> {
+    // SAFETY: as in `request_wallpaper`.
+    unsafe {
+        let w = &mut *core::ptr::addr_of_mut!(WALLPAPER);
+        let n = core::mem::take(&mut w.1);
+        (n > 0).then_some((w.0, n))
+    }
+}
+
 pub fn closed_by_user(slot: usize) -> Option<u32> {
     let s = slots().get_mut(slot)?;
     s.shown = false;

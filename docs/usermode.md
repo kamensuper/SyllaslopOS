@@ -37,10 +37,13 @@ small code model.
   guard page under it.
 - Writable and executable at once is refused.
 
-Frames come from a 16 MiB pool taken from the RAM arena once. Every frame,
+Frames come from a 24 MiB pool taken from the RAM arena once (16 MiB if
+the arena is short). Every frame,
 page tables included, goes back to the pool when the program ends. The pool
-holds all 16 programs: in QEMU with 128 MiB, 6 clocks, 2 calculators and
-8 `/bin/spin` ran at once.
+held 6 clocks, 2 calculators and 8 `/bin/spin` at once (16 MiB, QEMU
+with 128 MiB); `/bin/view` needs the file, the decoded picture and, for
+PNG, the inflate buffer (up to about 12 MiB for a 4 MiB PNG). brk never
+gives memory back, so `/bin/view` reuses its heap for the next picture.
 
 ## System calls
 
@@ -72,6 +75,8 @@ kernel reads or writes through it.
 | 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
 | 1006 | kill(pid) | stop a child of this program |
 | 1007 | pipe(0) / pipe(1, id) | a new pipe (its id) whose ends stay with the caller until spawn hands them over / drop the ends still held |
+| 1008 | readdir(path, buf, len) | the folder's entries, one per line, folders ending in `/`; bytes written (whole lines, at most 96 entries) |
+| 1009 | wallpaper(path) | ask the desktop to make that picture the wallpaper (it decodes and saves the choice); 0 once queued |
 
 ## Files
 
@@ -108,7 +113,8 @@ one given), draws the surface each time a blit comes in, and puts keys
 and clicks in the queue:
 
     struct Event { kind: u32, a: i32, b: i32, c: u32 }   // 16 bytes
-    kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete
+    kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete,
+                  15 Ctrl+O, 0x11-0x14 Up, Down, Left, Right
     kind 2 click: (a, b) in content coordinates, c = button (1 left, 2 right)
     kind 3 release: (a, b) where the button went up (may be outside), c = button
     kind 4 move:  (a, b); c = 0 hovering over the content, or the button
@@ -130,8 +136,9 @@ the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
 the hovered position in its bar) are built on them, and so is the
-desktop's Clock and Calculator: their launcher and Dock entries start
-`/bin/clock` and `/bin/calc` (`kernel/desktop/server.rs`, via
+desktop's Clock, Calculator and Image Viewer: their launcher and Dock
+entries start `/bin/clock`, `/bin/calc` and `/bin/view`, and a picture
+opened in Files starts `/bin/view PATH` (`kernel/desktop/server.rs`, via
 `user::launch`, quiet, output to the first Terminal), one process per
 launch. `/bin/calc` carries its own copy of the console's precedence
 parser (`+ - * / %`, parentheses, unary minus). It draws with `Canvas::disk`

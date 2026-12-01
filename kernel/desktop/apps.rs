@@ -219,7 +219,7 @@ pub enum Reply {
     Close,
     /// Open (or raise) another program.
     Open(Program),
-    /// Open a new window of a program (it picks up `pending_view`).
+    /// Open a new window of a program.
     OpenNew(Program),
 }
 
@@ -255,16 +255,12 @@ pub struct Apps {
     pub files: Files,
     pub editor: Editor,
     pub media: Media,
-    pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
-    /// Files, Text Editor and Viewer windows after the first.
+    /// Files, Text Editor and Wander windows after the first.
     more_files: [Option<&'static mut Files>; EXTRA],
     more_editors: [Option<&'static mut Editor>; EXTRA],
-    more_viewers: [Option<&'static mut super::viewer::Viewer>; EXTRA],
     more_browsers: [Option<&'static mut Browser>; EXTRA],
-    /// A picture from Files waiting for the Viewer window opened for it.
-    pending_view: Option<([u8; 256], usize)>,
     /// Terminal windows after the first: each its own console, in the arena.
     more: [Option<&'static mut Console>; TERMINALS],
     /// Each Terminal's mouse selection (anchor, end).
@@ -284,7 +280,6 @@ impl Apps {
                 tab: 0,
             },
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
-            viewer: super::viewer::Viewer::new(),
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
@@ -293,9 +288,7 @@ impl Apps {
             media: Media::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
-            pending_view: None,
             more_browsers: [const { None }; EXTRA],
-            more_viewers: [const { None }; EXTRA],
             more_files: [const { None }; EXTRA],
             more_editors: [const { None }; EXTRA],
             sel: [None; TERMINALS],
@@ -368,13 +361,6 @@ impl Apps {
         }
     }
 
-    fn viewer_at(&mut self, inst: u8) -> Option<&mut super::viewer::Viewer> {
-        match inst {
-            0 => Some(&mut self.viewer),
-            i => self.more_viewers.get_mut(usize::from(i))?.as_deref_mut(),
-        }
-    }
-
     fn browser_at(&mut self, inst: u8) -> Option<&mut Browser> {
         match inst {
             0 => Some(&mut self.browser),
@@ -405,13 +391,6 @@ impl Apps {
         (0..EXTRA as u8).find_map(|inst| self.browser_at(inst).and_then(|b| b.take_report()))
     }
 
-    fn viewer_ref(&self, inst: u8) -> Option<&super::viewer::Viewer> {
-        match inst {
-            0 => Some(&self.viewer),
-            i => self.more_viewers.get(usize::from(i))?.as_deref(),
-        }
-    }
-
     /// A fresh state for window `inst` (after the first) of a program that
     /// allows several; a slot used before is reset, keeping its memory.
     fn new_window_state(&mut self, win: Win) {
@@ -433,15 +412,6 @@ impl Apps {
             Program::Browser => match self.more_browsers[i].as_deref_mut() {
                 Some(b) => b.reset(),
                 None => self.more_browsers[i] = place(Browser::window(win.inst)),
-            },
-            // Each Viewer window decodes into its own 2.25 MiB picture.
-            Program::Viewer => match self.more_viewers[i].as_deref_mut() {
-                Some(v) => v.reset(),
-                None => {
-                    if let Some(image) = crate::arena::ram().slice::<u8>(super::viewer::PIXELS) {
-                        self.more_viewers[i] = place(super::viewer::Viewer::with_image(image));
-                    }
-                }
             },
             _ => {}
         }
@@ -610,13 +580,6 @@ impl Apps {
             self.scrollback(win.inst);
         }
         self.new_window_state(win);
-        if program == Program::Viewer {
-            if let Some((path, n)) = self.pending_view.take() {
-                if let Some(v) = self.viewer_at(win.inst) {
-                    v.open_path(&path[..n]);
-                }
-            }
-        }
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
         }
@@ -641,40 +604,23 @@ impl Apps {
         }
     }
 
-    /// The Image Viewer's request: a repaint, or its picture as the wallpaper.
-    fn viewer_act(&mut self, inst: u8, act: super::viewer::Act) -> Reply {
-        match act {
-            super::viewer::Act::Ignored => Reply::Ignored,
-            super::viewer::Act::Redraw => Reply::Redraw,
-            super::viewer::Act::SetWallpaper => {
-                if !self.viewer_ref(inst).is_some_and(|v| v.set_wallpaper()) {
-                    return Reply::Ignored;
-                }
-                self.wallpaper = Wallpaper::Picture;
-                let mut p = super::prefs::get();
-                p.wallpaper = PICTURE;
-                p.custom_wall = false;
-                super::prefs::save(p);
-                Reply::Restyle
-            }
+    /// /bin/view made a picture the wallpaper (the WALLPAPER call): show it
+    /// and remember the choice. False if the picture could not be used.
+    pub fn picture_wallpaper(&mut self, path: &[u8]) -> bool {
+        if super::viewer::set_wallpaper(path).is_err() {
+            return false;
         }
-    }
-
-    /// No new Viewer window could open (all four are up): show the waiting
-    /// picture in the first one. True if there was one.
-    pub fn take_pending_view(&mut self) -> bool {
-        match self.pending_view.take() {
-            Some((path, n)) => {
-                self.viewer.open_path(&path[..n]);
-                true
-            }
-            None => false,
-        }
+        self.wallpaper = Wallpaper::Picture;
+        let mut p = super::prefs::get();
+        p.wallpaper = PICTURE;
+        p.custom_wall = false;
+        super::prefs::save(p);
+        true
     }
 
     /// At boot: bring back a picture wallpaper chosen in an earlier session.
     pub fn restore_wallpaper(&mut self) {
-        if super::prefs::get().wallpaper == PICTURE && self.viewer.restore_wallpaper() {
+        if super::prefs::get().wallpaper == PICTURE && super::viewer::restore_wallpaper() {
             self.wallpaper = Wallpaper::Picture;
         }
     }
@@ -688,13 +634,10 @@ impl Apps {
                 match program {
                     Program::Editor => self.editor.load(&path[..n]),
                     Program::Media => self.media.open_path(&path[..n]),
-                    // Each picture gets its own Viewer window (up to 4).
+                    // Each picture starts its own /bin/view process.
                     Program::Viewer => {
-                        let mut p = [0u8; 256];
-                        let n = n.min(256);
-                        p[..n].copy_from_slice(&path[..n]);
-                        self.pending_view = Some((p, n));
-                        return Reply::OpenNew(Program::Viewer);
+                        view_picture(&path[..n]);
+                        return Reply::Ignored;
                     }
                     Program::Browser => {
                         self.browser.opened();
@@ -742,6 +685,11 @@ impl Apps {
                     Key::Backspace => 8,
                     Key::Escape => 27,
                     Key::Delete => 127,
+                    Key::Up => 0x11,
+                    Key::Down => 0x12,
+                    Key::Left => 0x13,
+                    Key::Right => 0x14,
+                    Key::Open => 15,
                     _ => return Reply::Ignored,
                 };
                 window::push(usize::from(win.inst), window::Event { kind: window::EV_KEY, a: code, b: 0, c: 0 });
@@ -809,13 +757,7 @@ impl Apps {
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
             Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.key(key)),
             Program::Media => self.media.key(key),
-            Program::Viewer => {
-                let Some(v) = self.viewer_at(win.inst) else {
-                    return Reply::Ignored;
-                };
-                let act = v.key(key);
-                self.viewer_act(win.inst, act)
-            }
+            Program::Viewer => Reply::Ignored,
             Program::Files => {
                 let Some(files) = self.files_at(win.inst) else {
                     return Reply::Ignored;
@@ -856,13 +798,7 @@ impl Apps {
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
             Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.click(content, x, y)),
             Program::Media => self.media.click(content, x, y),
-            Program::Viewer => {
-                let Some(v) = self.viewer_at(win.inst) else {
-                    return Reply::Ignored;
-                };
-                let act = v.click(content, x, y);
-                self.viewer_act(win.inst, act)
-            }
+            Program::Viewer => Reply::Ignored,
             Program::Files => {
                 let Some(files) = self.files_at(win.inst) else {
                     return Reply::Ignored;
@@ -1010,12 +946,17 @@ impl Apps {
                 }
             }
             Program::Media => self.media.draw(painter, content, style),
-            Program::Viewer => {
-                if let Some(v) = self.viewer_ref(win.inst) {
-                    v.draw(painter, content, style);
-                }
-            }
+            Program::Viewer => {}
         }
+    }
+}
+
+/// Start /bin/view on `path` (a picture from Files); nothing happens when
+/// the program is missing or all program slots are taken.
+pub fn view_picture(path: &[u8]) {
+    use crate::console::unix::{resolve, Path};
+    if let Some(file) = resolve(&Path::ROOT, b"/bin/view") {
+        let _ = crate::user::launch(&file, &[b"view", path]);
     }
 }
 
