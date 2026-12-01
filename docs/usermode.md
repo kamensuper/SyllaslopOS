@@ -107,15 +107,18 @@ and clicks in the queue:
 
     struct Event { kind: u32, a: i32, b: i32, c: u32 }   // 16 bytes
     kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete
-    kind 2 click: (a, b) in content coordinates, c = button
-    kind 3 release: (a, b) where the button went up (may be outside)
-    kind 4 move:  (a, b) with the button held after a click, c = 1
+    kind 2 click: (a, b) in content coordinates, c = button (1 left, 2 right)
+    kind 3 release: (a, b) where the button went up (may be outside), c = button
+    kind 4 move:  (a, b); c = 0 hovering over the content, or the button
+                  held since a click (a drag, may go outside)
 
 win_event parks the program until an event arrives (it uses no CPU
 meanwhile). A window goes when the program closes it or ends for any
-reason; closing the window ends the program. A click in a program
-window holds the pointer for it: moves go to it while the button is
-held, then the release, wherever the pointer is. Moves the program has
+reason; closing the window ends the program. A click (left or right) in
+a program window holds the pointer for it: moves go to it while that
+button is held, then the release, wherever the pointer is. With no
+button held, moves over the content go to the window under the pointer;
+a right click there goes to the program, not the desktop menu. Moves the program has
 not read yet merge into the newest, so a slow program never falls
 behind a drag. `user/syl.rs` has win_create, win_blit, win_event,
 win_close and a `Canvas` (fill_rect, blend, line, and anti-aliased text
@@ -123,9 +126,9 @@ from DejaVu Sans Mono rendered at three real sizes, 7 x 14, 14 x 28 and
 21 x 42, so scales 1-3 are never enlarged pixels; larger scales sample
 the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
-`/bin/paint` (drag to draw, 5 colours, c clears) are built on them.
-Not yet: moves without a button held (hover), right and middle buttons,
-resizing, key-up events.
+`/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
+the hovered position in its bar) are built on them.
+Not yet: the middle button, resizing, key-up events.
 
 ## Programs starting programs
 

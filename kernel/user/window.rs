@@ -23,12 +23,14 @@ pub struct Event {
 /// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape,
 /// 127 Delete.
 pub const EV_KEY: u32 = 1;
-/// A mouse button went down at (a, b) in the window's content.
+/// A mouse button went down at (a, b) in the window's content; c is the
+/// button: 1 left, 2 right.
 pub const EV_DOWN: u32 = 2;
 /// The button went up at (a, b); after an EV_DOWN, wherever the pointer is
-/// (a, b may lie outside the content).
+/// (a, b may lie outside the content). c as for EV_DOWN.
 pub const EV_UP: u32 = 3;
-/// The pointer moved to (a, b) with the button held (a drag), c = 1.
+/// The pointer moved to (a, b): c = 0 hovering over the content, or the
+/// button held since an EV_DOWN (a drag, possibly outside the content).
 /// Moves not yet read are merged: only the newest position is kept.
 pub const EV_MOVE: u32 = 4;
 

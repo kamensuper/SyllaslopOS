@@ -148,9 +148,10 @@ pub struct Server {
     drag: Option<Drag>,
     /// A text selection being dragged out in this program's window.
     selecting: Option<Win>,
-    /// A program window holding the pointer after a press in its content:
-    /// it gets moves while the button is held, then the release.
-    grab: Option<Win>,
+    /// A program window holding the pointer after a press in its content,
+    /// and the button (1 left, 2 right): it gets moves while that button
+    /// is held, then the release.
+    grab: Option<(Win, u32)>,
     /// The cursor blink phase last drawn (see `blink`).
     blink_on: bool,
     /// The title bar control under the pointer, drawn lit.
@@ -382,24 +383,47 @@ impl Server {
         if motion.wheel != 0 {
             self.wheel(x, y, motion.wheel, services, &mut fx);
         }
-        if let Some(win) = self.grab {
+        if let Some((win, button)) = self.grab {
             use crate::user::window;
             match self.index_win(win) {
                 Some(index) => {
                     let content = self.decorator.content(self.stack[index].frame);
                     let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
                     let slot = usize::from(win.inst);
-                    if !motion.buttons.left {
-                        window::push(slot, window::Event { kind: window::EV_UP, a, b, c: 1 });
+                    let held = if button == 2 { motion.buttons.right } else { motion.buttons.left };
+                    if !held {
+                        window::push(slot, window::Event { kind: window::EV_UP, a, b, c: button });
                         self.grab = None;
                     } else if (x, y) != (old_x, old_y) {
-                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: 1 });
+                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: button });
                     }
-                    if motion.buttons.left {
+                    if held {
                         return fx;
                     }
                 }
                 None => self.grab = None,
+            }
+        }
+        // Over a program window's content: hover moves (c = 0), and the
+        // right button goes to the program instead of the desktop menu.
+        if self.grab.is_none() && self.drag.is_none() {
+            use crate::user::window;
+            let top = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
+            if let Some(w) = top.filter(|w| w.program == Program::User) {
+                let content = self.decorator.content(w.frame);
+                if content.contains(x, y) {
+                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
+                    let slot = usize::from(w.inst);
+                    if secondary {
+                        self.raise(w.program, &mut fx);
+                        window::push(slot, window::Event { kind: window::EV_DOWN, a, b, c: 2 });
+                        self.grab = Some((w.win(), 2));
+                        return fx;
+                    }
+                    if !motion.buttons.left && !motion.buttons.right && (x, y) != (old_x, old_y) {
+                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: 0 });
+                    }
+                }
             }
         }
         if let Some(program) = self.selecting {
@@ -1172,7 +1196,7 @@ impl Server {
                 let reply = self.apps.click(window.win(), content, x, y, services);
                 self.apply(window.win(), reply, services, fx);
                 if window.program == Program::User {
-                    self.grab = Some(window.win());
+                    self.grab = Some((window.win(), 1));
                 }
             }
             Hit::Border | Hit::Outside => {}
