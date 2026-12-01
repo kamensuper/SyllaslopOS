@@ -366,9 +366,14 @@ fn binary(fs: &mut Volume, e: &Entry) -> Result<bool, Error> {
 
 /// Show a line, wrapped at the console width.
 fn show(c: &mut Console, tone: Tone, line: &[u8]) {
-    if c.capture.is_some() {
-        c.log(tone, format_args!("{}", Text(line)));
-        return;
+    // Into a pipe the bytes go as they are, so `tr ' ' '\n'` really
+    // splits lines for the next command.
+    if let Some(capture) = c.capture.as_mut() {
+        if !matches!(tone, Tone::Muted | Tone::Error) {
+            capture.put(line);
+            capture.put(b"\n");
+            return;
+        }
     }
     if line.is_empty() {
         c.log(tone, format_args!(""));
@@ -2673,6 +2678,8 @@ mod tests {
         assert_eq!(out(&mut c, "ls | grep fruit"), ["fruit.txt"]);
         assert_eq!(out(&mut c, "ls | wc -l"), [std::format!("{:>7}", 3)]);
         assert_eq!(out(&mut c, "yes | head -2"), ["y", "y"]);
+        let words = [std::format!("{:>7} a", 1), std::format!("{:>7} b", 2), std::format!("{:>7} c", 1)];
+        assert_eq!(out(&mut c, "echo b a c b | tr ' ' '\\n' | sort | uniq -c"), words);
         // Lists.
         assert!(out(&mut c, "false && echo no").is_empty());
         assert_eq!(out(&mut c, "false || echo yes"), ["yes"]);
