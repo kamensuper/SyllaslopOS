@@ -23,6 +23,25 @@ const HISTORY: usize = 16;
 /// web::SOURCE (192 KiB) for layout.
 pub const DOWNLOAD_MAX: usize = 8 << 20;
 
+/// A page being fetched in the background, a slice per desktop frame.
+#[derive(Clone, Copy)]
+struct Fetching {
+    url: [u8; 256],
+    len: usize,
+    remember: bool,
+    download: bool,
+    redirects: u8,
+    /// The progress last shown in the status line.
+    shown: usize,
+}
+
+/// "<lead><url> ..." for the status line.
+fn status_line(out: &mut [u8; 120], lead: &[u8], url: &[u8]) -> usize {
+    let mut n = copy(out, lead);
+    n += copy(&mut out[n..], url);
+    n + copy(&mut out[n..], b" ...")
+}
+
 pub struct Browser {
     page: Option<&'static mut Page>,
     scroll: u32,
@@ -44,6 +63,7 @@ pub struct Browser {
     /// DOWNLOAD_MAX bytes from the RAM arena, taken on first need. None if
     /// the arena could not spare it: then replies use the page buffer.
     big: Option<&'static mut [u8]>,
+    fetching: Option<Fetching>,
     /// The page width the last window size called for.
     width: u32,
     /// The viewport height, for paging and clamping the scroll.
@@ -103,6 +123,7 @@ impl Browser {
             focus: None,
             download_next: false,
             big: None,
+            fetching: None,
             width: 720,
             view_h: 400,
         }
@@ -146,6 +167,9 @@ impl Browser {
     /// Navigate: `about:` and `file://` pages at once; network addresses
     /// on the next frame, after the address bar and status show them.
     pub fn request(&mut self, url: &[u8], remember: bool) {
+        if self.fetching.take().is_some() {
+            net::abandon();
+        }
         if starts(url, b"about:") || starts(url, b"file://") {
             return self.go(url, remember);
         }
@@ -161,18 +185,68 @@ impl Browser {
         self.set_status(&status[..m]);
     }
 
-    /// Run a deferred load; true if one ran (the window needs repainting).
+    /// Called every desktop frame: advance a background fetch a slice, or
+    /// start a deferred load. True when the window needs repainting.
     pub fn pump(&mut self) -> bool {
+        if let Some(f) = self.fetching {
+            let in_big = self.big.is_some();
+            let out: &mut [u8] = match (self.big.as_deref_mut(), self.page.as_deref_mut()) {
+                (Some(buffer), _) => buffer,
+                (None, Some(page)) => &mut page.source,
+                (None, None) => {
+                    self.fetching = None;
+                    net::abandon();
+                    return false;
+                }
+            };
+            return match net::step(out, net::STEP_BUDGET) {
+                net::Step::Pending => {
+                    let (got, connected) = net::progress();
+                    let shown = if connected { 1 + got / 1024 } else { 0 };
+                    if shown == f.shown {
+                        return false;
+                    }
+                    if let Some(state) = self.fetching.as_mut() {
+                        state.shown = shown;
+                    }
+                    let mut line = [0u8; 120];
+                    let mut n = status_line(&mut line, if connected { b"Loading " } else { b"Connecting to " }, &f.url[..f.len]);
+                    if got > 0 {
+                        let mut digits = [0u8; 24];
+                        let k = web::format_number((got / 1024) as i64, &mut digits);
+                        n += copy(&mut line[n..], b" ");
+                        n += copy(&mut line[n..], &digits[..k]);
+                        n += copy(&mut line[n..], b" KiB");
+                    }
+                    self.set_status(&line[..n]);
+                    true
+                }
+                net::Step::Done(result) => {
+                    self.fetching = None;
+                    self.download_next = f.download;
+                    self.go_with(&f.url[..f.len], f.remember, Some((result, in_big, f.redirects)));
+                    true
+                }
+            };
+        }
         let Some((url, n, remember)) = self.pending.take() else { return false };
         self.go(&url[..n], remember);
         true
     }
 
     pub fn loading(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.fetching.is_some()
     }
 
+    /// Open `url`. Network addresses start a background fetch and return;
+    /// `pump` finishes the load when the reply is in.
     pub fn go(&mut self, url: &[u8], remember: bool) {
+        self.go_with(url, remember, None);
+    }
+
+    /// `go`, given the finished fetch of `url` when there is one:
+    /// (reply, whether it is in the big buffer, redirects so far).
+    fn go_with(&mut self, url: &[u8], remember: bool, mut fetched: Option<(Result<net::Response, &'static str>, bool, u8)>) {
         let force_download = core::mem::take(&mut self.download_next);
         self.focus = None;
         let local = starts(trim(url), b"about:") || starts(trim(url), b"file://");
@@ -191,6 +265,22 @@ impl Browser {
                 n + copy(&mut target[n..], url)
             }
         };
+        if fetched.is_none() && self.fetching.take().is_some() {
+            net::abandon();
+        }
+        let network = !(starts(&target[..len], b"about:") || starts(&target[..len], b"file://"));
+        if network && fetched.is_none() {
+            match net::begin(&target[..len]) {
+                Ok(()) => {
+                    self.fetching = Some(Fetching { url: target, len, remember, download: force_download, redirects: 0, shown: usize::MAX });
+                    self.address_len = copy(&mut self.address, &target[..len]);
+                    self.editing = false;
+                    self.status_len = status_line(&mut self.status, b"Connecting to ", &target[..len]);
+                    return;
+                }
+                Err(message) => fetched = Some((Err(message), false, 0)),
+            }
+        }
         let width = self.width;
         let Some(page) = self.page.as_deref_mut() else {
             return;
@@ -208,8 +298,6 @@ impl Browser {
         // Bytes to save to /Downloads instead of showing, and whether they
         // are in the big buffer (else in page.source).
         let mut download: Option<(usize, bool)> = None;
-        page.forget_fields();
-        page.images.clear();
         for _ in 0..5 {
             let url = &target[..len];
             if starts(url, b"about:") {
@@ -250,17 +338,30 @@ impl Browser {
                 }
                 break;
             }
-            let fetched = match big.as_deref_mut() {
-                Some(buffer) => net::get(url, buffer).map(|r| (r, true)),
-                None => net::get(url, &mut page.source).map(|r| (r, false)),
-            };
-            match fetched {
+            let (result, in_big, redirects) = fetched.take().unwrap_or((Err("Nothing was fetched."), false, 0));
+            match result.map(|r| (r, in_big)) {
                 Ok((response, _)) if (300..400).contains(&response.status) && response.location_len > 0 => {
                     let mut next = [0u8; 256];
                     let n = web::resolve(url, &response.location[..response.location_len], &mut next);
-                    target = next;
-                    len = n;
-                    continue;
+                    if redirects >= 5 {
+                        problem = Some((b"Too many redirects", b"The site kept sending Wander to another address."));
+                        break;
+                    }
+                    // Follow it in the background too; history is already updated.
+                    match net::begin(&next[..n]) {
+                        Ok(()) => {
+                            self.fetching = Some(Fetching { url: next, len: n, remember: false, download: force_download, redirects: redirects + 1, shown: usize::MAX });
+                            self.address_len = copy(&mut self.address, &next[..n]);
+                            self.status_len = status_line(&mut self.status, b"Redirected to ", &next[..n]);
+                            return;
+                        }
+                        Err(message) => {
+                            target = next;
+                            len = n;
+                            problem = Some((b"Could not load the page", message.as_bytes()));
+                            break;
+                        }
+                    }
                 }
                 Ok((response, in_big)) if response.status < 400 && (force_download || !response.html) => {
                     // Not a page (or a download link): save it, don't show it,
@@ -308,6 +409,8 @@ impl Browser {
                 }
             }
         }
+        page.forget_fields();
+        page.images.clear();
         let url_now = target;
         let mut saved = [0u8; 120];
         let mut saved_len = 0;
@@ -450,6 +553,13 @@ impl Browser {
     }
 
     pub fn key(&mut self, key: Key) -> Reply {
+        if key == Key::Escape && !self.editing && self.focus.is_none() && self.fetching.take().is_some() {
+            net::abandon();
+            let n = self.page.as_deref().map_or(0, |p| copy(&mut self.address, p.url()));
+            self.address_len = n;
+            self.set_status(b"Stopped.");
+            return Reply::Redraw;
+        }
         if let (false, Some(i)) = (self.editing, self.focus) {
             if let Some(reply) = self.field_key(i, key) {
                 return reply;

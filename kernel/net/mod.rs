@@ -651,151 +651,11 @@ impl<N: Nic> Stack<N> {
         })
     }
 
-    /// Open a TCP connection, send `request`, and read until the server
-    /// closes or `out` is full. Returns the bytes read.
-    /// Send `request` and collect the reply into `out` (plain HTTP).
-    pub fn exchange(&mut self, ip: Ip, port: u16, request: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
-        let mut collect = Collect { out, got: 0 };
-        self.talk(ip, port, request, &mut collect)?;
-        if collect.got == 0 {
-            return Err("The server sent nothing back.");
-        }
-        Ok(collect.got)
-    }
-
-    /// A TCP conversation: open, send `first`, then hand every in-order
-    /// chunk of the reply to `talker`, sending whatever it answers, until
-    /// it is done or the server closes.
-    pub fn talk(&mut self, ip: Ip, port: u16, first: &[u8], talker: &mut dyn Talker) -> Result<(), &'static str> {
-        let request = first;
-        let sport = self.next_port();
-        self.seq = self.seq.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        let iss = self.seq;
-        // Handshake.
-        let mut rcv_nxt = None;
-        'connect: for _ in 0..4 {
-            self.send_tcp(ip, sport, port, iss, 0, SYN, &[]);
-            for _ in 0..PATIENCE {
-                match self.poll() {
-                    Some(len) => {
-                        if let Some(s) = self.segment(len, ip, port, sport) {
-                            if s.flags & RST != 0 {
-                                return Err("The server refused the connection.");
-                            }
-                            if s.flags & (SYN | ACK) == SYN | ACK && s.ack == iss.wrapping_add(1) {
-                                rcv_nxt = Some(s.seq.wrapping_add(1));
-                                break 'connect;
-                            }
-                        }
-                    }
-                    None => self.nic.pause(),
-                }
-            }
-        }
-        let mut rcv_nxt = rcv_nxt.ok_or("The server did not answer (connection timed out).")?;
-        let mut snd_nxt = iss.wrapping_add(1);
-        self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, ACK, &[]);
-        // Send the request in segments of up to 1400 bytes.
-        let mut sent = 0;
-        let mut acked = snd_nxt;
-        let mut got = 0;
-        let mut idle = 0u32;
-        let mut retries = 0;
-        let mut closed = false;
-        while sent < request.len() {
-            let take = (request.len() - sent).min(1400);
-            let chunk_end = sent + take;
-            let mut copy = [0u8; 1400];
-            copy[..take].copy_from_slice(&request[sent..chunk_end]);
-            self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, PSH | ACK, &copy[..take]);
-            snd_nxt = snd_nxt.wrapping_add(take as u32);
-            sent = chunk_end;
-        }
-        let request_end = snd_nxt;
-        loop {
-            let Some(len) = self.poll() else {
-                self.nic.pause();
-                idle += 1;
-                if idle > PATIENCE * 2 {
-                    if acked != request_end && retries < 3 {
-                        // Nothing acknowledged: send the whole request again.
-                        retries += 1;
-                        idle = 0;
-                        let take = request.len().min(1400);
-                        let mut copy = [0u8; 1400];
-                        copy[..take].copy_from_slice(&request[..take]);
-                        self.send_tcp(ip, sport, port, iss.wrapping_add(1), rcv_nxt, PSH | ACK, &copy[..take]);
-                        continue;
-                    }
-                    break;
-                }
-                continue;
-            };
-            let Some(s) = self.segment(len, ip, port, sport) else {
-                continue;
-            };
-            idle = 0;
-            if s.flags & RST != 0 {
-                if got == 0 {
-                    return Err("The server reset the connection.");
-                }
-                closed = true;
-                break;
-            }
-            if s.flags & ACK != 0 && s.ack.wrapping_sub(acked) as i32 > 0 {
-                acked = s.ack;
-            }
-            if s.data_len > 0 {
-                let mut reply = [0u8; 4096];
-                let mut answer = Heard::default();
-                if s.seq == rcv_nxt {
-                    let mut data = [0u8; MTU_FRAME];
-                    data[..s.data_len].copy_from_slice(&self.frame[s.data_at..s.data_at + s.data_len]);
-                    got += s.data_len;
-                    rcv_nxt = rcv_nxt.wrapping_add(s.data_len as u32);
-                    answer = match talker.heard(&data[..s.data_len], &mut reply) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, RST | ACK, &[]);
-                            return Err(e);
-                        }
-                    };
-                }
-                // In order or not, say what we expect next.
-                self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, ACK, &[]);
-                // Anything the talker wants to say goes out in segments.
-                let mut at = 0;
-                while at < answer.reply {
-                    let take = (answer.reply - at).min(1400);
-                    let mut copy = [0u8; 1400];
-                    copy[..take].copy_from_slice(&reply[at..at + take]);
-                    self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, PSH | ACK, &copy[..take]);
-                    snd_nxt = snd_nxt.wrapping_add(take as u32);
-                    at += take;
-                }
-                if answer.done {
-                    break;
-                }
-            }
-            if s.flags & FIN != 0 && s.seq.wrapping_add(s.data_len as u32) == rcv_nxt {
-                rcv_nxt = rcv_nxt.wrapping_add(1);
-                self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, FIN | ACK, &[]);
-                closed = true;
-                break;
-            }
-        }
-        if !closed {
-            // Our side is done either way: tell the server.
-            self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, RST | ACK, &[]);
-        }
-        if got == 0 {
-            return Err("The server sent nothing back.");
-        }
-        Ok(())
-    }
-
-    /// GET `url` over HTTP/1.0 into `out`; the body ends up at the front.
-    pub fn get(&mut self, url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
+    /// Start fetching `url`: configure the card (DHCP, first time only),
+    /// look the host up (DNS) and send the TCP SYN. Those first steps still
+    /// wait for their answers; the rest of the conversation happens in
+    /// `step`, a slice at a time.
+    pub fn begin(&mut self, url: &[u8]) -> Result<Fetch, &'static str> {
         let parsed = parse_url(url).ok_or("Only http:// and https:// addresses can be fetched.")?;
         self.configure();
         let ip = self.lookup(parsed.host)?;
@@ -812,33 +672,286 @@ impl<N: Nic> Stack<N> {
             request[n..n + take].copy_from_slice(&part[..take]);
             n += take;
         }
-        let got = if parsed.secure {
-            self.get_secure(ip, &parsed, &request[..n], out)?
-        } else {
-            self.exchange(ip, parsed.port, &request[..n], out)?
+        let mut f = Fetch {
+            phase: Phase::Connecting,
+            ip,
+            port: parsed.port,
+            sport: self.next_port(),
+            iss: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            acked: 0,
+            request_end: 0,
+            first: [0; 1024],
+            first_len: 0,
+            request,
+            request_len: n,
+            secure: parsed.secure,
+            asked: false,
+            now: 0,
+            got: 0,
+            wire: 0,
+            idle: 0,
+            tries: 1,
+            retries: 0,
+            closed: false,
         };
-        parse_response(out, got).ok_or("The server's reply was not HTTP.")
+        if parsed.secure {
+            // The same request inside TLS 1.3, with the certificate checked
+            // against Mozilla's roots, its dates and the host name.
+            f.now = clock().ok_or("The clock could not be read, so the site's certificate cannot be checked.")?;
+            let mut seed = [0u8; 64];
+            crate::crypto::rng::fill(&mut seed);
+            let client = tls_client();
+            client.restart(parsed.host, seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
+            f.first_len = client.hello(&mut f.first);
+        } else {
+            f.first[..n].copy_from_slice(&request[..n]);
+            f.first_len = n;
+        }
+        self.seq = self.seq.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        f.iss = self.seq;
+        self.send_tcp(ip, f.sport, f.port, f.iss, 0, SYN, &[]);
+        Ok(f)
     }
 
-    /// The same request inside TLS 1.3, with the certificate checked
-    /// against Mozilla's roots, its dates and the host name.
-    fn get_secure(&mut self, ip: Ip, url: &Url, request: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
-        let now = clock().ok_or("The clock could not be read, so the site's certificate cannot be checked.")?;
-        let mut seed = [0u8; 64];
-        crate::crypto::rng::fill(&mut seed);
-        let client = tls_client();
-        client.restart(url.host, seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
-        let mut hello = [0u8; 600];
-        let n = client.hello(&mut hello);
-        let mut talker = Secure { client, verifier: x509::WebVerifier { now }, request, out, got: 0, asked: false };
-        self.talk(ip, url.port, &hello[..n], &mut talker)?;
-        if !talker.asked {
-            return Err("The secure connection was not completed.");
+    /// Send `data` in segments of up to 1400 bytes.
+    fn send_data(&mut self, f: &mut Fetch, data: &[u8]) {
+        let mut at = 0;
+        while at < data.len() {
+            let take = (data.len() - at).min(1400);
+            let mut copy = [0u8; 1400];
+            copy[..take].copy_from_slice(&data[at..at + take]);
+            self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, PSH | ACK, &copy[..take]);
+            f.snd_nxt = f.snd_nxt.wrapping_add(take as u32);
+            at += take;
         }
-        if talker.got == 0 {
-            return Err("The server sent nothing back over the secure connection.");
+    }
+
+    /// Advance `f` by at most `budget` receive attempts, keeping the reply
+    /// in `out` (the same buffer every call). Pending means "call again".
+    pub fn step(&mut self, f: &mut Fetch, out: &mut [u8], budget: u32) -> Step {
+        for _ in 0..budget {
+            match f.phase {
+                Phase::Finished => return Step::Done(Err("This fetch is already over.")),
+                Phase::Connecting => {
+                    let Some(len) = self.poll() else {
+                        self.nic.pause();
+                        f.idle += 1;
+                        if f.idle > PATIENCE {
+                            if f.tries >= 4 {
+                                return self.finish(f, out, Err("The server did not answer (connection timed out)."));
+                            }
+                            f.tries += 1;
+                            f.idle = 0;
+                            self.send_tcp(f.ip, f.sport, f.port, f.iss, 0, SYN, &[]);
+                        }
+                        continue;
+                    };
+                    let Some(s) = self.segment(len, f.ip, f.port, f.sport) else {
+                        continue;
+                    };
+                    if s.flags & RST != 0 {
+                        return self.finish(f, out, Err("The server refused the connection."));
+                    }
+                    if s.flags & (SYN | ACK) == SYN | ACK && s.ack == f.iss.wrapping_add(1) {
+                        f.rcv_nxt = s.seq.wrapping_add(1);
+                        f.snd_nxt = f.iss.wrapping_add(1);
+                        f.acked = f.snd_nxt;
+                        self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, ACK, &[]);
+                        let first = f.first;
+                        self.send_data(f, &first[..f.first_len]);
+                        f.request_end = f.snd_nxt;
+                        f.idle = 0;
+                        f.phase = Phase::Talking;
+                    }
+                }
+                Phase::Talking => {
+                    let Some(len) = self.poll() else {
+                        self.nic.pause();
+                        f.idle += 1;
+                        if f.idle > PATIENCE * 2 {
+                            if f.acked != f.request_end && f.retries < 3 {
+                                // Nothing acknowledged: send the first message again.
+                                f.retries += 1;
+                                f.idle = 0;
+                                let take = f.first_len.min(1400);
+                                let mut copy = [0u8; 1400];
+                                copy[..take].copy_from_slice(&f.first[..take]);
+                                self.send_tcp(f.ip, f.sport, f.port, f.iss.wrapping_add(1), f.rcv_nxt, PSH | ACK, &copy[..take]);
+                                continue;
+                            }
+                            return self.finish(f, out, Ok(()));
+                        }
+                        continue;
+                    };
+                    let Some(s) = self.segment(len, f.ip, f.port, f.sport) else {
+                        continue;
+                    };
+                    f.idle = 0;
+                    if s.flags & RST != 0 {
+                        f.closed = true;
+                        if f.wire == 0 {
+                            return self.finish(f, out, Err("The server reset the connection."));
+                        }
+                        return self.finish(f, out, Ok(()));
+                    }
+                    if s.flags & ACK != 0 && s.ack.wrapping_sub(f.acked) as i32 > 0 {
+                        f.acked = s.ack;
+                    }
+                    if s.data_len > 0 {
+                        let mut reply = [0u8; 4096];
+                        let mut answer = Heard::default();
+                        if s.seq == f.rcv_nxt {
+                            let mut data = [0u8; MTU_FRAME];
+                            data[..s.data_len].copy_from_slice(&self.frame[s.data_at..s.data_at + s.data_len]);
+                            f.wire += s.data_len;
+                            f.rcv_nxt = f.rcv_nxt.wrapping_add(s.data_len as u32);
+                            answer = match hear(f, out, &data[..s.data_len], &mut reply) {
+                                Ok(a) => a,
+                                Err(e) => {
+                                    self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, RST | ACK, &[]);
+                                    f.closed = true;
+                                    return self.finish(f, out, Err(e));
+                                }
+                            };
+                        }
+                        // In order or not, say what we expect next.
+                        self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, ACK, &[]);
+                        self.send_data(f, &reply[..answer.reply]);
+                        if answer.done {
+                            return self.finish(f, out, Ok(()));
+                        }
+                    }
+                    if s.flags & FIN != 0 && s.seq.wrapping_add(s.data_len as u32) == f.rcv_nxt {
+                        f.rcv_nxt = f.rcv_nxt.wrapping_add(1);
+                        self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, FIN | ACK, &[]);
+                        f.closed = true;
+                        return self.finish(f, out, Ok(()));
+                    }
+                }
+            }
         }
-        Ok(talker.got)
+        Step::Pending
+    }
+
+    /// End the conversation and parse what arrived.
+    fn finish(&mut self, f: &mut Fetch, out: &mut [u8], end: Result<(), &'static str>) -> Step {
+        self.abandon(f);
+        let result = end.and_then(|()| {
+            if f.wire == 0 {
+                return Err("The server sent nothing back.");
+            }
+            if f.secure && !f.asked {
+                return Err("The secure connection was not completed.");
+            }
+            if f.got == 0 {
+                return Err("The server sent nothing back over the secure connection.");
+            }
+            parse_response(out, f.got).ok_or("The server's reply was not HTTP.")
+        });
+        Step::Done(result)
+    }
+
+    /// Stop `f`, telling the server if the connection is still open.
+    pub fn abandon(&mut self, f: &mut Fetch) {
+        if f.phase == Phase::Talking && !f.closed {
+            self.send_tcp(f.ip, f.sport, f.port, f.snd_nxt, f.rcv_nxt, RST | ACK, &[]);
+        }
+        f.closed = true;
+        f.phase = Phase::Finished;
+    }
+
+    /// GET `url` over HTTP/1.0 (or HTTPS) into `out`, waiting until it is
+    /// done; the body ends up at the front.
+    pub fn get(&mut self, url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
+        let mut f = self.begin(url)?;
+        loop {
+            if let Step::Done(result) = self.step(&mut f, out, STEP_BUDGET) {
+                return result;
+            }
+        }
+    }
+}
+
+/// Receive attempts one `step` makes before handing the CPU back.
+pub const STEP_BUDGET: u32 = 4000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Connecting,
+    Talking,
+    Finished,
+}
+
+/// One HTTP(S) fetch in progress. It holds the TCP sequence state and the
+/// request; the reply buffer is passed to each `step`.
+pub struct Fetch {
+    phase: Phase,
+    ip: Ip,
+    port: u16,
+    sport: u16,
+    iss: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    acked: u32,
+    request_end: u32,
+    /// What opens the conversation: the request, or the TLS ClientHello.
+    first: [u8; 1024],
+    first_len: usize,
+    request: [u8; 1024],
+    request_len: usize,
+    secure: bool,
+    /// HTTPS: the request has been sent inside TLS.
+    asked: bool,
+    now: i64,
+    /// Bytes of reply kept in `out`.
+    got: usize,
+    /// Bytes heard from the server.
+    wire: usize,
+    idle: u32,
+    tries: u32,
+    retries: u32,
+    closed: bool,
+}
+
+impl Fetch {
+    /// Bytes received so far.
+    pub fn received(&self) -> usize {
+        self.wire
+    }
+
+    pub fn connected(&self) -> bool {
+        self.phase != Phase::Connecting
+    }
+}
+
+pub enum Step {
+    Pending,
+    Done(Result<Response, &'static str>),
+}
+
+/// Hand one in-order chunk to plain HTTP collection or the TLS client.
+fn hear(f: &mut Fetch, out: &mut [u8], data: &[u8], reply: &mut [u8]) -> Result<Heard, &'static str> {
+    if f.secure {
+        let mut talker = Secure {
+            client: tls_client(),
+            verifier: x509::WebVerifier { now: f.now },
+            request: &f.request[..f.request_len],
+            out,
+            got: f.got,
+            asked: f.asked,
+        };
+        let heard = talker.heard(data, reply)?;
+        let (got, asked) = (talker.got, talker.asked);
+        f.got = got;
+        f.asked = asked;
+        Ok(heard)
+    } else {
+        let mut collect = Collect { out, got: f.got };
+        let heard = collect.heard(data, reply)?;
+        f.got = collect.got;
+        Ok(heard)
     }
 }
 
@@ -924,6 +1037,71 @@ pub fn get(_url: &[u8], _out: &mut [u8]) -> Result<Response, &'static str> {
 pub fn get(url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
     e1000::with_stack(|stack| stack.get(url, out)).unwrap_or(Err("No supported network card was found (Wander needs an Intel e1000)."))
 }
+
+/// The one page fetch the desktop runs in the background.
+#[cfg(target_os = "none")]
+static mut FETCH: Option<Fetch> = None;
+
+#[cfg(target_os = "none")]
+fn fetch_slot() -> &'static mut Option<Fetch> {
+    // SAFETY: the desktop calls these from its one thread, never re-entrantly.
+    unsafe { &mut *core::ptr::addr_of_mut!(FETCH) }
+}
+
+/// Start the background fetch of `url` (dropping any earlier one).
+#[cfg(target_os = "none")]
+pub fn begin(url: &[u8]) -> Result<(), &'static str> {
+    abandon();
+    let f = e1000::with_stack(|stack| stack.begin(url))
+        .unwrap_or(Err("No supported network card was found (Wander needs an Intel e1000)."))?;
+    *fetch_slot() = Some(f);
+    Ok(())
+}
+
+/// Advance the background fetch; `out` must be the same buffer each time.
+#[cfg(target_os = "none")]
+pub fn step(out: &mut [u8], budget: u32) -> Step {
+    let Some(f) = fetch_slot().as_mut() else {
+        return Step::Done(Err("Nothing is being fetched."));
+    };
+    let result = e1000::with_stack(|stack| stack.step(f, out, budget)).unwrap_or(Step::Done(Err("The network card is busy.")));
+    if matches!(result, Step::Done(_)) {
+        *fetch_slot() = None;
+    }
+    result
+}
+
+/// (bytes received, connected) for the background fetch.
+#[cfg(target_os = "none")]
+pub fn progress() -> (usize, bool) {
+    fetch_slot().as_ref().map_or((0, false), |f| (f.received(), f.connected()))
+}
+
+/// Stop the background fetch, if any.
+#[cfg(target_os = "none")]
+pub fn abandon() {
+    if let Some(mut f) = fetch_slot().take() {
+        e1000::with_stack(|stack| stack.abandon(&mut f));
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn begin(_url: &[u8]) -> Result<(), &'static str> {
+    Err("This build has no network card.")
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn step(_out: &mut [u8], _budget: u32) -> Step {
+    Step::Done(Err("This build has no network card."))
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn progress() -> (usize, bool) {
+    (0, false)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn abandon() {}
 
 /// The address the stack is using, once configured: (ip, gateway, dns).
 #[cfg(target_os = "none")]
@@ -1111,5 +1289,35 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(&out[..r.body_len], b"<h1>It works</h1>");
         assert_eq!(stack.address(), ([10, 0, 2, 15], [10, 0, 2, 2], [10, 0, 2, 3]));
+    }
+
+    #[test]
+    fn a_fetch_advances_a_slice_at_a_time() {
+        let fake = Fake {
+            queue: Default::default(),
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            server_seq: 0,
+            sent_body: false,
+        };
+        let mut stack = std::boxed::Box::new(Stack::new(fake));
+        let mut out = [0u8; 4096];
+        let mut f = stack.begin(b"http://example.com/index.html").unwrap();
+        assert!(!f.connected(), "only the SYN has gone out");
+        let mut slices = 0;
+        let response = loop {
+            slices += 1;
+            assert!(slices < 50, "the fetch never finished");
+            match stack.step(&mut f, &mut out, 1) {
+                Step::Pending => {}
+                Step::Done(r) => break r.unwrap(),
+            }
+        };
+        // SYN-ACK, two data segments and the FIN each took their own slice:
+        // the caller got control back in between.
+        assert!(slices >= 3, "{slices} slices");
+        assert!(f.connected() && f.received() > 0);
+        assert_eq!(response.status, 200);
+        assert_eq!(&out[..response.body_len], b"<h1>It works</h1>");
+        assert!(matches!(stack.step(&mut f, &mut out, 1), Step::Done(Err(_))), "a finished fetch stays finished");
     }
 }
