@@ -33,6 +33,10 @@ pub struct Browser {
     /// "Loading" status is on screen while the (blocking) fetch runs.
     pending: Option<([u8; 256], usize, bool)>,
     status_len: usize,
+    /// The form field taking typed text.
+    focus: Option<usize>,
+    /// Save the next load to /Downloads instead of showing it.
+    download_next: bool,
     /// The page width the last window size called for.
     width: u32,
     /// The viewport height, for paging and clamping the scroll.
@@ -89,6 +93,8 @@ impl Browser {
             status: [0; 120],
             pending: None,
             status_len: 0,
+            focus: None,
+            download_next: false,
             width: 720,
             view_h: 400,
         }
@@ -159,6 +165,8 @@ impl Browser {
     }
 
     pub fn go(&mut self, url: &[u8], remember: bool) {
+        let force_download = core::mem::take(&mut self.download_next);
+        self.focus = None;
         let mut target = [0u8; 256];
         let mut len = {
             let url = trim(url);
@@ -184,6 +192,9 @@ impl Browser {
             self.depth += 1;
         }
         let mut problem: Option<(&[u8], &[u8])> = None;
+        // Bytes of page.source to save to /Downloads instead of showing.
+        let mut download: Option<usize> = None;
+        page.forget_fields();
         page.images.clear();
         for _ in 0..5 {
             let url = &target[..len];
@@ -197,8 +208,10 @@ impl Browser {
             if starts(url, b"file://") {
                 // A page on the FAT32 disk: file:///Sites/index.html.
                 let source = &mut page.source;
+                let path = &url[7..];
+                let path = &path[..path.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(path.len())];
                 let read = storage::with_fs(|fs| {
-                    let entry = fs.open(&url[7..]).map_err(|e| e.message())?;
+                    let entry = fs.open(path).map_err(|e| e.message())?;
                     if entry.dir {
                         return Err("That address is a folder, not a page.");
                     }
@@ -209,6 +222,9 @@ impl Browser {
                     Some(Ok(n)) => {
                         page.source_len = n;
                         page.width = 0;
+                        if force_download {
+                            download = Some(n);
+                        }
                     }
                     Some(Err(message)) => problem = Some((b"Could not open the file", message.as_bytes())),
                     None => problem = Some((b"Could not open the file", b"There is no disk to read from.")),
@@ -222,6 +238,11 @@ impl Browser {
                     target = next;
                     len = n;
                     continue;
+                }
+                Ok(response) if response.status < 400 && (force_download || !response.html) => {
+                    // Not a page (or a download link): save it, don't show it.
+                    download = Some(response.body_len);
+                    break;
                 }
                 Ok(response) => {
                     page.source_len = response.body_len;
@@ -247,6 +268,36 @@ impl Browser {
             }
         }
         let url_now = target;
+        let mut saved = [0u8; 120];
+        let mut saved_len = 0;
+        if let Some(n) = download {
+            match save_download(&url_now[..len], &page.source[..n]) {
+                Ok((name, name_len)) => {
+                    let name = &name[..name_len];
+                    let mut html = [0u8; 1024];
+                    let mut m = 0;
+                    let mut digits = [0u8; 24];
+                    let digits_len = web::format_number(n as i64, &mut digits);
+                    let size = &digits[..digits_len];
+                    for part in [
+                        &b"<html><head><title>Download complete</title></head><body><h1>Download complete</h1><p>Saved <b>"[..],
+                        name,
+                        b"</b> (",
+                        size,
+                        b" bytes) to the Downloads folder.</p><p>Open it from Files: /Downloads/",
+                        name,
+                        b"</p></body></html>",
+                    ] {
+                        m += copy(&mut html[m..], part);
+                    }
+                    page.load(&html[..m]);
+                    for part in [&b"Saved to /Downloads/"[..], name, b" (", size, b" bytes)"] {
+                        saved_len += copy(&mut saved[saved_len..], part);
+                    }
+                }
+                Err(message) => problem = Some((b"Could not save the download", message.as_bytes())),
+            }
+        }
         if let Some((heading, detail)) = problem {
             let mut html = [0u8; 2048];
             let n = pages::error(&mut html, heading, detail, &url_now[..len]);
@@ -264,6 +315,73 @@ impl Browser {
         let mut s = [0u8; 120];
         let n = copy(&mut s, status);
         self.set_status(&s[..n]);
+        if saved_len > 0 {
+            self.set_status(&saved[..saved_len]);
+        }
+    }
+
+    /// Re-lay the page out (after typing into a field or moving the caret).
+    fn relayout(&mut self) {
+        let width = self.width;
+        if let Some(page) = self.page.as_deref_mut() {
+            page.set_focus(self.focus);
+            page.layout(width);
+        }
+    }
+
+    /// Send the form that field `i` belongs to.
+    fn submit(&mut self, i: usize) {
+        let mut url = [0u8; 256];
+        let result = match self.page.as_deref() {
+            Some(page) => page.submit(i, &mut url),
+            None => return,
+        };
+        match result {
+            Ok(n) => {
+                self.focus = None;
+                self.request(&url[..n], true);
+            }
+            Err(message) => self.set_status(message.as_bytes()),
+        }
+    }
+
+    /// Typing into the focused form field. None: not a field key.
+    fn field_key(&mut self, i: usize, key: Key) -> Option<Reply> {
+        let page = self.page.as_deref_mut()?;
+        let mut value = [0u8; web::VALUE];
+        let mut n = copy(&mut value, page.value(i));
+        match key {
+            Key::Char(c) if (32..=126).contains(&c) => {
+                if n < value.len() {
+                    value[n] = c;
+                    n += 1;
+                }
+            }
+            Key::Backspace => n = n.saturating_sub(1),
+            Key::Paste => {
+                let mut clip = [0u8; 256];
+                let got = crate::clipboard::get(&mut clip);
+                for &c in clip[..got].iter().take_while(|&&c| c != b'\n') {
+                    if (32..=126).contains(&c) && n < value.len() {
+                        value[n] = c;
+                        n += 1;
+                    }
+                }
+            }
+            Key::Enter => {
+                self.submit(i);
+                return Some(Reply::Redraw);
+            }
+            Key::Escape | Key::Tab => {
+                self.focus = None;
+                self.relayout();
+                return Some(Reply::Redraw);
+            }
+            _ => return None,
+        }
+        page.set_value(i, &value[..n]);
+        self.relayout();
+        Some(Reply::Redraw)
     }
 
     fn back(&mut self) -> bool {
@@ -287,6 +405,11 @@ impl Browser {
     }
 
     pub fn key(&mut self, key: Key) -> Reply {
+        if let (false, Some(i)) = (self.editing, self.focus) {
+            if let Some(reply) = self.field_key(i, key) {
+                return reply;
+            }
+        }
         if self.editing {
             match key {
                 Key::Char(c) if (32..=126).contains(&c) && self.address_len < self.address.len() => {
@@ -381,7 +504,25 @@ impl Browser {
             let Some(page) = self.page.as_deref() else {
                 return Reply::Ignored;
             };
+            if let Some(i) = page.field_at(px, py) {
+                self.editing = false;
+                if page.field_kind(i) == web::SUBMIT {
+                    self.submit(i);
+                } else {
+                    self.focus = Some(i);
+                    self.relayout();
+                }
+                return Reply::Redraw;
+            }
+            if self.focus.take().is_some() {
+                self.relayout();
+            }
+            let Some(page) = self.page.as_deref() else {
+                return Reply::Ignored;
+            };
+            self.download_next = page.download_at(px, py);
             let Some(href) = page.link_at(px, py) else {
+                self.download_next = false;
                 if self.editing {
                     self.editing = false;
                     self.address_len = copy(&mut self.address, page.url());
@@ -589,6 +730,35 @@ fn load_images(page: &mut web::Page) -> bool {
     added
 }
 
+/// Save `data` to /Downloads under the last part of `url`'s path.
+fn save_download(url: &[u8], data: &[u8]) -> Result<([u8; 64], usize), &'static str> {
+    let path = &url[..url.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(url.len())];
+    let last = path.rsplit(|&b| b == b'/').next().unwrap_or(b"");
+    let mut name = [0u8; 64];
+    let mut n = 0;
+    for &b in last {
+        if n < name.len() && (b.is_ascii_graphic() || b == b' ') && !b"\\:*?\"<>|&".contains(&b) {
+            name[n] = b;
+            n += 1;
+        }
+    }
+    if n == 0 || last.contains(&b':') {
+        n = copy(&mut name, b"download");
+    }
+    storage::with_fs(|fs| {
+        let dir = match fs.open(b"/Downloads") {
+            Ok(entry) if entry.dir => entry,
+            _ => {
+                let root = fs.root;
+                fs.mkdir(root, b"Downloads").map_err(|e| e.message())?
+            }
+        };
+        fs.write_file(dir.cluster, &name[..n], data).map_err(|e| e.message())?;
+        Ok((name, n))
+    })
+    .unwrap_or(Err("There is no disk to save to."))
+}
+
 fn starts(s: &[u8], prefix: &[u8]) -> bool {
     s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
@@ -654,6 +824,83 @@ mod tests {
         };
         // https:// now goes to the network like http:// (none on the host).
         assert!(text.contains("network card"), "{text}");
+    }
+
+    /// Click the middle-left of the first run whose text contains `needle`.
+    fn click_text(b: &mut Browser, c: Rect, needle: &str) -> Reply {
+        let page = b.page.as_deref().unwrap();
+        let run = page.out.runs[..page.out.nruns]
+            .iter()
+            .find(|r| std::string::String::from_utf8_lossy(page.text(r)).contains(needle))
+            .copied()
+            .unwrap_or_else(|| panic!("no run with {needle}"));
+        let v = viewport(c);
+        b.click(c, v.x + MARGIN_X + run.x + run.w() / 2, v.y + MARGIN_Y + run.y + run.h() / 2)
+    }
+
+    fn status(b: &Browser) -> std::string::String {
+        std::string::String::from_utf8_lossy(&b.status[..b.status_len]).into_owned()
+    }
+
+    #[test]
+    fn typing_into_a_form_and_pressing_enter_submits_it() {
+        storage::with_fs(|fs| {
+            let sites = fs.open(b"/Sites").unwrap();
+            fs.write_file(
+                sites.cluster,
+                b"form.html",
+                b"<h1>Search</h1><form action='http://example.com/find'><input name=q> \
+                  <input type=hidden name=lang value=en><input type=submit value=Go></form>\
+                  <form method=post action=/login><input type=submit value=Login></form>",
+            )
+            .unwrap();
+        });
+        let mut b = Browser::new();
+        b.opened();
+        let c = Rect::new(0, 0, 700, 480);
+        b.resized(c);
+        b.go(b"file:///Sites/form.html", true);
+        assert_eq!(click_text(&mut b, c, "[___"), Reply::Redraw);
+        assert_eq!(b.focus, Some(0));
+        for &ch in b"hi therx" {
+            b.key(Key::Char(ch));
+        }
+        b.key(Key::Backspace);
+        b.key(Key::Char(b'e'));
+        // Keys go to the field, not to scrolling or Back.
+        assert_eq!(b.page.as_deref().unwrap().value(0), b"hi there");
+        b.key(Key::Enter);
+        assert!(b.loading(), "a network address loads on the next frame");
+        assert_eq!(&b.address[..b.address_len], b"http://example.com/find?q=hi+there&lang=en");
+        // A POST form says why nothing happens.
+        b.pending = None;
+        b.go(b"file:///Sites/form.html", false);
+        click_text(&mut b, c, "Login");
+        assert!(status(&b).contains("POST"), "{}", status(&b));
+        // Clicking the Go button submits too.
+        click_text(&mut b, c, "Go]");
+        assert_eq!(&b.address[..b.address_len], b"http://example.com/find?q=&lang=en");
+    }
+
+    #[test]
+    fn download_links_save_to_the_downloads_folder() {
+        storage::with_fs(|fs| {
+            let sites = fs.open(b"/Sites").unwrap();
+            fs.write_file(sites.cluster, b"dl.html", b"<p><a href='orion-small.png' download>Get the picture</a></p>").unwrap();
+        });
+        let mut b = Browser::new();
+        b.opened();
+        let c = Rect::new(0, 0, 700, 480);
+        b.resized(c);
+        b.go(b"file:///Sites/dl.html", true);
+        click_text(&mut b, c, "picture");
+        assert_eq!(status(&b), "Saved to /Downloads/orion-small.png (48526 bytes)");
+        let size = storage::with_fs(|fs| fs.open(b"/Downloads/orion-small.png").map(|e| e.size)).unwrap();
+        assert_eq!(size, Ok(48526));
+        assert_eq!(b.page.as_deref().unwrap().title(), b"Download complete");
+        // Back returns to the page with the link.
+        b.key(Key::Backspace);
+        assert!(b.page.as_deref().unwrap().url().ends_with(b"dl.html"));
     }
 
     #[test]

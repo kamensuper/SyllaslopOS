@@ -28,6 +28,17 @@ pub const MAX_IMAGES: usize = 12;
 const MAX_PICS: usize = 64;
 const SRC: usize = 192;
 const MAX_LINKS: usize = 512;
+const MAX_FORMS: usize = 8;
+pub const MAX_FIELDS: usize = 32;
+/// Longest value a form field holds.
+pub const VALUE: usize = 96;
+/// `Run::link` values with this bit set name a form field, not a link.
+pub const FIELD_LINK: u16 = 0x8000;
+/// Field kinds.
+pub const TEXT: u8 = 1;
+pub const HIDDEN: u8 = 2;
+pub const SUBMIT: u8 = 3;
+pub const PASSWORD: u8 = 4;
 const MAX_RULES: usize = 160;
 const CSS: usize = 24 * 1024;
 const DEPTH: usize = 48;
@@ -177,6 +188,22 @@ pub struct Fill {
     pub color: Color,
 }
 
+/// A `<form>`: where it sends its data, and whether by GET.
+#[derive(Clone, Copy)]
+struct Form {
+    action: Span,
+    get: bool,
+}
+
+/// An `<input>` or submit `<button>`. `form` is 1 + the form's index, or 0.
+#[derive(Clone, Copy)]
+struct Field {
+    form: u8,
+    kind: u8,
+    name: Span,
+    value: Span,
+}
+
 #[derive(Clone, Copy)]
 struct Span {
     start: u32,
@@ -204,6 +231,19 @@ pub struct Out {
     pool_len: usize,
     links: [Span; MAX_LINKS],
     nlinks: usize,
+    /// Links carrying the `download` attribute.
+    link_download: [bool; MAX_LINKS],
+    forms: [Form; MAX_FORMS],
+    nforms: usize,
+    fields: [Field; MAX_FIELDS],
+    pub nfields: usize,
+    /// What the user typed into each field. These survive re-layout and
+    /// are cleared when a new page loads.
+    values: [[u8; VALUE]; MAX_FIELDS],
+    value_len: [u8; MAX_FIELDS],
+    edited: [bool; MAX_FIELDS],
+    /// 1 + the field with the caret, or 0.
+    focus: u8,
     pub height: u32,
     pub background: Color,
     pub has_background: bool,
@@ -285,12 +325,112 @@ impl Page {
         self.url_len = n;
     }
 
+    /// Forget typed form values and the field focus (a new page is coming).
+    pub fn forget_fields(&mut self) {
+        self.out.edited = [false; MAX_FIELDS];
+        self.out.focus = 0;
+    }
+
+    /// The form field under (x, y) in page coordinates.
+    pub fn field_at(&self, x: u32, y: u32) -> Option<usize> {
+        let run = self.out.runs[..self.out.nruns]
+            .iter()
+            .find(|run| run.link & FIELD_LINK != 0 && run.rect().contains(x, y))?;
+        let i = (run.link & !FIELD_LINK) as usize;
+        (i < self.out.nfields).then_some(i)
+    }
+
+    pub fn field_kind(&self, i: usize) -> u8 {
+        if i < self.out.nfields { self.out.fields[i].kind } else { 0 }
+    }
+
+    fn span(&self, span: Span) -> &[u8] {
+        let start = span.start as usize;
+        &self.out.pool[start..start + span.len as usize]
+    }
+
+    /// The field's current value: what was typed, else its `value` attribute.
+    pub fn value(&self, i: usize) -> &[u8] {
+        if self.out.edited[i] {
+            &self.out.values[i][..self.out.value_len[i] as usize]
+        } else {
+            self.span(self.out.fields[i].value)
+        }
+    }
+
+    pub fn set_value(&mut self, i: usize, value: &[u8]) {
+        if i >= MAX_FIELDS {
+            return;
+        }
+        let n = value.len().min(VALUE);
+        self.out.values[i][..n].copy_from_slice(&value[..n]);
+        self.out.value_len[i] = n as u8;
+        self.out.edited[i] = true;
+    }
+
+    /// Put the caret in field `i` (or nowhere). Takes effect at the next layout.
+    pub fn set_focus(&mut self, i: Option<usize>) {
+        self.out.focus = i.map_or(0, |i| i as u8 + 1);
+    }
+
+    /// Whether the link under (x, y) has the `download` attribute.
+    pub fn download_at(&self, x: u32, y: u32) -> bool {
+        self.out.runs[..self.out.nruns]
+            .iter()
+            .find(|run| run.link != 0 && run.link & FIELD_LINK == 0 && run.rect().contains(x, y))
+            .is_some_and(|run| self.out.link_download.get(run.link as usize - 1).copied().unwrap_or(false))
+    }
+
+    /// The address a GET form submits to when field `field` sends it
+    /// (Enter in a text field, or a click on a submit button): the action
+    /// resolved against this page, then `?name=value&...` for its text and
+    /// hidden fields and the pressed button, URL-encoded.
+    pub fn submit(&self, field: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+        if field >= self.out.nfields {
+            return Err("There is no such form field.");
+        }
+        let form_id = self.out.fields[field].form;
+        if form_id == 0 {
+            return Err("This field is not part of a form.");
+        }
+        let form = self.out.forms[form_id as usize - 1];
+        if !form.get {
+            return Err("This form sends its data by POST, which Wander does not support yet.");
+        }
+        let mut base = [0u8; 256];
+        let n = resolve(self.url(), self.span(form.action), &mut base);
+        let cut = base[..n].iter().position(|&b| b == b'?' || b == b'#').unwrap_or(n);
+        let mut w = Writer { out, len: 0, full: false };
+        w.raw(&base[..cut]);
+        w.raw(b"?");
+        let mut first = true;
+        for i in 0..self.out.nfields {
+            let f = self.out.fields[i];
+            let name = self.span(f.name);
+            if f.form != form_id || name.is_empty() || (f.kind == SUBMIT && i != field) {
+                continue;
+            }
+            if !first {
+                w.raw(b"&");
+            }
+            first = false;
+            w.encoded(name);
+            w.raw(b"=");
+            w.encoded(self.value(i));
+        }
+        if w.full {
+            return Err("The form's data is too long for an address.");
+        }
+        Ok(w.len)
+    }
+
     /// Replace the source with `html` (truncated to fit).
     pub fn load(&mut self, html: &[u8]) {
         let n = html.len().min(SOURCE);
         self.source[..n].copy_from_slice(&html[..n]);
         self.source_len = n;
         self.width = 0;
+        self.forget_fields();
     }
 
     pub fn title(&self) -> &[u8] {
@@ -345,6 +485,9 @@ impl Page {
         out.nfills = 0;
         out.pool_len = 0;
         out.nlinks = 0;
+        out.nforms = 0;
+        out.nfields = 0;
+        out.link_download = [false; MAX_LINKS];
         out.title_len = 0;
         out.has_background = false;
         out.background = PAPER;
@@ -976,6 +1119,8 @@ struct Flow {
     stack: [Frame; DEPTH],
     depth: usize,
     base: Style,
+    /// 1 + the index of the `<form>` being laid out, or 0.
+    form: u8,
 }
 
 impl Flow {
@@ -993,6 +1138,7 @@ impl Flow {
             link: 0,
         };
         Self {
+            form: 0,
             pic_start: 0,
             x: 0,
             y: 0,
@@ -1251,6 +1397,9 @@ impl Flow {
     fn close(&mut self, out: &mut Out, name: &[u8]) {
         let (tag, n) = lower(name);
         let tag = &tag[..n];
+        if tag == b"form" {
+            self.form = 0;
+        }
         if let Some(at) = (0..self.depth).rev().find(|&i| &self.stack[i].tag[..self.stack[i].tag_len as usize] == tag) {
             while self.depth > at {
                 self.pop(out);
@@ -1287,10 +1436,28 @@ impl Flow {
                         start: start as u32,
                         len: len as u16,
                     };
+                    out.link_download[out.nlinks] = attr(attrs, b"download").is_some();
                     out.nlinks += 1;
                     style.link = out.nlinks as u16;
                     style.color = LINK;
                     style.underline = true;
+                }
+            }
+        }
+        if tag == b"form" && out.nforms < MAX_FORMS {
+            let method = attr(attrs, b"method").unwrap_or(b"get");
+            if let Some(action) = stash(out, attr(attrs, b"action").unwrap_or(b"")) {
+                out.forms[out.nforms] = Form { action, get: !method.eq_ignore_ascii_case(b"post") };
+                out.nforms += 1;
+                self.form = out.nforms as u8;
+            }
+        }
+        if tag == b"button" {
+            let kind = attr(attrs, b"type").unwrap_or(b"submit");
+            if kind.eq_ignore_ascii_case(b"submit") {
+                if let Some(i) = self.add_field(out, attrs, SUBMIT) {
+                    style.link = FIELD_LINK | i as u16;
+                    style.underline = false;
                 }
             }
         }
@@ -1369,6 +1536,20 @@ impl Flow {
             self.word(out, b"[", &style);
         }
         style
+    }
+
+    /// Record a form field; its runs carry `FIELD_LINK | index`.
+    fn add_field(&self, out: &mut Out, attrs: &[u8], kind: u8) -> Option<usize> {
+        if out.nfields >= MAX_FIELDS {
+            return None;
+        }
+        let name = stash(out, attr(attrs, b"name").unwrap_or(b""))?;
+        let value = attr(attrs, b"value").unwrap_or(b"");
+        let value = stash(out, &value[..value.len().min(VALUE)])?;
+        let i = out.nfields;
+        out.fields[i] = Field { form: self.form, kind, name, value };
+        out.nfields += 1;
+        Some(i)
     }
 
     fn void(&mut self, out: &mut Out, tag: &[u8], attrs: &[u8], style: &Style) {
@@ -1452,29 +1633,66 @@ impl Flow {
             }
             b"input" => {
                 let kind = attr(attrs, b"type").unwrap_or(b"text");
-                if kind.eq_ignore_ascii_case(b"hidden") {
+                let is = |k: &[u8]| kind.eq_ignore_ascii_case(k);
+                let field_kind = if is(b"hidden") {
+                    HIDDEN
+                } else if is(b"submit") {
+                    SUBMIT
+                } else if is(b"password") {
+                    PASSWORD
+                } else if is(b"text") || is(b"search") || is(b"email") || is(b"url") || is(b"tel") || is(b"number") {
+                    TEXT
+                } else {
+                    0
+                };
+                let field = if field_kind != 0 { self.add_field(out, attrs, field_kind) } else { None };
+                if field_kind == HIDDEN {
                     return;
                 }
-                let value = attr(attrs, b"value").unwrap_or(b"");
-                let mut buf = [0u8; 40];
+                // Typed text (or the value attribute), the caret when focused.
+                let mut value = [0u8; VALUE];
+                let mut n = 0;
+                if let Some(i) = field.filter(|&i| out.edited[i]) {
+                    n = out.value_len[i] as usize;
+                    value[..n].copy_from_slice(&out.values[i][..n]);
+                } else if let Some(v) = attr(attrs, b"value") {
+                    n = v.len().min(VALUE);
+                    value[..n].copy_from_slice(&v[..n]);
+                }
+                if field_kind == PASSWORD {
+                    value[..n].fill(b'*');
+                }
+                let focused = field.is_some_and(|i| out.focus as usize == i + 1);
+                let mut buf = [0u8; 48];
                 buf[0] = b'[';
-                let n = value.len().min(30);
-                buf[1..1 + n].copy_from_slice(&value[..n]);
-                let mut end = 1 + n;
-                if kind.eq_ignore_ascii_case(b"submit") || kind.eq_ignore_ascii_case(b"button") {
+                // Show the end of long text, which is where the caret is.
+                let shown = n.min(30);
+                buf[1..1 + shown].copy_from_slice(&value[n - shown..n]);
+                let mut end = 1 + shown;
+                if is(b"submit") || is(b"button") || is(b"reset") {
                     if n == 0 {
-                        buf[1..7].copy_from_slice(b"Submit");
-                        end = 7;
+                        let label: &[u8] = if is(b"submit") { b"Submit" } else { b"Button" };
+                        buf[1..1 + label.len()].copy_from_slice(label);
+                        end = 1 + label.len();
                     }
                 } else {
+                    if focused {
+                        buf[end] = b'|';
+                        end += 1;
+                    }
                     while end < 16 {
                         buf[end] = b'_';
                         end += 1;
                     }
                 }
                 buf[end] = b']';
+                let mut s = *style;
+                if let Some(i) = field {
+                    s.link = FIELD_LINK | i as u16;
+                    s.underline = false;
+                }
                 self.space = true;
-                self.word(out, &buf[..end + 1], style);
+                self.word(out, &buf[..end + 1], &s);
                 self.space = true;
             }
             _ => {}
@@ -1588,6 +1806,52 @@ fn entity(s: &[u8]) -> (u8, usize) {
 }
 
 /// Write `n` in decimal into `buf`, returning the length.
+/// Copy `bytes` into the layout pool.
+fn stash(out: &mut Out, bytes: &[u8]) -> Option<Span> {
+    let len = bytes.len().min(255);
+    if out.pool_len + len > POOL {
+        return None;
+    }
+    let start = out.pool_len;
+    out.pool[start..start + len].copy_from_slice(&bytes[..len]);
+    out.pool_len += len;
+    Some(Span { start: start as u32, len: len as u16 })
+}
+
+/// Appends to a fixed buffer, remembering if anything did not fit.
+struct Writer<'a> {
+    out: &'a mut [u8],
+    len: usize,
+    full: bool,
+}
+
+impl Writer<'_> {
+    fn raw(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len == self.out.len() {
+                self.full = true;
+                return;
+            }
+            self.out[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    /// application/x-www-form-urlencoded: space as +, the rest %XX.
+    fn encoded(&mut self, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        for &b in bytes {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                self.raw(&[b]);
+            } else if b == b' ' {
+                self.raw(b"+");
+            } else {
+                self.raw(&[b'%', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+            }
+        }
+    }
+}
+
 pub fn format_number(n: i64, buf: &mut [u8]) -> usize {
     let mut digits = [0u8; 20];
     let mut v = n.unsigned_abs();
@@ -1703,6 +1967,57 @@ mod tests {
         assert!(runs[0].bold);
         assert!(runs[1].big);
         assert_eq!(runs[2].color, Color(0, 128, 0));
+    }
+
+    #[test]
+    fn get_forms_submit_their_fields_url_encoded() {
+        let page = laid(
+            "<p><a href='/files/notes.txt' download>notes</a> <a href='/x'>plain</a></p>\
+             <form action='/find?old=1'><input name=q value='a b'><input type=hidden name=lang value=en>\
+             <input type=submit name=go value=Find><button name=lucky value=1>Lucky</button></form>\
+             <form method=post action=/login><input name=user><input type=password name=pw value=secret></form>\
+             <input name=lonely>",
+            600,
+        );
+        page.set_url(b"http://example.com/dir/page.html");
+        assert_eq!(page.out.nfields, 7);
+        // Enter in the text field: text and hidden fields, no buttons.
+        let mut url = [0u8; 256];
+        let n = page.submit(0, &mut url).unwrap();
+        assert_eq!(&url[..n], b"http://example.com/find?q=a+b&lang=en");
+        // Typed text replaces the value attribute and is encoded.
+        page.set_value(0, b"r&d 100%");
+        let n = page.submit(0, &mut url).unwrap();
+        assert_eq!(&url[..n], b"http://example.com/find?q=r%26d+100%25&lang=en");
+        // A submit button adds itself; the other button stays out.
+        let n = page.submit(2, &mut url).unwrap();
+        assert_eq!(&url[..n], b"http://example.com/find?q=r%26d+100%25&lang=en&go=Find");
+        let n = page.submit(3, &mut url).unwrap();
+        assert_eq!(&url[..n], b"http://example.com/find?q=r%26d+100%25&lang=en&lucky=1");
+        assert!(page.submit(4, &mut url).unwrap_err().contains("POST"));
+        assert!(page.submit(6, &mut url).is_err(), "outside any form");
+        let mut tiny = [0u8; 20];
+        assert!(page.submit(0, &mut tiny).unwrap_err().contains("too long"));
+        // Fields are clickable runs; the password is masked; layout shows typed text.
+        page.set_focus(Some(0));
+        page.layout(600);
+        let runs = &page.out.runs[..page.out.nruns];
+        let text = |r: &Run| std::string::String::from_utf8_lossy(page.text(r)).into_owned();
+        let q = runs.iter().find(|r| r.link == FIELD_LINK).unwrap();
+        assert!(text(q).trim_start().starts_with("[r&d 100%|"), "{}", text(q));
+        assert_eq!(page.field_at(q.x + 2, q.y + 2), Some(0));
+        assert_eq!(page.field_kind(0), TEXT);
+        let pw = runs.iter().find(|r| r.link == FIELD_LINK | 5).unwrap();
+        assert!(text(pw).trim_start().starts_with("[******"), "{}", text(pw));
+        // The download attribute is remembered per link.
+        let dl = runs.iter().find(|r| text(r).trim() == "notes").unwrap();
+        let plain = runs.iter().find(|r| text(r).trim() == "plain").unwrap();
+        assert!(page.download_at(dl.x + 1, dl.y + 1));
+        assert!(!page.download_at(plain.x + 1, plain.y + 1));
+        // A new page forgets what was typed.
+        page.load(b"<form><input name=q value=fresh></form>");
+        page.layout(600);
+        assert_eq!(page.value(0), b"fresh");
     }
 
     #[test]
