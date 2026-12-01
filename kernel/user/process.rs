@@ -398,6 +398,8 @@ enum State {
     Syscall,
     /// Faulted on another CPU; the BSP reports it and frees the slot.
     Faulted,
+    /// In `wait` for child `pid`.
+    Wait(u32),
 }
 
 /// A pipe between two programs of a pipeline: a ring buffer.
@@ -566,6 +568,9 @@ struct Process {
     group: u32,
     /// An earlier stage of a pipeline: its end is not reported.
     quiet: bool,
+    /// The program that spawned it (0: started from a Terminal). Its end
+    /// goes to that parent's `wait`, not to the Terminal.
+    parent: u32,
 }
 
 impl Process {
@@ -595,6 +600,7 @@ impl Process {
         pout: NO_PIPE,
         group: 0,
         quiet: false,
+        parent: 0,
     };
 }
 
@@ -1013,6 +1019,28 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 }
             }
         }
+        nr::SPAWN => spawn_child(p, a, b, c),
+        nr::WAIT => {
+            let pid = a as u32;
+            if let Some(code) = take_exit(p.pid, pid) {
+                if b != 0 && !p.space.write(b, &code.to_le_bytes()) {
+                    return -EFAULT;
+                }
+                return i64::from(pid);
+            }
+            if !procs().iter().any(|c| c.state != State::Free && c.pid == pid && c.parent == p.pid) {
+                return -ECHILD;
+            }
+            p.state = State::Wait(pid);
+            park(p, f);
+        }
+        nr::KILL => match (0..MAX).find(|&s| procs()[s].state != State::Free && procs()[s].pid == a as u32 && procs()[s].parent == p.pid) {
+            Some(s) => {
+                stop(s);
+                0
+            }
+            None => -ECHILD,
+        },
         nr::WIN_CLOSE => {
             if super::window::close(a as usize, p.pid) { 0 } else { -EBADF }
         }
@@ -1319,6 +1347,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
         pid
     };
     p.group = p.pid;
+    p.parent = 0;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
@@ -1334,6 +1363,10 @@ fn release(slot: usize) {
     let p = &mut procs()[slot];
     close_all(p);
     super::window::close_owned(p.pid);
+    let pid = p.pid;
+    for e in exits().iter_mut().filter(|e| e.0 == pid) {
+        *e = (0, 0, 0);
+    }
     if p.pin != NO_PIPE {
         ends(p.pin).1 = false;
         p.pin = NO_PIPE;
@@ -1457,6 +1490,59 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
     }
 }
 
+/// Children that ended, waiting for their parent's `wait`:
+/// (parent pid, child pid, exit code; -1 for a fault).
+static mut EXITS: [(u32, u32, i32); 16] = [(0, 0, 0); 16];
+
+fn exits() -> &'static mut [(u32, u32, i32); 16] {
+    // SAFETY: only CPU 0 (dispatch, pump) touches it.
+    unsafe { &mut *addr_of_mut!(EXITS) }
+}
+
+fn take_exit(parent: u32, child: u32) -> Option<i32> {
+    let e = exits().iter_mut().find(|e| e.0 == parent && e.1 == child && parent != 0)?;
+    let code = e.2;
+    *e = (0, 0, 0);
+    Some(code)
+}
+
+/// SPAWN(path, argv, argc): start a child of `p` in its cwd and Terminal.
+fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64) -> i64 {
+    const MOST: usize = 12;
+    if argc == 0 || argc as usize > MOST {
+        return -EINVAL;
+    }
+    let program = match user_path(p, path) {
+        Ok(path) => path,
+        Err(e) => return e,
+    };
+    let mut store = [[0u8; 128]; MOST];
+    let mut lens = [0usize; MOST];
+    for i in 0..argc as usize {
+        let mut ptr = [0u8; 8];
+        if !p.space.read(argv + 8 * i as u64, &mut ptr) {
+            return -EFAULT;
+        }
+        let Some(text) = p.space.read_c_string(u64::from_le_bytes(ptr), &mut store[i]) else {
+            return -EFAULT;
+        };
+        lens[i] = text.len();
+    }
+    let mut args: [&[u8]; MOST] = [b""; MOST];
+    for i in 0..argc as usize {
+        args[i] = &store[i][..lens[i]];
+    }
+    let (cwd, owner, me) = (p.cwd, p.owner, p.pid);
+    match create(cwd, &program, &args[..argc as usize], owner, true) {
+        Ok(slot) => {
+            let c = &mut procs()[slot];
+            c.parent = me;
+            i64::from(c.pid)
+        }
+        Err(_) => -ENOENT,
+    }
+}
+
 /// One slot's turn in `pump` (the caller holds it): wake it, serve its
 /// system call, or run it here; report output and its end. True if it ran.
 fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
@@ -1474,6 +1560,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
         State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
         State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
         State::Event(w) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
+        State::Wait(child) if exits().iter().any(|e| e.0 == p.pid && e.1 == child) || !procs().iter().any(|c| c.state != State::Free && c.pid == child) => p.state = State::Runnable,
         State::Syscall | State::Faulted => served = true,
         State::Runnable => {}
         _ => return false,
@@ -1505,6 +1592,22 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
         _ => Outcome::Faulted,
     };
     if p.quiet && matches!(outcome, Outcome::Exited(_)) {
+        release(slot);
+        return true;
+    }
+    // A child's end goes to its parent's wait (if the parent still runs).
+    if p.parent != 0 && procs().iter().any(|q| q.state != State::Free && q.pid == p.parent) {
+        let code = match outcome {
+            Outcome::Exited(c) => c,
+            Outcome::Faulted => -1,
+        };
+        if let Some(e) = exits().iter_mut().find(|e| e.0 == 0) {
+            *e = (p.parent, p.pid, code);
+        }
+        if outcome == Outcome::Faulted {
+            sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: &p.message[..p.message_len] });
+            sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: b"\n" });
+        }
         release(slot);
         return true;
     }
@@ -1578,6 +1681,7 @@ pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
             State::Runnable => 'R',
             State::Input | State::Sleeping(_) | State::Pipe(_) | State::Event(_) => 'S',
             State::Syscall => 'R',
+            State::Wait(_) => 'S',
             State::Faulted => 'Z',
         };
         each(p.pid, stat, p.ticks, &p.name[..p.name_len], p.owner);

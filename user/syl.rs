@@ -45,6 +45,9 @@ pub mod nr {
     pub const WIN_BLIT: u64 = 1001;
     pub const WIN_EVENT: u64 = 1002;
     pub const WIN_CLOSE: u64 = 1003;
+    pub const SPAWN: u64 = 1004;
+    pub const WAIT: u64 = 1005;
+    pub const KILL: u64 = 1006;
 }
 
 #[inline(always)]
@@ -158,6 +161,31 @@ pub fn fill(px: &mut [u32], w: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32
     }
 }
 
+/// Start `path` with `args` (args[0] is its name) as a child; its pid or
+/// a negative error. It runs alongside; `wait` collects its exit code.
+pub fn spawn(path: &[u8], args: &[&[u8]]) -> i64 {
+    const MOST: usize = 12;
+    if args.is_empty() || args.len() > MOST {
+        return -22;
+    }
+    let mut store = [[0u8; 128]; MOST];
+    let mut ptrs = [0u64; MOST];
+    for (i, a) in args.iter().enumerate() {
+        let n = a.len().min(127);
+        store[i][..n].copy_from_slice(&a[..n]);
+        ptrs[i] = store[i].as_ptr() as u64;
+    }
+    with_c_path(path, |p| syscall(nr::SPAWN, p, ptrs.as_ptr() as u64, args.len() as u64), -36)
+}
+
+/// Wait for child `pid` to end: Ok(exit code; -1 if it faulted) or the
+/// negative error (-10: not a child of this program).
+pub fn wait(pid: i64) -> Result<i32, i64> {
+    let mut code = 0i32;
+    let r = syscall(nr::WAIT, pid as u64, &mut code as *mut i32 as u64, 0);
+    if r < 0 { Err(r) } else { Ok(code) }
+}
+
 pub fn close(fd: u64) -> i64 {
     syscall(nr::CLOSE, fd, 0, 0)
 }
@@ -216,6 +244,7 @@ pub fn error(e: i64) -> &'static str {
         27 => "file too large",
         30 => "read-only file system",
         36 => "name too long",
+        10 => "no such child",
         38 => "not implemented",
         _ => "error",
     }

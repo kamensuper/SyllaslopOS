@@ -65,6 +65,10 @@ pub mod nr {
     pub const WIN_BLIT: u64 = 1001;
     pub const WIN_EVENT: u64 = 1002;
     pub const WIN_CLOSE: u64 = 1003;
+    /// Programs starting programs (spawn-style, no fork).
+    pub const SPAWN: u64 = 1004;
+    pub const WAIT: u64 = 1005;
+    pub const KILL: u64 = 1006;
 }
 
 /// Error numbers, returned negated.
@@ -77,6 +81,7 @@ pub mod errno {
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
     pub const EINVAL: i64 = 22;
+    pub const ECHILD: i64 = 10;
     pub const EMFILE: i64 = 24;
     pub const EROFS: i64 = 30;
     pub const ENAMETOOLONG: i64 = 36;

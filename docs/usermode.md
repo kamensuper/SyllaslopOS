@@ -66,6 +66,9 @@ kernel reads or writes through it.
 | 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
 | 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
 | 1003 | win_close(win) | close the window |
+| 1004 | spawn(path, argv, argc) | start a child program; returns its pid |
+| 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
+| 1006 | kill(pid) | stop a child of this program |
 
 ## Files
 
@@ -113,6 +116,21 @@ four-function integer calculator) is the first program built on them.
 Not yet: mouse up/move, resizing, more than one event kind per key
 (no key-up), text drawing in syl.rs (calc carries its own 5 x 7 font).
 
+## Programs starting programs
+
+Spawn-style, no fork: copying an address space (even copy-on-write) buys
+little when every child immediately runs another program, and spawn needs
+no page sharing between processes. A child starts in its parent's folder
+and Terminal, in the background (typed lines still go to the foreground
+program), with stdout and stderr on the Terminal. Its end goes to the
+parent's `wait`, not to the Terminal; a fault message is still printed.
+If the parent ends first, the child is reported like any job. `/bin/sh`
+is a tiny shell built on spawn/wait: `name args...` runs /bin/name (or a
+path), `cd DIR`, `exit [N]`.
+
+Not yet: pipes or redirection between a program's children, passing a
+child stdin, environment variables.
+
 ## Control flow
 
 The kernel stays single-threaded and runs with interrupts masked. Up to
@@ -147,6 +165,5 @@ any single-core machine.
 ## Not yet
 
 - Pipes between programs and built-in commands (those buffer stage by stage).
-- More than one CPU.
 - Programs are soft-float (`x86_64-unknown-none`); SSE is not enabled for
   ring 3.

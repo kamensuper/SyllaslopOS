@@ -429,6 +429,13 @@ def programs(guest):
     guest.wait_for(b"SLC DESKTOP close program", start)
     time.sleep(1.0)
     run(b"echo alive", b"\r\nalive\r\n")
+    # A program starting programs: /bin/sh spawns echo and waits for it.
+    guest.serial(b"/bin/sh\r")
+    time.sleep(2.0)
+    # The child's line follows sh's "$ " prompt (no newline) on one line.
+    run(b"echo from sh", b"$ from sh\r\n")
+    run(b"exit", b"exit\r\n")
+    run(b"echo after sh", b"\r\nafter sh\r\n")
 
 
 def wander(guest):
