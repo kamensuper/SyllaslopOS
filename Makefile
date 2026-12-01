@@ -30,7 +30,7 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all icons wallpapers wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+.PHONY: all icons wallpapers font wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(BUILD):
@@ -43,6 +43,10 @@ icons:
 # Rebake the photographic wallpapers after changing assets/wallpapers (needs Pillow; output is committed).
 wallpapers:
 	$(PYTHON) tools/bake-wallpapers.py
+
+# Rebake the interface font from assets/fonts (needs Pillow; output is committed).
+font:
+	$(PYTHON) tools/bake-font.py
 
 # Never fails the build: offline, the desktop explains that DOOM has no data.
 wad:

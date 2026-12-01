@@ -362,7 +362,7 @@ impl Browser {
         let inner = Rect::new(field.x + 6, field.y + 4, field.w.saturating_sub(12), SMALL.h);
         let fits = (inner.w / SMALL.w) as usize;
         let shown = &text[text.len().saturating_sub(fits)..];
-        painter.text(inner, shown, &SMALL, 1, INK, Color(253, 253, 252));
+        painter.text_fixed(inner, shown, &SMALL, 1, INK, Color(253, 253, 252));
         if self.editing {
             let caret_x = inner.x + shown.len() as u32 * SMALL.w;
             painter.fill(Rect::new(caret_x.min(inner.right()), inner.y, 1, SMALL.h), INK);

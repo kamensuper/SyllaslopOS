@@ -305,7 +305,7 @@ impl Editor {
                 let mut digits = [0u8; 8];
                 let k = crate::web::format_number(line as i64 + 1, &mut digits);
                 num[5 - k.min(5)..].copy_from_slice(&digits[..k.min(5)]);
-                inside.text(Rect::new(body.x + 4, y + 1, 5 * SMALL.w, SMALL.h), &num, &SMALL, 1, mix(INK, gutter_back, 150), gutter_back);
+                inside.text_fixed(Rect::new(body.x + 4, y + 1, 5 * SMALL.w, SMALL.h), &num, &SMALL, 1, mix(INK, gutter_back, 150), gutter_back);
                 let shown = &text[at..end];
                 inside.text(Rect::new(tx, y, body.right().saturating_sub(tx), BODY.h), shown, &BODY, 1, INK, back);
                 if line == current {

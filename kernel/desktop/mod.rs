@@ -22,6 +22,7 @@ mod icons;
 mod server;
 mod theme;
 mod photo;
+mod sans;
 
 use core::fmt::Write;
 

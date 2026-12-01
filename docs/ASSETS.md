@@ -65,3 +65,14 @@ Theme -> Desktop background).
 Also considered and not bundled: Hubble's Cat's Eye Nebula (mostly black
 at desktop size) and a NARA photo of Lake Tahoe at dusk (Commons served
 only the TIFF master, which the fetch could not resize).
+
+## Interface font
+
+`assets/fonts/DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` (DejaVu Fonts 2.37,
+Bitstream Vera licence plus public-domain DejaVu changes; full text in
+`assets/fonts/LICENSE-DejaVu.txt`, copied from Debian's fonts-dejavu-core).
+`tools/bake-font.py` (`make font`, needs Pillow) rasterizes ASCII 32-126 at
+12 px with anti-aliasing into `kernel/desktop/assets/sans.bin` (about 14
+KiB for both weights). Labels, buttons, menus, window titles and dialog
+text use it; the Terminal, the Editor's text and the address field keep the
+monospace console font because they are laid out in character columns.

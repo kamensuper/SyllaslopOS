@@ -183,7 +183,7 @@ pub fn glyph(slot: Rect) -> Rect {
 }
 
 fn caption_rect(slot: Rect, text: &[u8]) -> Rect {
-    let w = (text.len() as u32 * SMALL.w + 6).min(SLOT_W);
+    let w = (super::canvas::text_width(text, &SMALL) + 8).min(SLOT_W);
     Rect::new(slot.x + (SLOT_W - w) / 2, slot.y + 44, w, SMALL.h + 2)
 }
 

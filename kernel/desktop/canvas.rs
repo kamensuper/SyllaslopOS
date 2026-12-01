@@ -186,6 +186,17 @@ impl<'a> Painter<'a> {
     }
 
     pub fn text(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, fore: Color, back: Color) {
+        if scale == 1 && font.h == SMALL.h && font.w == SMALL.w {
+            if self.visible(rect) {
+                super::sans::REGULAR.draw_in(self, rect, text, fore, &|_| back);
+            }
+            return;
+        }
+        self.text_fixed(rect, text, font, scale, fore, back);
+    }
+
+    /// Monospace text, for views laid out in character columns.
+    pub fn text_fixed(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, fore: Color, back: Color) {
         if self.visible(rect) {
             self.surface
                 .draw_text(rect, self.clip, text, font, scale, Ink { fore, back });
@@ -234,6 +245,17 @@ impl<'a> Painter<'a> {
         bold: bool,
         back: &dyn Fn(u32) -> Color,
     ) {
+        if font.h == SMALL.h && font.w == SMALL.w {
+            if !self.visible(Rect::new(rect.x, rect.y, rect.w + 1, rect.h + 1)) {
+                return;
+            }
+            let face = if bold { super::sans::BOLD } else { super::sans::REGULAR };
+            if let Some(shadow) = shadow {
+                face.draw_in(self, Rect::new(rect.x + 1, rect.y + 1, rect.w, rect.h), text, shadow, back);
+            }
+            face.draw_in(self, rect, text, fore, back);
+            return;
+        }
         let weight = if bold { 2 } else { 1 };
         if let Some(shadow) = shadow {
             for dx in 0..weight {
@@ -278,7 +300,7 @@ impl<'a> Painter<'a> {
     pub fn group(&mut self, rect: Rect, title: &[u8]) {
         let half = SMALL.h / 2;
         self.etch(Rect::new(rect.x, rect.y + half, rect.w, rect.h.saturating_sub(half)));
-        let label = Rect::new(rect.x + 10, rect.y, title.len() as u32 * SMALL.w + 8, SMALL.h);
+        let label = Rect::new(rect.x + 10, rect.y, text_width(title, &SMALL) + 8, SMALL.h);
         self.fill(label, FACE);
         self.text(
             Rect::new(label.x + 4, label.y, label.w - 4, SMALL.h),
@@ -429,13 +451,22 @@ pub fn vertical(top: u32, height: u32, from: Color, to: Color) -> impl Fn(u32) -
 
 /// Where `text` sits when centred in `area`.
 pub fn centred(area: Rect, text: &[u8], font: &Font) -> Rect {
-    let w = (text.len() as u32 * font.w).min(area.w);
+    let w = (text_width(text, font) + 1).min(area.w);
     Rect::new(
         area.x + (area.w - w) / 2,
         area.y + area.h.saturating_sub(font.h) / 2,
         w,
         font.h,
     )
+}
+
+/// How wide `text` is in `font` (the interface face for SMALL).
+pub fn text_width(text: &[u8], font: &Font) -> u32 {
+    if font.h == SMALL.h && font.w == SMALL.w {
+        super::sans::REGULAR.width(text)
+    } else {
+        text.len() as u32 * font.w
+    }
 }
 
 fn around(cx: i32, cy: i32, rx: i32, ry: i32) -> Rect {
@@ -724,6 +755,8 @@ mod tests {
         assert_eq!(shade(rect, INK, WHITE, 20), WHITE);
         assert_eq!(shade(rect, INK, WHITE, 99), WHITE);
         assert_eq!(Wallpaper::Teal.sample(200), Color(0, 128, 128));
-        assert_eq!(centred(Rect::new(0, 0, 100, 20), b"abcd", &SMALL), Rect::new(34, 2, 32, 16));
+        let w = text_width(b"abcd", &SMALL) + 1;
+        assert!(w < 4 * SMALL.w, "the interface face is proportional");
+        assert_eq!(centred(Rect::new(0, 0, 100, 20), b"abcd", &SMALL), Rect::new((100 - w) / 2, 2, w, 16));
     }
 }
