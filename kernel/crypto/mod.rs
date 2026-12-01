@@ -3,6 +3,7 @@
 //! (comparisons, field arithmetic); no allocation.
 pub mod sha2;
 pub mod hmac;
+pub mod x25519;
 
 /// Compare two byte strings without an early exit, so the time taken does
 /// not reveal where they first differ.
