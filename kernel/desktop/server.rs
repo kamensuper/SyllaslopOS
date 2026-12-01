@@ -502,12 +502,6 @@ impl Server {
                 self.damage_clock_tip();
             }
         }
-        if self
-            .index(Program::Clock)
-            .is_some_and(|index| !self.stack[index].hidden)
-        {
-            self.damage_content(Program::Clock);
-        }
     }
 
     /// Repaint and clear every damaged rectangle.
@@ -638,6 +632,15 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
+        // Clock is a ring-3 program (/bin/clock): each launch starts one,
+        // and its window arrives through the program-window path.
+        if program == Program::Clock {
+            use crate::console::unix::{resolve, Path};
+            if let Some(path) = resolve(&Path::ROOT, b"/bin/clock") {
+                let _ = crate::user::launch(&path, &[b"clock"]);
+            }
+            return;
+        }
         if let Some(index) = self.index(program) {
             if !(new && program.multi()) {
                 let win = self.stack[index].win();
@@ -1364,7 +1367,9 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        assert_eq!(desk.windows().len(), Program::ALL.len());
+        // Clock is a ring-3 program (/bin/clock): it opens no kernel window.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 1);
+        assert!(desk.index(Program::Clock).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }

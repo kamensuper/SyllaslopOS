@@ -61,10 +61,10 @@ kernel reads or writes through it.
 | 60 | exit(code) | |
 | 79 | getcwd(buf, len) | |
 | 80 | chdir(path) | |
-| 201 | time() | Unix seconds |
+| 201 | time(what) | 0: Unix seconds; 1: the desktop's UTC offset in minutes; 2: 1 for a 12-hour clock |
 | 1000 | win_create(w, h, title) | a desktop window with w x h content (max 640 x 480); returns a handle |
 | 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
-| 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
+| 1002 | win_event(win, *event, ms) | 1 and the next event, waiting for one (ms > 0: at most that long, then 2); 0 once the window is gone |
 | 1003 | win_close(win) | close the window |
 | 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: low byte for its fd 0, next byte for its fd 1: 0 the Terminal, pipe id + 1, or 0x80 \| fd for one of the caller's open files (it moves to the child); third byte for its fd 2: 0 the Terminal, 0x80 \| fd, or 0x7f for wherever fd 1 goes |
 | 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
@@ -127,7 +127,12 @@ from DejaVu Sans Mono rendered at three real sizes, 7 x 14, 14 x 28 and
 the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
-the hovered position in its bar) are built on them.
+the hovered position in its bar) are built on them, and so is the
+desktop's Clock: the launcher and Dock entry start `/bin/clock`
+(`kernel/desktop/server.rs`, via `user::launch`, quiet, output to the
+first Terminal), one process per launch. It draws with `Canvas::disk`
+and `Canvas::segment` (anti-aliased, SSE) and wakes with a 200 ms
+win_event timeout to redraw when the second changes.
 Not yet: the middle button, resizing, key-up events.
 
 ## Programs starting programs

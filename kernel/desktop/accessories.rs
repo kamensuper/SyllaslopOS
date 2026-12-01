@@ -189,104 +189,6 @@ pub fn calculator(painter: &mut Painter<'_>, area: Rect, calculator: &Calculator
     }
 }
 
-const SINE: [i32; 60] = [
-    0, 107, 213, 316, 416, 512, 602, 685, 761, 828, 887, 935, 974, 1002, 1018, 1024, 1018, 1002,
-    974, 935, 887, 828, 761, 685, 602, 512, 416, 316, 213, 107, 0, -107, -213, -316, -416, -512,
-    -602, -685, -761, -828, -887, -935, -974, -1002, -1018, -1024, -1018, -1002, -974, -935,
-    -887, -828, -761, -685, -602, -512, -416, -316, -213, -107,
-];
-
-/// The point `length` from (cx, cy) at `step` sixtieths of a turn
-/// clockwise from twelve o'clock.
-fn polar(cx: i32, cy: i32, step: u32, length: i32) -> (i32, i32) {
-    let sine = SINE[(step % 60) as usize];
-    let cosine = SINE[((step + 15) % 60) as usize];
-    (cx + sine * length / 1024, cy - cosine * length / 1024)
-}
-
-pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<DateTime>) {
-    painter.fill(area, FACE);
-    // Room under the dial: the readout, the date line and three world clocks.
-    let r = (area.w.min(area.h.saturating_sub(64 + 68)) / 2).saturating_sub(8) as i32;
-    let cx = (area.x + area.w / 2) as i32;
-    let cy = (area.y + 12) as i32 + r + 6;
-    let top = (area.y + 12) as u32;
-    let span = (2 * r + 12) as u32;
-    let behind = |_: u32| FACE;
-    let bezel = canvas::vertical(top, span, Color(164, 164, 172), Color(46, 46, 54));
-    painter.disk(cx, cy, r + 6, &bezel, &behind);
-    let rim = canvas::vertical(top, span, Color(66, 66, 74), Color(222, 222, 228));
-    painter.disk(cx, cy, r + 3, &rim, &bezel);
-    let dial = canvas::vertical(top, span, Color(255, 255, 252), Color(224, 222, 212));
-    painter.disk(cx, cy, r, &dial, &rim);
-    for step in 0..60u32 {
-        if step % 5 == 0 {
-            let thick = if step % 15 == 0 { 3 } else { 2 };
-            painter.line(polar(cx, cy, step, r - 5), polar(cx, cy, step, r * 4 / 5), thick, DARK);
-        } else {
-            let (x, y) = polar(cx, cy, step, r - 5);
-            painter.point(x, y, SHADOW);
-        }
-    }
-    let hand = Color(36, 36, 44);
-    let red = Color(200, 30, 30);
-    if let Some(time) = time {
-        let hour = u32::from(time.hour % 12) * 5 + u32::from(time.minute) / 12;
-        painter.line((cx, cy), polar(cx, cy, hour, r / 2), 4, hand);
-        painter.line((cx, cy), polar(cx, cy, u32::from(time.minute), r * 3 / 4), 3, hand);
-        let second = u32::from(time.second);
-        painter.line(polar(cx, cy, second + 30, r / 6), polar(cx, cy, second, r * 7 / 8), 1, red);
-    }
-    painter.disk(cx, cy, 4, &|_| red, &dial);
-
-    let hour12 = super::prefs::get().hour12;
-    let mut buf = [0u8; 24];
-    let mut readout = crate::time::Out::new(&mut buf);
-    let _ = match time {
-        Some(t) => crate::time::write_time(&mut readout, &t, hour12, true),
-        None => core::fmt::Write::write_str(&mut readout, "--:--:--"),
-    };
-    let y = (cy + r + 14) as u32;
-    let width = if hour12 { 140 } else { 108 };
-    let lcd = Rect::new((area.x + area.w / 2).saturating_sub(width / 2), y, width, 26);
-    painter.fill(lcd.inset(2), LCD);
-    painter.bevel(lcd, false);
-    let text = readout.text();
-    painter.text(canvas::centred(lcd, text, &BODY), text, &BODY, 1, LCD_INK, LCD);
-    // The date and the zone, e.g. "Tue 1 Dec 2026  UTC+3" (the long form
-    // does not fit the window).
-    let mut line_buf = [0u8; 48];
-    let mut note = crate::time::Out::new(&mut line_buf);
-    if let Some(t) = time {
-        let _ = crate::time::write_short_date(&mut note, &t);
-        let _ = core::fmt::Write::write_fmt(&mut note, format_args!(" {}", t.year));
-        let _ = core::fmt::Write::write_str(&mut note, "  ");
-        let _ = crate::time::write_zone(&mut note, t.offset);
-    }
-    let note = note.text();
-    let line = Rect::new(area.x, y + 30, area.w, SMALL.h);
-    painter.text(canvas::centred(line, note, &SMALL), note, &SMALL, 1, MUTED_LIGHT, FACE);
-
-    // World clocks, at fixed offsets (no summer time).
-    let Some(t) = time else { return };
-    let unix = crate::time::unix_of(&t);
-    let top = y + 52;
-    painter.fill(Rect::new(area.x + 16, top - 4, area.w.saturating_sub(32), 1), SHADOW);
-    for (i, (name, offset)) in crate::time::WORLD.iter().enumerate() {
-        let there = crate::time::at(unix, *offset);
-        let row = Rect::new(area.x + 24, top + i as u32 * 18, area.w.saturating_sub(48), SMALL.h);
-        painter.text(row, name.as_bytes(), &SMALL, 1, DARK, FACE);
-        let mut buf = [0u8; 32];
-        let mut out = crate::time::Out::new(&mut buf);
-        let _ = crate::time::write_time(&mut out, &there, hour12, false);
-        if (there.year, there.month, there.day) != (t.year, t.month, t.day) {
-            let _ = core::fmt::Write::write_str(&mut out, if crate::time::unix_of(&there) >= 0 && (there.year, there.month, there.day) > (t.year, t.month, t.day) { " +1d" } else { " -1d" });
-        }
-        let text = out.text();
-        let w = canvas::text_width(text, &SMALL);
-        painter.text(Rect::new(row.right().saturating_sub(w), row.y, w, SMALL.h), text, &SMALL, 1, DARK, FACE);
-    }
-}
 
 fn scheme_group(content: Rect) -> Rect {
     Rect::new(content.x + 10, content.y + 8, content.w.saturating_sub(20), 112)
@@ -524,14 +426,6 @@ mod tests {
         let mut calc = Calculator::new();
         assert_eq!(calculator_click(&mut calc, content, seven.x + 2, seven.y + 2), Reply::Redraw);
         assert_eq!(calc.expression(), b"7");
-    }
-
-    #[test]
-    fn clock_hands_point_around_the_dial() {
-        assert_eq!(polar(0, 0, 0, 100), (0, -100));
-        assert_eq!(polar(0, 0, 15, 100), (100, 0));
-        assert_eq!(polar(0, 0, 30, 100), (0, 100));
-        assert_eq!(polar(0, 0, 45, 100), (-100, 0));
     }
 
     #[test]

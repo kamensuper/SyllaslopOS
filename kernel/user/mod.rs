@@ -12,7 +12,7 @@ pub mod window;
 mod process;
 
 #[cfg(target_os = "none")]
-pub use process::{ap_run, eof, fault, hz, input, interrupt, is_async, kill, kill_owned, list, pump, run, set_async, spawn, spawn_pipeline};
+pub use process::{ap_run, eof, fault, hz, input, interrupt, is_async, kill, kill_owned, launch, list, pump, run, set_async, spawn, spawn_pipeline};
 
 /// What `pump` reports to the Terminals.
 pub enum Event<'a> {
@@ -100,6 +100,9 @@ mod host {
     }
     pub fn set_async() {}
     pub fn spawn(_: Path, _: &Path, _: &[&[u8]], _: u8, _: bool) -> Result<u32, &'static str> {
+        Err("programs run only inside SyllaslopOS")
+    }
+    pub fn launch(_: &Path, _: &[&[u8]]) -> Result<u32, &'static str> {
         Err("programs run only inside SyllaslopOS")
     }
     pub fn spawn_pipeline(_: Path, _: &[(Path, &[&[u8]])], _: u8, _: bool) -> Result<u32, &'static str> {

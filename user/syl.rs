@@ -147,6 +147,44 @@ pub const EV_UP: u32 = 3;
 /// The pointer moved to (a, b) with the button held; unread moves merge.
 pub const EV_MOVE: u32 = 4;
 
+/// Square root (SSE).
+pub fn sqrt(x: f32) -> f32 {
+    use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+    // SAFETY: SSE is on for every program.
+    unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x.max(0.0)))) }
+}
+
+pub fn floor(x: f32) -> i32 {
+    let i = x as i32;
+    if (i as f32) > x { i - 1 } else { i }
+}
+
+/// Sine, |error| < 4e-6 (folded into [-pi/2, pi/2], then a series).
+pub fn sin(x: f32) -> f32 {
+    const PI: f32 = core::f32::consts::PI;
+    let mut x = x - 2.0 * PI * floor(x / (2.0 * PI) + 0.5) as f32;
+    if x > PI / 2.0 {
+        x = PI - x;
+    } else if x < -PI / 2.0 {
+        x = -PI - x;
+    }
+    let x2 = x * x;
+    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0))))
+}
+
+pub fn cos(x: f32) -> f32 {
+    sin(x + core::f32::consts::FRAC_PI_2)
+}
+
+/// Blend two 0x00RRGGBB colours: t = 0 gives `a`, 1 gives `b`.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |s: u32| {
+        let (x, y) = (((a >> s) & 0xff) as f32, ((b >> s) & 0xff) as f32);
+        ((x + (y - x) * t + 0.5) as u32).min(255) << s
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
 /// Printable ASCII from DejaVu Sans Mono, 8-bit coverage, rendered at
 /// three real sizes (tools/bake-user-font.py): FONT_W x FONT_H cells at
 /// scale 1, then 2x and 3x cells, glyph after glyph.
@@ -256,6 +294,40 @@ impl<'a> Canvas<'a> {
         at
     }
 
+    /// A filled, anti-aliased disk at (cx, cy), radius r, shaded from
+    /// `top` to `bottom` colour down its height.
+    pub fn disk(&mut self, cx: f32, cy: f32, r: f32, top: u32, bottom: u32) {
+        let (y0, y1) = (floor(cy - r - 1.0), floor(cy + r + 1.0) + 1);
+        let (x0, x1) = (floor(cx - r - 1.0), floor(cx + r + 1.0) + 1);
+        for y in y0..y1 {
+            let t = ((y as f32 + 0.5 - (cy - r)) / (2.0 * r)).clamp(0.0, 1.0);
+            let color = mix(top, bottom, t);
+            for x in x0..x1 {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let a = (r - sqrt(dx * dx + dy * dy) + 0.5).clamp(0.0, 1.0);
+                self.blend(x, y, color, (a * 255.0) as u32);
+            }
+        }
+    }
+
+    /// An anti-aliased segment `width` wide with round ends.
+    pub fn segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, color: u32) {
+        let h = width / 2.0;
+        let (lx, hx) = (floor(x0.min(x1) - h - 1.0), floor(x0.max(x1) + h + 1.0) + 1);
+        let (ly, hy) = (floor(y0.min(y1) - h - 1.0), floor(y0.max(y1) + h + 1.0) + 1);
+        let (vx, vy) = (x1 - x0, y1 - y0);
+        let len2 = (vx * vx + vy * vy).max(1e-6);
+        for y in ly..hy {
+            for x in lx..hx {
+                let (px, py) = (x as f32 + 0.5 - x0, y as f32 + 0.5 - y0);
+                let t = ((px * vx + py * vy) / len2).clamp(0.0, 1.0);
+                let (dx, dy) = (px - t * vx, py - t * vy);
+                let a = (h - sqrt(dx * dx + dy * dy) + 0.5).clamp(0.0, 1.0);
+                self.blend(x, y, color, (a * 255.0) as u32);
+            }
+        }
+    }
+
     pub fn text_width(s: &[u8], scale: u32) -> u32 {
         s.len() as u32 * FONT_W * scale.max(1)
     }
@@ -297,6 +369,11 @@ pub fn win_blit(win: u64, pixels: &[u32]) -> i64 {
 
 /// Wait for the next event in window `win`: 1 with `event` filled, 0 once
 /// the window has been closed.
+/// `win_event`, giving up after `ms` milliseconds: 2 when it times out.
+pub fn win_event_timeout(win: u64, event: &mut Event, ms: u64) -> i64 {
+    syscall(nr::WIN_EVENT, win, event as *mut Event as u64, ms.max(1))
+}
+
 pub fn win_event(win: u64, event: &mut Event) -> i64 {
     syscall(nr::WIN_EVENT, win, event as *mut Event as u64, 0)
 }
@@ -413,6 +490,16 @@ pub fn sleep_ms(ms: u64) {
 }
 
 /// Seconds since 1970, or 0 when the clock is unknown.
+/// The desktop's UTC offset in minutes (Date & Time settings).
+pub fn tz_offset() -> i32 {
+    syscall(nr::TIME, 1, 0, 0) as i32
+}
+
+/// Whether the desktop shows a 12-hour clock.
+pub fn hour12() -> bool {
+    syscall(nr::TIME, 2, 0, 0) == 1
+}
+
 pub fn time() -> i64 {
     syscall(nr::TIME, 0, 0, 0)
 }

@@ -369,7 +369,8 @@ def desktop(guest, resolution):
             guest.key("down")
         start = len(guest.serial_log)
         guest.key("ret")
-        guest.wait_for(b"SLC DESKTOP open " + name, start)
+        # Clock is /bin/clock: a program window opens for it.
+        guest.wait_for(b"SLC DESKTOP open " + (b"program" if name == b"clock" else name), start)
         if name == b"calculator":
             guest.ps2("6")
             guest.key("shift-8")

@@ -1011,7 +1011,8 @@ impl Apps {
                     accessories::calculator(painter, content, c, style);
                 }
             }
-            Program::Clock => accessories::clock(painter, content, clock),
+            // A ring-3 program now (/bin/clock); no kernel window opens.
+            Program::Clock => {}
             Program::Appearance => {
                 accessories::appearance_tabs(painter, content, self.appearance_page, style);
                 let body = accessories::appearance_body(content);

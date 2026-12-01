@@ -397,8 +397,9 @@ enum State {
     Sleeping(u64),
     /// Reading an empty pipe (true) or writing a full one (false).
     Pipe(bool),
-    /// Waiting for an event in its window (slot).
-    Event(u8),
+    /// Waiting for an event in its window (slot), until this many ms
+    /// since boot (0: no limit).
+    Event(u8, u64),
     /// Made a system call on another CPU; the BSP serves it (frame saved).
     Syscall,
     /// Faulted on another CPU; the BSP reports it and frees the slot.
@@ -1019,7 +1020,13 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 }
             }
         }
-        nr::TIME => crate::time::now().unwrap_or(0),
+        // TIME(0): UNIX seconds; TIME(1): the desktop's UTC offset in
+        // minutes; TIME(2): 1 for a 12-hour clock.
+        nr::TIME => match a {
+            1 => i64::from(crate::desktop::prefs::get().offset()),
+            2 => i64::from(crate::desktop::prefs::get().hour12),
+            _ => crate::time::now().unwrap_or(0),
+        },
         nr::WIN_CREATE => {
             let mut title = [0u8; 32];
             let n = match user_path(p, c) {
@@ -1064,7 +1071,9 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 }
                 Ok(None) if p.owner == 255 => 0,
                 Ok(None) => {
-                    p.state = State::Event(a as u8);
+                    // c: give up after this many ms (returns 2); 0 waits.
+                    let until = if c > 0 { crate::timer::now_ms().unwrap_or(0).saturating_add(c.min(60_000)) } else { 0 };
+                    p.state = State::Event(a as u8, until);
                     park(p, f);
                 }
             }
@@ -1481,6 +1490,16 @@ pub fn spawn(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: b
     Ok(procs()[slot].pid)
 }
 
+/// Start `program` for the desktop (a launcher or Dock entry): in `/`,
+/// output to the first Terminal, its normal end not reported.
+pub fn launch(program: &Path, args: &[&[u8]]) -> Result<u32, &'static str> {
+    init_preemption();
+    start_aps();
+    let slot = create(Path::ROOT, program, args, 0, true)?;
+    procs()[slot].quiet = true;
+    Ok(procs()[slot].pid)
+}
+
 /// Start the programs of a pipeline at once, each one's output piped
 /// into the next one's input; the last one writes to the Terminal.
 /// Returns the last program's pid.
@@ -1704,7 +1723,13 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
         State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
         State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
         State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
-        State::Event(w) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
+        State::Event(w, _) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
+        State::Event(_, until) if until != 0 && now >= until => {
+            // Timed out: finish the call with 2 instead of running it again.
+            p.frame.rip += 2;
+            p.frame.rax = 2;
+            p.state = State::Runnable;
+        }
         State::Wait(child) if exits().iter().any(|e| e.0 == p.pid && e.1 == child) || !procs().iter().any(|c| c.state != State::Free && c.pid == child) => p.state = State::Runnable,
         State::Syscall | State::Faulted => served = true,
         State::Runnable => {}
@@ -1890,7 +1915,7 @@ pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
         let stat = match p.state {
             State::Free => continue,
             State::Runnable => 'R',
-            State::Input | State::Sleeping(_) | State::Pipe(_) | State::Event(_) => 'S',
+            State::Input | State::Sleeping(_) | State::Pipe(_) | State::Event(..) => 'S',
             State::Syscall => 'R',
             State::Wait(_) => 'S',
             State::Faulted => 'Z',
