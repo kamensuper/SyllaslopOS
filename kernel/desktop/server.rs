@@ -825,6 +825,8 @@ impl Server {
             let mut buf = [0u8; 64];
             let n = dock::clock_tip_text(&time, &mut buf);
             self.damage.add(dock::clock_tooltip(self.screen, &buf[..n]));
+            // The Dock paints its tooltips only when the bar is repainted.
+            self.damage.add(dock::clock(self.screen));
         }
     }
 
@@ -1334,6 +1336,17 @@ mod tests {
         let (cx, cy) = (tray.x + tray.w / 2, tray.y + tray.h / 2);
         desk.update_dock_hover(cx, cy);
         assert!(desk.clock_hover, "resting on the clock shows its tooltip");
+        {
+            let mut tip_buf = [0u8; 64];
+            let n = dock::clock_tip_text(&desk.clock.unwrap(), &mut tip_buf);
+            let tip = dock::clock_tooltip(SCREEN, &tip_buf[..n]);
+            let mut surface = Recorder::default();
+            // Repainting only the tooltip's area (as the damage list does)
+            // must still draw it, though the bar is outside that area.
+            desk.paint(&mut surface, tip);
+            let inside = surface.touched.iter().filter(|r| r.intersect(tip) == **r && !r.is_empty()).count();
+            assert!(inside > 0, "the tooltip is drawn on its own");
+        }
         let mut buf = [0u8; 64];
         let n = dock::clock_tip_text(&desk.clock.unwrap(), &mut buf);
         assert_eq!(&buf[..n], b"Tuesday, 1 December 2026  UTC+3");

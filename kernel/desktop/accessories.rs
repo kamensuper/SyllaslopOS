@@ -253,11 +253,13 @@ pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<DateTime>) {
     painter.bevel(lcd, false);
     let text = readout.text();
     painter.text(canvas::centred(lcd, text, &BODY), text, &BODY, 1, LCD_INK, LCD);
-    // The date and the zone, e.g. "Tuesday, 1 December 2026" / "UTC+3".
+    // The date and the zone, e.g. "Tue 1 Dec 2026  UTC+3" (the long form
+    // does not fit the window).
     let mut line_buf = [0u8; 48];
     let mut note = crate::time::Out::new(&mut line_buf);
     if let Some(t) = time {
-        let _ = crate::time::write_long_date(&mut note, &t);
+        let _ = crate::time::write_short_date(&mut note, &t);
+        let _ = core::fmt::Write::write_fmt(&mut note, format_args!(" {}", t.year));
         let _ = core::fmt::Write::write_str(&mut note, "  ");
         let _ = crate::time::write_zone(&mut note, t.offset);
     }

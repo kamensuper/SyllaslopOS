@@ -144,7 +144,8 @@ pub fn clock(screen: Rect) -> Rect {
         let _ = core::fmt::Write::write_str(&mut out, "  ");
     }
     let _ = crate::time::write_time(&mut out, &widest, prefs.hour12, prefs.seconds);
-    let w = (super::canvas::text_width(out.text(), &SMALL) + 20).max(TRAY_W);
+    // The tray text is drawn bold, so measure it in the bold face.
+    let w = (super::sans::BOLD.width(out.text()) + 24).max(TRAY_W);
     Rect::new(screen.w.saturating_sub(w + 4), bar(screen).y + 4, w, HEIGHT - 8)
 }
 
@@ -348,17 +349,6 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             }
         }
 
-        // Resting on the clock: the long date and the zone.
-        if let (true, Some(time)) = (view.clock_hover, view.clock) {
-            let mut buf = [0u8; 64];
-            let n = clock_tip_text(&time, &mut buf);
-            let tip = clock_tooltip(screen, &buf[..n]);
-            let (top, bottom) = (Color(40, 42, 56), Color(22, 24, 34));
-            theme::rounded(painter, tip, Color(110, 114, 132), top, bottom);
-            let back = theme::rounded_back(tip, top, bottom);
-            painter.label(Rect::new(tip.x + 8, tip.y + (tip.h - SMALL.h) / 2 + 1, tip.w - 12, SMALL.h), &buf[..n], &SMALL, GLASS_INK, None, false, &back);
-        }
-
         // The hovered task's full title, on smoked glass outside the bar.
         if let Some(program) = view.hover.and_then(|slot| view.tasks.iter().flatten().nth(slot)) {
             let slot = view.hover.unwrap();
@@ -392,9 +382,26 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         }
         let text = out.text();
         let back_t = theme::rounded_back(tray, top, bottom);
+        // Centred by its bold width, the face it is drawn in.
+        let w = super::sans::BOLD.width(text);
         let at = canvas::centred(tray, text, &SMALL);
-        painter.label(Rect::new(at.x, at.y + 1, at.w + 2, at.h), text, &SMALL, Color(250, 226, 160), None, true, &back_t);
+        let x = tray.x + tray.w.saturating_sub(w) / 2;
+        painter.label(Rect::new(x, at.y + 1, w + 2, at.h), text, &SMALL, Color(250, 226, 160), None, true, &back_t);
     }
+
+    // The clock's tooltip hangs below (or above) the bar, so it is drawn
+    // whether or not the bar itself is being repainted.
+    // Resting on the clock: the long date and the zone.
+    if let (true, Some(time)) = (view.clock_hover, view.clock) {
+        let mut buf = [0u8; 64];
+        let n = clock_tip_text(&time, &mut buf);
+        let tip = clock_tooltip(screen, &buf[..n]);
+        let (top, bottom) = (Color(40, 42, 56), Color(22, 24, 34));
+        theme::rounded(painter, tip, Color(110, 114, 132), top, bottom);
+        let back = theme::rounded_back(tip, top, bottom);
+        painter.label(Rect::new(tip.x + 8, tip.y + (tip.h - SMALL.h) / 2 + 1, tip.w - 12, SMALL.h), &buf[..n], &SMALL, GLASS_INK, None, false, &back);
+    }
+
 
     let Some(selected) = view.menu else {
         return;
@@ -502,6 +509,26 @@ pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clock_tray_fits_its_bold_text_in_every_setting() {
+        let screen = Rect::new(0, 0, 1024, 768);
+        let widest = DateTime { year: 2026, month: 9, day: 30, weekday: 2, hour: 23, minute: 58, second: 58, offset: 0 };
+        for bits in 0..8u8 {
+            let mut p = super::super::prefs::Prefs::DEFAULT;
+            (p.show_date, p.hour12, p.seconds) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            super::super::prefs::set(p);
+            let mut buf = [0u8; 40];
+            let mut out = crate::time::Out::new(&mut buf);
+            if p.show_date {
+                let _ = crate::time::write_short_date(&mut out, &widest);
+                let _ = core::fmt::Write::write_str(&mut out, "  ");
+            }
+            let _ = crate::time::write_time(&mut out, &widest, p.hour12, p.seconds);
+            assert!(super::super::sans::BOLD.width(out.text()) + 8 <= clock(screen).w, "{bits:03b}");
+        }
+        super::super::prefs::set(super::super::prefs::Prefs::DEFAULT);
+    }
 
     #[test]
     fn the_calendar_lays_out_months_from_monday() {
