@@ -119,6 +119,7 @@ pub fn run(
             }
         }
         desk.pump_media();
+        desk.pump_browser();
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(rtc::now());

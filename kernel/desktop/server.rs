@@ -682,6 +682,14 @@ impl Server {
         }
     }
 
+    /// Run Wander's deferred page load (after its "Loading" status has been
+    /// drawn), then repaint it.
+    pub fn pump_browser(&mut self) {
+        if self.apps.browser.pump() && self.is_open(Program::Browser) {
+            self.damage_content(Program::Browser);
+        }
+    }
+
     /// A right click on bare desktop opens the context menu there.
     fn open_context(&mut self, x: u32, y: u32) {
         let on_window = self

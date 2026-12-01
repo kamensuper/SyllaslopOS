@@ -29,6 +29,9 @@ pub struct Browser {
     history_len: [usize; HISTORY],
     depth: usize,
     status: [u8; 120],
+    /// A network load asked for this frame, run on the next one so the
+    /// "Loading" status is on screen while the (blocking) fetch runs.
+    pending: Option<([u8; 256], usize, bool)>,
     status_len: usize,
     /// The page width the last window size called for.
     width: u32,
@@ -84,6 +87,7 @@ impl Browser {
             history_len: [0; HISTORY],
             depth: 0,
             status: [0; 120],
+            pending: None,
             status_len: 0,
             width: 720,
             view_h: 400,
@@ -125,6 +129,35 @@ impl Browser {
     }
 
     /// Open `url`, following up to five redirects.
+    /// Navigate: `about:` and `file://` pages at once; network addresses
+    /// on the next frame, after the address bar and status show them.
+    pub fn request(&mut self, url: &[u8], remember: bool) {
+        if starts(url, b"about:") || starts(url, b"file://") {
+            return self.go(url, remember);
+        }
+        let mut target = [0u8; 256];
+        let n = copy(&mut target, url);
+        self.pending = Some((target, n, remember));
+        self.editing = false;
+        self.address_len = copy(&mut self.address, &url[..n]);
+        let mut status = [0u8; 120];
+        let mut m = copy(&mut status, b"Loading ");
+        m += copy(&mut status[m..], &url[..n]);
+        m += copy(&mut status[m..], b" ...");
+        self.set_status(&status[..m]);
+    }
+
+    /// Run a deferred load; true if one ran (the window needs repainting).
+    pub fn pump(&mut self) -> bool {
+        let Some((url, n, remember)) = self.pending.take() else { return false };
+        self.go(&url[..n], remember);
+        true
+    }
+
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn go(&mut self, url: &[u8], remember: bool) {
         let mut target = [0u8; 256];
         let mut len = {
@@ -241,7 +274,7 @@ impl Browser {
         let mut url = [0u8; 256];
         let n = self.history_len[self.depth];
         url[..n].copy_from_slice(&self.history[self.depth][..n]);
-        self.go(&url[..n], false);
+        self.request(&url[..n], false);
         true
     }
 
@@ -249,7 +282,7 @@ impl Browser {
         let mut url = [0u8; 256];
         let n = self.page.as_deref().map_or(0, |p| copy(&mut url, p.url()));
         if n > 0 {
-            self.go(&url[..n], false);
+            self.request(&url[..n], false);
         }
     }
 
@@ -280,7 +313,7 @@ impl Browser {
                 Key::Enter => {
                     let mut url = [0u8; 256];
                     let n = copy(&mut url, &self.address[..self.address_len]);
-                    self.go(&url[..n], true);
+                    self.request(&url[..n], true);
                 }
                 Key::Escape | Key::Tab => {
                     self.editing = false;
@@ -331,7 +364,7 @@ impl Browser {
         } else if go_button(c).contains(x, y) {
             let mut url = [0u8; 256];
             let n = copy(&mut url, &self.address[..self.address_len]);
-            self.go(&url[..n], true);
+            self.request(&url[..n], true);
         } else if scrollbar(c).contains(x, y) {
             let thumb = self.thumb(c);
             let page = self.view_h.saturating_sub(36);
@@ -358,7 +391,7 @@ impl Browser {
             };
             let mut url = [0u8; 256];
             let n = web::resolve(page.url(), href, &mut url);
-            self.go(&url[..n], true);
+            self.request(&url[..n], true);
         } else {
             return Reply::Ignored;
         }
@@ -603,6 +636,8 @@ mod tests {
             b.key(Key::Char(ch));
         }
         b.key(Key::Enter);
+        assert!(b.loading(), "the load waits a frame so its status shows");
+        b.pump();
         let page = b.page.as_deref().unwrap();
         assert_eq!(page.url(), b"http://example.com");
         // The host build has no network card: an error page explains.
