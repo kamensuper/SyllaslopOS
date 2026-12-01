@@ -1,10 +1,10 @@
 //! Windows for ring-3 programs. A program asks for one with `win_create`;
 //! the desktop opens it as a `Program::User` window, draws its surface
 //! (filled by `win_blit`) and queues its input for `win_event`. The table
-//! holds 4 windows; each surface is MAX_W x MAX_H BGRX, carved from the
+//! holds 8 windows; each surface is MAX_W x MAX_H BGRX, carved from the
 //! arena on first use and kept for the slot.
 
-pub const MAX: usize = 4;
+pub const MAX: usize = 8;
 pub const MAX_W: u32 = 640;
 pub const MAX_H: u32 = 480;
 const QUEUE: usize = 32;

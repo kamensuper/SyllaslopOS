@@ -64,7 +64,7 @@ pub const MENU: [Item; 12] = [
 pub struct DockView {
     pub menu: Option<usize>,
     /// Open windows in Dock order (a program can appear more than once).
-    pub tasks: [Option<Program>; 16],
+    pub tasks: [Option<Program>; 24],
     pub focused: Option<Program>,
     pub clock: Option<DateTime>,
     /// What shows through the glass.

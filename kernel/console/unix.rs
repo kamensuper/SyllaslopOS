@@ -2782,7 +2782,7 @@ pub fn ps(c: &mut Console, _: &Services, args: &str) -> Change {
     }
     c.log(Tone::Text, format_args!("  PID TTY      STAT     TIME CMD"));
     let hz = u64::from(crate::user::hz());
-    let mut lines = [(0u32, ' ', 0u64, [0u8; 32], 0usize, 0u8); 8];
+    let mut lines = [(0u32, ' ', 0u64, [0u8; 32], 0usize, 0u8); 16];
     let mut n = 0;
     crate::user::list(&mut |pid, stat, ticks, name, owner| {
         if n < lines.len() {

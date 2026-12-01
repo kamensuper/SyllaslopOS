@@ -376,7 +376,7 @@ static mut FRAMES: Frames = Frames::empty();
 static mut POOL_READY: bool = false;
 static mut NEXT_PID: u32 = 1;
 /// Programs that can exist at once.
-pub const MAX: usize = 8;
+pub const MAX: usize = 16;
 static mut PROCS: [Process; MAX] = [const { Process::EMPTY }; MAX];
 /// The slot of the program running now (valid while it runs).
 /// The PIT interrupts ring 3 (see `init_preemption`).
@@ -451,7 +451,7 @@ impl Ring {
 }
 
 /// Pipes: the ring and whether its writer and reader still run.
-const PIPES: usize = 8;
+const PIPES: usize = 16;
 static mut PIPE_RING: [Ring; PIPES] = [Ring::EMPTY; PIPES];
 static mut PIPE_ENDS: [(bool, bool); PIPES] = [(false, false); PIPES];
 const NO_PIPE: u8 = 255;
@@ -578,8 +578,8 @@ struct Process {
     /// goes to that parent's `wait`, not to the Terminal.
     parent: u32,
     /// Pipe ends made by PIPE and not yet handed to a child: bit i is
-    /// pipe i's write end, bit 8 + i its read end.
-    held: u16,
+    /// pipe i's write end, bit 16 + i its read end.
+    held: u32,
     /// fd 0 / fd 1 redirected to an open file (its fd, 3 and up), or 0.
     fd0: u8,
     fd1: u8,
@@ -1084,13 +1084,13 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
         nr::PIPE => match a {
             0 => match alloc_pipe() {
                 Some(i) => {
-                    p.held |= (1 << i) | (1 << (8 + i));
+                    p.held |= (1 << i) | (1 << (16 + i));
                     i64::from(i)
                 }
                 None => -EMFILE,
             },
-            1 if b < PIPES as u64 && p.held & ((1 << b) | (1 << (8 + b))) != 0 => {
-                drop_held(p, (1 << b) | (1 << (8 + b)));
+            1 if b < PIPES as u64 && p.held & ((1 << b) | (1 << (16 + b))) != 0 => {
+                drop_held(p, (1 << b) | (1 << (16 + b)));
                 0
             }
             _ => -EINVAL,
@@ -1455,7 +1455,7 @@ fn release(slot: usize) {
         ends(p.pout).0 = false;
         p.pout = NO_PIPE;
     }
-    drop_held(p, 0xffff);
+    drop_held(p, u32::MAX);
     if let Some(f) = frames() {
         p.space.destroy(f);
     }
@@ -1608,12 +1608,12 @@ fn take_exit(parent: u32, child: u32) -> Option<i32> {
 }
 
 /// Close the pipe ends of `p` picked by `mask` (bit layout of `held`).
-fn drop_held(p: &mut Process, mask: u16) {
+fn drop_held(p: &mut Process, mask: u32) {
     for i in 0..PIPES as u8 {
         if p.held & mask & (1 << i) != 0 {
             ends(i).0 = false;
         }
-        if p.held & mask & (1 << (8 + i)) != 0 {
+        if p.held & mask & (1 << (16 + i)) != 0 {
             ends(i).1 = false;
         }
     }
@@ -1650,7 +1650,7 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64
     }
     let pin = if fin.is_some() { 0 } else { in_b };
     let pout = if fout.is_some() { 0 } else { out_b };
-    if pin != 0 && (usize::from(pin) > PIPES || p.held & (1 << (8 + pin - 1)) == 0) {
+    if pin != 0 && (usize::from(pin) > PIPES || p.held & (1 << (16 + pin - 1)) == 0) {
         return -EBADF;
     }
     if pout != 0 && (usize::from(pout) > PIPES || p.held & (1 << (pout - 1)) == 0) {
@@ -1683,7 +1683,7 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64
             c.parent = me;
             if pin != 0 {
                 c.pin = pin - 1;
-                p.held &= !(1 << (8 + pin - 1));
+                p.held &= !(1 << (16 + pin - 1));
             }
             if pout != 0 {
                 c.pout = pout - 1;

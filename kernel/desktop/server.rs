@@ -14,7 +14,7 @@ use crate::input::{Buttons, Key, Motion};
 use crate::time::DateTime;
 
 /// Windows open at once (several Terminals count separately).
-const WINDOWS: usize = 16;
+const WINDOWS: usize = 24;
 const DAMAGE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

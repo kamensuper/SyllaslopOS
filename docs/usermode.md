@@ -38,7 +38,9 @@ small code model.
 - Writable and executable at once is refused.
 
 Frames come from a 16 MiB pool taken from the RAM arena once. Every frame,
-page tables included, goes back to the pool when the program ends.
+page tables included, goes back to the pool when the program ends. The pool
+holds all 16 programs: in QEMU with 128 MiB, 6 clocks, 2 calculators and
+8 `/bin/spin` ran at once.
 
 ## System calls
 
@@ -88,7 +90,7 @@ program. A program at the end of a pipeline reads the pipe on stdin.
 
 In the desktop, a pipeline made only of programs (`/bin/spin 3 | /bin/upper`)
 starts all its programs at once. Each `|` is a kernel pipe, a 4 KiB ring
-(8 pipes in all). read on an empty pipe parks until data comes, and
+(16 pipes in all). read on an empty pipe parks until data comes, and
 returns 0 once the writer has ended; write to a full pipe parks; write
 after the reader has ended returns EPIPE. The pipeline is one job of its
 Terminal: the last program is the foreground one, Ctrl+C or `kill` stops
@@ -98,7 +100,7 @@ with `<` / `>`, runs stage by stage as before.
 
 ## Windows from programs
 
-`kernel/user/window.rs` keeps up to 4 program windows. Each has a
+`kernel/user/window.rs` keeps up to 8 program windows. Each has a
 surface of 640 x 480 pixels from the RAM arena (taken on first use, kept
 for the slot) and a queue of 32 events. The desktop opens a window as
 soon as a program asks (its content is the size asked for, the title the
@@ -178,7 +180,7 @@ Not yet: here-documents, environment variables, Ctrl+Z, `n>` for fds other than 
 ## Control flow
 
 The kernel stays single-threaded and runs with interrupts masked. Up to
-8 programs live in a process table; they share one kernel stack, because
+16 programs live in a process table; they share one kernel stack, because
 no program's kernel work outlives its return to the kernel loop. Entering
 a program saves the kernel stack pointer and IRETQs to ring 3 with IF=1.
 A program comes back in one of these ways, always by restoring that
