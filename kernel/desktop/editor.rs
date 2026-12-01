@@ -2,6 +2,7 @@
 //! numbers, a highlighted current line, and Save (button or F2).
 
 use super::apps::Reply;
+use super::chooser::{Chooser, Mode, Outcome};
 use super::canvas::{Painter, Style, FACE};
 use super::theme::{FACE_BOTTOM, FACE_TOP, INK, SOFT_LINE};
 use crate::graphics::{mix, Color, Rect, BODY, SMALL};
@@ -46,10 +47,18 @@ pub struct Editor {
     message: [u8; 96],
     message_len: usize,
     rows: usize,
+    /// The Open / Save As panel.
+    chooser: Chooser,
 }
 
 pub fn save_button(c: Rect) -> Rect {
     Rect::new(c.x + 6, c.y + 5, 56, 24)
+}
+pub fn save_as_button(c: Rect) -> Rect {
+    Rect::new(c.x + 68, c.y + 5, 72, 24)
+}
+pub fn open_button(c: Rect) -> Rect {
+    Rect::new(c.x + 146, c.y + 5, 56, 24)
 }
 
 fn copy(dst: &mut [u8], src: &[u8]) -> usize {
@@ -71,6 +80,7 @@ impl Editor {
             message: [0; 96],
             message_len: 0,
             rows: 20,
+            chooser: Chooser::new(&[]),
         }
     }
 
@@ -209,8 +219,43 @@ impl Editor {
         self.cursor = (at + column).min(self.line_end(at));
     }
 
+    /// Show the Open or Save As panel on the current file's folder.
+    fn choose(&mut self, mode: Mode) {
+        let mut path = [0u8; 256];
+        let n = copy(&mut path, self.path());
+        let path = &path[..n];
+        let dir = if n == 0 { &b"/Documents"[..] } else { storage::parent(path) };
+        let name = &path[path.iter().rposition(|&b| b == b'/').map_or(0, |p| p + 1)..];
+        self.chooser.start(mode, dir, if mode == Mode::Save { name } else { b"" });
+        if mode == Mode::Open && self.dirty {
+            self.chooser.say(b"Unsaved changes will be lost.");
+        }
+    }
+
+    /// Act on what the chooser reported.
+    fn chooser_done(&mut self, outcome: Outcome) -> Reply {
+        if outcome == Outcome::Chosen {
+            let mut path = [0u8; 256];
+            let n = copy(&mut path, self.chooser.chosen());
+            match self.chooser.mode {
+                Mode::Open => self.load(&path[..n]),
+                Mode::Save => {
+                    self.path_len = copy(&mut self.path, &path[..n]);
+                    self.save();
+                }
+            }
+        }
+        Reply::Redraw
+    }
+
     pub fn key(&mut self, key: Key) -> Reply {
+        if self.chooser.active {
+            let outcome = self.chooser.key(key);
+            return self.chooser_done(outcome);
+        }
         match key {
+            Key::Open => self.choose(Mode::Open),
+            Key::Save => self.choose(Mode::Save),
             Key::Char(c) if (32..=126).contains(&c) => self.insert(&[c]),
             Key::Enter => self.insert(b"\n"),
             Key::Tab => self.insert(b"    "),
@@ -266,8 +311,20 @@ impl Editor {
     }
 
     pub fn click(&mut self, c: Rect, x: u32, y: u32) -> Reply {
+        if self.chooser.active {
+            let outcome = self.chooser.click(c, x, y);
+            return self.chooser_done(outcome);
+        }
         if save_button(c).contains(x, y) {
             self.save();
+            return Reply::Redraw;
+        }
+        if save_as_button(c).contains(x, y) {
+            self.choose(Mode::Save);
+            return Reply::Redraw;
+        }
+        if open_button(c).contains(x, y) {
+            self.choose(Mode::Open);
             return Reply::Redraw;
         }
         let body = Rect::new(c.x, c.y + BAR, c.w, c.h.saturating_sub(BAR + STATUS));
@@ -290,20 +347,30 @@ impl Editor {
     }
 
     pub fn resized(&mut self, c: Rect) {
+        self.chooser.resized(c);
         self.rows = (c.h.saturating_sub(BAR + STATUS + 8) / BODY.h).max(1) as usize;
     }
 
     pub fn draw(&self, painter: &mut Painter<'_>, c: Rect, style: &Style) {
+        self.draw_body(painter, c, style);
+        if self.chooser.active {
+            self.chooser.draw(painter, c, style);
+        }
+    }
+
+    fn draw_body(&self, painter: &mut Painter<'_>, c: Rect, style: &Style) {
         let bar = Rect::new(c.x, c.y, c.w, BAR);
         painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
         painter.fill(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), SOFT_LINE);
         painter.button(save_button(c), b"Save", FACE, INK, false);
+        painter.button(save_as_button(c), b"Save As", FACE, INK, false);
+        painter.button(open_button(c), b"Open", FACE, INK, false);
         let mut title = [0u8; 200];
         let mut n = copy(&mut title, self.path());
         if self.dirty {
             n += copy(&mut title[n..], b"  (modified)");
         }
-        painter.text(Rect::new(c.x + 72, c.y + 9, c.w.saturating_sub(80), SMALL.h), &title[..n], &SMALL, 1, INK, mix(FACE_TOP, FACE_BOTTOM, 128));
+        painter.text(Rect::new(c.x + 212, c.y + 9, c.w.saturating_sub(220), SMALL.h), &title[..n], &SMALL, 1, INK, mix(FACE_TOP, FACE_BOTTOM, 128));
 
         let body = Rect::new(c.x, c.y + BAR, c.w, c.h.saturating_sub(BAR + STATUS));
         let paper = Color(255, 255, 255);
@@ -412,4 +479,44 @@ mod tests {
         e.key(Key::Paste);
         assert!(e.text().starts_with(b"one\ntwo\ntwo\na    b"), "tabs become spaces, bells are dropped");
     }
+
+    #[test]
+    fn save_as_and_open_go_through_the_chooser() {
+        let mut e = Editor::new();
+        e.opened();
+        for &ch in b"buy milk" {
+            e.key(Key::Char(ch));
+        }
+        e.key(Key::Save);
+        assert!(e.chooser.active);
+        assert_eq!(e.chooser.dir(), b"/Documents");
+        assert_eq!(e.chooser.typed(), b"Untitled.txt");
+        // Keys go to the panel, not the text.
+        e.key(Key::Erase);
+        for &ch in b"plan.txt" {
+            e.key(Key::Char(ch));
+        }
+        e.key(Key::Enter);
+        assert!(!e.chooser.active);
+        assert_eq!(e.path(), b"/Documents/plan.txt");
+        assert_eq!(e.text(), b"buy milk");
+        let saved = storage::with_fs(|fs| fs.open(b"/Documents/plan.txt").map(|f| f.size)).unwrap();
+        assert_eq!(saved, Ok(8));
+        // Open a different file, then plan.txt again.
+        e.load(b"/Documents/other.txt");
+        e.key(Key::Open);
+        assert!(e.chooser.active);
+        while e.chooser.selected() != Some(&b"plan.txt"[..]) {
+            assert_eq!(e.chooser.key(Key::Char(b'p')), Outcome::Redraw, "plan.txt is listed");
+        }
+        e.key(Key::Enter);
+        assert_eq!(e.path(), b"/Documents/plan.txt");
+        assert_eq!(e.text(), b"buy milk");
+        // Escape closes the panel and changes nothing.
+        e.key(Key::Open);
+        e.key(Key::Escape);
+        assert!(!e.chooser.active);
+        assert_eq!(e.path(), b"/Documents/plan.txt");
+    }
+
 }

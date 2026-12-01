@@ -10,7 +10,7 @@ pub mod sample;
 #[cfg(target_os = "none")]
 mod ata;
 
-pub use fat::{Entry, Error};
+pub use fat::{Entry, Error, NAME_MAX};
 
 #[cfg(target_os = "none")]
 pub type Volume = fat::Fs<ata::Ata>;

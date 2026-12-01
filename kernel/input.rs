@@ -37,6 +37,10 @@ pub enum Key {
     Cut,
     /// Ctrl+V: paste from the clipboard.
     Paste,
+    /// Ctrl+O: open a file.
+    Open,
+    /// Ctrl+S: save (as).
+    Save,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -375,6 +379,8 @@ impl Set1 {
                 b'c' => Some(Key::Copy),
                 b'x' => Some(Key::Cut),
                 b'v' => Some(Key::Paste),
+                b'o' => Some(Key::Open),
+                b's' => Some(Key::Save),
                 _ => None,
             };
         }
@@ -464,6 +470,8 @@ impl SerialKeys {
             0x17 => Some(Key::EraseWord),
             0x03 | 0x15 => Some(Key::Erase),
             0x16 => Some(Key::Paste),
+            0x0f => Some(Key::Open),
+            0x13 => Some(Key::Save),
             0x18 => Some(Key::Cut),
             0x1d => Some(Key::Escape),
             b' '..=b'~' => Some(Key::Char(byte)),

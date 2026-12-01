@@ -5,6 +5,7 @@ use super::canvas::{Painter, Style};
 use super::photo::Photo;
 use super::theme::{FACE_BOTTOM, FACE_TOP, INK, LINE, SHEEN};
 use crate::codec::{jpeg, png};
+use super::chooser::{Chooser, Mode, Outcome};
 use crate::graphics::{mix, Color, Rect, SMALL};
 use crate::input::Key;
 use crate::storage;
@@ -80,7 +81,12 @@ pub struct Viewer {
     message: &'static str,
     pub fit: bool,
     pan: (u32, u32),
+    /// The Open panel.
+    chooser: Chooser,
 }
+
+/// The picture files the Viewer can read.
+pub const PICTURES: &[&[u8]] = &[b"png", b"ppm", b"jpg", b"jpeg"];
 
 /// Decode `data` into `image` (RGB, at most MAX_W x MAX_H, alpha blended
 /// over the canvas tone). Returns (stored size, original size, kind).
@@ -172,7 +178,7 @@ pub fn decode(data: &[u8], scratch: &mut [u8], image: &mut [u8]) -> Result<((u32
 
 impl Viewer {
     pub const fn new() -> Self {
-        Self { path: [0; 256], path_len: 0, size: (0, 0), original: (0, 0), kind: None, message: "Open a PNG or PPM picture from Files (try the Pictures folder).", fit: true, pan: (0, 0) }
+        Self { path: [0; 256], path_len: 0, size: (0, 0), original: (0, 0), kind: None, message: "Press Ctrl+O (or the Open button) to open a PNG, JPEG or PPM picture.", fit: true, pan: (0, 0), chooser: Chooser::new(PICTURES) }
     }
 
     pub fn path(&self) -> &[u8] {
@@ -262,7 +268,7 @@ impl Viewer {
     }
 
     pub fn button(c: Rect, index: usize) -> Rect {
-        let widths = [52, 52, 140];
+        let widths = [52, 52, 140, 60];
         let x = c.x + 8 + widths[..index].iter().sum::<u32>() + index as u32 * 6;
         Rect::new(x, c.y + 5, widths[index], 24)
     }
@@ -303,8 +309,39 @@ impl Viewer {
         Act::Redraw
     }
 
+    /// Show the Open panel on the current picture's folder (or /Pictures).
+    fn choose(&mut self) -> Act {
+        let mut dir = [0u8; 256];
+        let n = if self.path_len > 0 {
+            let path = &self.path[..self.path_len];
+            let parent = storage::parent(path);
+            dir[..parent.len()].copy_from_slice(parent);
+            parent.len()
+        } else {
+            dir[..9].copy_from_slice(b"/Pictures");
+            9
+        };
+        self.chooser.start(Mode::Open, &dir[..n], b"");
+        Act::Redraw
+    }
+
+    fn chooser_done(&mut self, outcome: Outcome) -> Act {
+        if outcome == Outcome::Chosen {
+            let mut path = [0u8; 256];
+            let chosen = self.chooser.chosen();
+            path[..chosen.len()].copy_from_slice(chosen);
+            self.open_path(&path[..chosen.len()]);
+        }
+        Act::Redraw
+    }
+
     pub fn key(&mut self, key: Key) -> Act {
+        if self.chooser.active {
+            let outcome = self.chooser.key(key);
+            return self.chooser_done(outcome);
+        }
         match key {
+            Key::Open | Key::Char(b'o') | Key::Char(b'O') => self.choose(),
             Key::Char(b'f') | Key::Char(b'F') => self.zoom(true),
             Key::Char(b'1') => self.zoom(false),
             Key::Char(b'w') | Key::Char(b'W') => self.wallpaper_act(),
@@ -334,6 +371,13 @@ impl Viewer {
     }
 
     pub fn click(&mut self, c: Rect, x: u32, y: u32) -> Act {
+        if self.chooser.active {
+            let outcome = self.chooser.click(c, x, y);
+            return self.chooser_done(outcome);
+        }
+        if Self::button(c, 3).contains(x, y) {
+            return self.choose();
+        }
         if Self::button(c, 0).contains(x, y) {
             self.zoom(true)
         } else if Self::button(c, 1).contains(x, y) {
@@ -346,10 +390,17 @@ impl Viewer {
     }
 
     pub fn draw(&self, painter: &mut Painter<'_>, c: Rect, style: &Style) {
+        self.draw_body(painter, c, style);
+        if self.chooser.active {
+            self.chooser.draw(painter, c, style);
+        }
+    }
+
+    fn draw_body(&self, painter: &mut Painter<'_>, c: Rect, style: &Style) {
         let bar = Rect::new(c.x, c.y, c.w, BAR);
         painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
         painter.fill(Rect::new(c.x, c.y + BAR - 1, c.w, 1), LINE);
-        for (i, label) in [b"Fit".as_slice(), b"1:1", b"Set as Wallpaper"].iter().enumerate() {
+        for (i, label) in [b"Fit".as_slice(), b"1:1", b"Set as Wallpaper", b"Open"].iter().enumerate() {
             let on = (i == 0 && self.fit) || (i == 1 && !self.fit);
             let face = if on { style.select } else { FACE_TOP };
             let ink = if on { style.select_ink } else if i == 2 && !self.loaded() { mix(INK, FACE_TOP, 140) } else { INK };
@@ -457,6 +508,17 @@ mod tests {
         assert!(viewer.loaded(), "{}", viewer.message);
         assert_eq!(viewer.size(), (640, 480));
         assert_eq!(viewer.kind, Some(Kind::Jpeg));
+        // Ctrl+O opens the shared chooser on the picture's folder.
+        assert_eq!(viewer.key(Key::Open), Act::Redraw);
+        assert!(viewer.chooser.active);
+        assert_eq!(viewer.chooser.dir(), b"/Pictures");
+        viewer.key(Key::Char(b'o'));
+        assert_eq!(viewer.chooser.selected(), Some(&b"Orion Nebula.png"[..]));
+        assert_eq!(viewer.key(Key::Enter), Act::Redraw);
+        assert!(!viewer.chooser.active);
+        assert_eq!(viewer.path(), b"/Pictures/Orion Nebula.png");
+        assert!(viewer.loaded(), "{}", viewer.message);
+        assert_eq!(viewer.kind, Some(Kind::Png));
         viewer.open_path(b"/Pictures/High Tatras.png");
         assert!(viewer.loaded(), "{}", viewer.message);
         assert_eq!(viewer.size(), (800, 600));

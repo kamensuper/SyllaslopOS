@@ -10,6 +10,7 @@
 mod accessories;
 mod apps;
 mod browser;
+mod chooser;
 mod editor;
 mod files;
 mod media;
