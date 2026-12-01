@@ -3,7 +3,7 @@
 //! server repaints damaged rectangles back to front.
 use core::fmt;
 
-use super::apps::{Apps, Program, Reply};
+use super::apps::{Apps, Program, Reply, Win};
 use super::canvas::{self, Painter, Style, Surface};
 use super::decorator::{Decorator, Hit, MERIDIAN};
 use super::dock::{self, DockView, Item};
@@ -13,18 +13,27 @@ use crate::graphics::Rect;
 use crate::input::{Buttons, Key, Motion};
 use crate::time::DateTime;
 
-const WINDOWS: usize = Program::ALL.len();
+/// Windows open at once (several Terminals count separately).
+const WINDOWS: usize = 16;
 const DAMAGE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Window {
     pub program: Program,
+    /// Which of the program's windows this is (0 for the first).
+    pub inst: u8,
     /// The outer frame, decorations included, in screen pixels.
     pub frame: Rect,
     /// Minimised to its Dock button.
     pub hidden: bool,
     /// Where a zoomed window returns when zoomed again.
     pub restore: Option<Rect>,
+}
+
+impl Window {
+    pub fn win(&self) -> Win {
+        Win { program: self.program, inst: self.inst }
+    }
 }
 
 /// The open desktop context menu.
@@ -36,7 +45,7 @@ struct Context {
 
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    program: Program,
+    program: Win,
     /// For a move, the pointer's offset from the frame's top-left corner
     /// when the drag began; for a resize, its offset from the bottom-right.
     grab: (u32, u32),
@@ -138,11 +147,11 @@ pub struct Server {
     buttons: Buttons,
     drag: Option<Drag>,
     /// A text selection being dragged out in this program's window.
-    selecting: Option<Program>,
+    selecting: Option<Win>,
     /// The cursor blink phase last drawn (see `blink`).
     blink_on: bool,
     /// The title bar control under the pointer, drawn lit.
-    hot: Option<(Program, Hit)>,
+    hot: Option<(Win, Hit)>,
     /// The Dock task tile under the pointer (for its tooltip).
     dock_hover: Option<usize>,
     /// The pointer rests on the clock (for its tooltip).
@@ -167,6 +176,7 @@ impl Server {
             screen,
             stack: [Window {
                 program: Program::Terminal,
+                inst: 0,
                 frame: Rect::new(0, 0, 0, 0),
                 hidden: false,
                 restore: None,
@@ -215,6 +225,11 @@ impl Server {
 
     pub fn is_open(&self, program: Program) -> bool {
         self.index(program).is_some()
+    }
+
+    /// The focused window, with its instance.
+    pub fn focused_win(&self) -> Option<Win> {
+        self.windows().last().filter(|window| !window.hidden).map(Window::win)
     }
 
     pub fn menu(&self) -> Option<usize> {
@@ -309,12 +324,12 @@ impl Server {
                 }
             }
             (Key::CloseWindow, None) => {
-                if let Some(top) = self.focused() {
+                if let Some(top) = self.focused_win() {
                     self.close(top, &mut fx);
                 }
             }
             (key, None) => {
-                if let Some(top) = self.focused() {
+                if let Some(top) = self.focused_win() {
                     self.deliver(top, key, services, &mut fx);
                 }
             }
@@ -329,7 +344,7 @@ impl Server {
         if !self.is_open(Program::Terminal) {
             self.open_into(Program::Terminal, services, &mut fx);
         }
-        self.deliver(Program::Terminal, key, services, &mut fx);
+        self.deliver(Win::first(Program::Terminal), key, services, &mut fx);
         fx
     }
 
@@ -365,7 +380,7 @@ impl Server {
         }
         if let Some(program) = self.selecting {
             if motion.buttons.left {
-                if let Some(index) = self.index(program) {
+                if let Some(index) = self.index_win(program) {
                     let content = self.decorator.content(self.stack[index].frame);
                     if self.apps.select_to(program, content, x, y) {
                         self.damage_content(program);
@@ -392,18 +407,21 @@ impl Server {
     fn wheel(&mut self, x: u32, y: u32, notches: i32, services: &Services, fx: &mut Effects) {
         let window = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
         if let Some(window) = window {
-            let reply = self.apps.wheel(window.program, notches);
-            self.apply(window.program, reply, services, fx);
+            let reply = self.apps.wheel(window.win(), notches);
+            self.apply(window.win(), reply, services, fx);
         }
     }
 
     /// Blink the Terminal's cursor: call often with the time in ms.
     pub fn blink(&mut self, now_ms: u64) {
-        let on = self.apps.cursor_on(now_ms);
+        let Some(win) = self.focused_win().filter(|w| w.program == Program::Terminal) else {
+            return;
+        };
+        let on = self.apps.cursor_on(win.inst, now_ms);
         if on != self.blink_on {
             self.blink_on = on;
-            if self.focused() == Some(Program::Terminal) {
-                if let Some(rect) = self.apps.cursor_rect() {
+            {
+                if let Some(rect) = self.apps.cursor_rect(win.inst) {
                     self.damage.add(rect);
                 }
             }
@@ -496,13 +514,13 @@ impl Server {
             let mut inside = painter.clipped(content);
             if !inside.clip.is_empty() {
                 self.apps
-                    .draw(window.program, &mut inside, content, &style, self.clock);
+                    .draw(window.win(), &mut inside, content, &style, self.clock);
             }
             self.decorator.grip(&mut painter, window.frame, focused);
         }
         let view = DockView {
             menu: self.menu,
-            tasks: self.tasks(),
+            tasks: self.tasks().map(|t| t.map(|w| w.program)),
             focused: self.focused(),
             clock: self.clock,
             wallpaper: self.apps.wallpaper,
@@ -521,10 +539,15 @@ impl Server {
         }
     }
 
+    /// The first window of `program`.
     fn index(&self, program: Program) -> Option<usize> {
         self.windows()
             .iter()
             .position(|window| window.program == program)
+    }
+
+    fn index_win(&self, win: Win) -> Option<usize> {
+        self.windows().iter().position(|window| window.win() == win)
     }
 
     /// The frame of the visible top window.
@@ -540,8 +563,8 @@ impl Server {
         dock::work(self.screen)
     }
 
-    fn damage_content(&mut self, program: Program) {
-        if let Some(index) = self.index(program) {
+    fn damage_content(&mut self, program: impl Into<Win>) {
+        if let Some(index) = self.index_win(program.into()) {
             let content = self.decorator.content(self.stack[index].frame);
             self.damage.add(content);
         }
@@ -551,32 +574,57 @@ impl Server {
         self.damage.add(dock::bar(self.screen));
     }
 
+    /// Open `program`; if it is already open, raise its first window, or
+    /// with `new` (the launcher, icons, the desktop menu) open another
+    /// window when the program allows several.
     fn open_into(&mut self, program: Program, services: &Services, fx: &mut Effects) {
-        if self.is_open(program) {
-            self.raise(program, fx);
-            return;
+        self.open_window(program, false, services, fx)
+    }
+
+    fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
+        if let Some(index) = self.index(program) {
+            if !(new && program.multi()) {
+                let win = self.stack[index].win();
+                self.raise(win, fx);
+                return;
+            }
         }
         if self.depth == WINDOWS {
+            return;
+        }
+        // The lowest free instance number for this program.
+        let Some(inst) = (0..super::apps::TERMINALS as u8)
+            .find(|&i| self.index_win(Win { program, inst: i }).is_none())
+        else {
+            return;
+        };
+        if inst > 0 && !program.multi() {
             return;
         }
         let area = self.work_area();
         let (w, h) = program.size();
         let (w, h) = (w.min(area.w), h.min(area.h));
         let (x, y) = program.place(area, w, h);
+        // Later windows of the same program cascade down and right.
+        let step = 28 * u32::from(inst);
+        let x = (x + step).min(area.right().saturating_sub(w));
+        let y = (y + step).min(area.bottom().saturating_sub(h));
         let frame = Rect::new(x, y, w, h);
+        let win = Win { program, inst };
         // The previous top window loses its focused title colours.
         if let Some(previous) = self.top_frame() {
             self.damage.add(shadowed(previous));
         }
         self.stack[self.depth] = Window {
             program,
+            inst,
             frame,
             hidden: false,
             restore: None,
         };
         self.depth += 1;
-        self.apps.opened(program, services);
-        self.apps.resized(program, self.decorator.content(frame));
+        self.apps.opened(win, services);
+        self.apps.resized(win, self.decorator.content(frame));
         self.damage.add(shadowed(frame));
         self.damage_dock();
         fx.notice = Some(Notice::Opened(program));
@@ -584,8 +632,9 @@ impl Server {
 
     /// Bring `program` to the top, restoring it if it was minimised. Only a
     /// real change of focus is reported.
-    fn raise(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn raise(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let top = self.depth - 1;
@@ -602,13 +651,14 @@ impl Server {
             self.damage.add(shadowed(previous));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Focused(program));
+        fx.notice = Some(Notice::Focused(program.program));
     }
 
     /// Hide `program` to its Dock button; it moves to the bottom of the
     /// stack and the next window takes focus.
-    fn minimize(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn minimize(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let mut window = self.stack[index];
@@ -626,13 +676,14 @@ impl Server {
             self.damage.add(shadowed(top));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Hidden(program));
+        fx.notice = Some(Notice::Hidden(program.program));
     }
 
     /// Fill the work area with `program`'s window, or return it to the
     /// frame it had before.
-    fn zoom(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn zoom(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let area = self.work_area();
@@ -649,14 +700,15 @@ impl Server {
         self.damage.add(shadowed(old));
         self.damage.add(shadowed(new));
         self.apps.resized(program, self.decorator.content(new));
-        fx.notice = Some(Notice::Zoomed(program));
+        fx.notice = Some(Notice::Zoomed(program.program));
     }
 
-    fn close(&mut self, program: Program, fx: &mut Effects) {
+    fn close(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
         if program == Program::Media {
             self.apps.media.stop();
         }
-        let Some(index) = self.index(program) else {
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let frame = self.stack[index].frame;
@@ -671,7 +723,7 @@ impl Server {
             self.damage.add(shadowed(top));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Closed(program));
+        fx.notice = Some(Notice::Closed(program.program));
     }
 
     fn set_menu(&mut self, menu: Option<usize>, fx: &mut Effects) {
@@ -687,18 +739,18 @@ impl Server {
     fn activate(&mut self, index: usize, services: &Services, fx: &mut Effects) {
         self.set_menu(None, fx);
         match dock::MENU[index] {
-            Item::Launch(program) => self.open_into(program, services, fx),
+            Item::Launch(program) => self.open_window(program, true, services, fx),
             Item::Reboot => fx.reboot = true,
             Item::Halt => fx.halt = true,
         }
     }
 
-    fn deliver(&mut self, program: Program, key: Key, services: &Services, fx: &mut Effects) {
+    fn deliver(&mut self, program: Win, key: Key, services: &Services, fx: &mut Effects) {
         let reply = self.apps.key(program, key, services);
         self.apply(program, reply, services, fx);
     }
 
-    fn apply(&mut self, program: Program, reply: Reply, services: &Services, fx: &mut Effects) {
+    fn apply(&mut self, program: Win, reply: Reply, services: &Services, fx: &mut Effects) {
         match reply {
             Reply::Ignored => {}
             Reply::Redraw => self.damage_content(program),
@@ -707,9 +759,12 @@ impl Server {
                     Change::None => {}
                     // Theme and zoom restyle the whole desktop.
                     Change::Full => self.invalidate(),
-                    _ => self.damage_content(Program::Terminal),
+                    _ => self.damage_content(program),
                 }
-                fx.terminal = Some(change);
+                // Serial mirrors the first Terminal only.
+                if program.inst == 0 {
+                    fx.terminal = Some(change);
+                }
             }
             Reply::Restyle => self.invalidate(),
             Reply::Close => self.close(program, fx),
@@ -724,7 +779,7 @@ impl Server {
     }
 
     fn drag_to(&mut self, drag: Drag) {
-        let Some(index) = self.index(drag.program) else {
+        let Some(index) = self.index_win(drag.program) else {
             self.drag = None;
             return;
         };
@@ -822,7 +877,7 @@ impl Server {
                 .rev()
                 .find(|window| !window.hidden && window.frame.contains(x, y))
                 .and_then(|window| match self.decorator.hit(window.frame, x, y) {
-                    hit @ (Hit::Close | Hit::Zoom | Hit::Minimize) => Some((window.program, hit)),
+                    hit @ (Hit::Close | Hit::Zoom | Hit::Minimize) => Some((window.win(), hit)),
                     _ => None,
                 })
         };
@@ -830,7 +885,7 @@ impl Server {
             return;
         }
         for (program, _) in [self.hot, hot].into_iter().flatten() {
-            if let Some(index) = self.index(program) {
+            if let Some(index) = self.index_win(program) {
                 let frame = self.stack[index].frame;
                 let top = self.decorator.content(frame).y.saturating_sub(frame.y);
                 self.damage.add(Rect::new(frame.x, frame.y, frame.w, top));
@@ -954,7 +1009,7 @@ impl Server {
             } else if let Some(program) = self.task_at(x, y) {
                 // A task button raises its window, or hides it if it is
                 // already in front.
-                if self.focused() == Some(program) {
+                if self.focused_win() == Some(program) {
                     self.minimize(program, fx);
                 } else {
                     self.raise(program, fx);
@@ -980,25 +1035,25 @@ impl Server {
             Hit::Minimize => self.minimize(window.program, fx),
             Hit::Title => {
                 self.drag = Some(Drag {
-                    program: window.program,
+                    program: window.win(),
                     grab: (x - window.frame.x, y - window.frame.y),
                     resize: false,
                 });
             }
             Hit::Resize => {
                 self.drag = Some(Drag {
-                    program: window.program,
+                    program: window.win(),
                     grab: (window.frame.right() - x, window.frame.bottom() - y),
                     resize: true,
                 });
             }
             Hit::Content => {
                 let content = self.decorator.content(window.frame);
-                if self.apps.select_start(window.program, content, x, y) {
-                    self.selecting = Some(window.program);
+                if self.apps.select_start(window.win(), content, x, y) {
+                    self.selecting = Some(window.win());
                 }
-                let reply = self.apps.click(window.program, content, x, y, services);
-                self.apply(window.program, reply, services, fx);
+                let reply = self.apps.click(window.win(), content, x, y, services);
+                self.apply(window.win(), reply, services, fx);
             }
             Hit::Border | Hit::Outside => {}
         }
@@ -1010,7 +1065,7 @@ impl Server {
         let hit = if super::prefs::get().icons { icons::hit(self.screen, x, y) } else { None };
         match hit {
             Some(index) if self.selected_icon == Some(index) => {
-                self.open_into(icons::DESKTOP[index], services, fx);
+                self.open_window(icons::DESKTOP[index], true, services, fx);
             }
             hit => self.select_icon(hit),
         }
@@ -1027,19 +1082,24 @@ impl Server {
     }
 
     /// Open programs in Dock order, which is launcher order, not focus.
-    fn tasks(&self) -> [Option<Program>; WINDOWS] {
+    /// Open windows in Dock order: launcher order, then each program's
+    /// windows by number.
+    fn tasks(&self) -> [Option<Win>; WINDOWS] {
         let mut tasks = [None; WINDOWS];
-        for (slot, program) in Program::ALL
-            .into_iter()
-            .filter(|&program| self.is_open(program))
-            .enumerate()
-        {
-            tasks[slot] = Some(program);
+        let mut slot = 0;
+        for program in Program::ALL {
+            for inst in 0..super::apps::TERMINALS as u8 {
+                let win = Win { program, inst };
+                if slot < WINDOWS && self.index_win(win).is_some() {
+                    tasks[slot] = Some(win);
+                    slot += 1;
+                }
+            }
         }
         tasks
     }
 
-    fn task_at(&self, x: u32, y: u32) -> Option<Program> {
+    fn task_at(&self, x: u32, y: u32) -> Option<Win> {
         let tasks = self.tasks();
         let count = tasks.iter().flatten().count();
         tasks

@@ -124,6 +124,11 @@ impl Tap {
         self.len
     }
 
+    /// Empty the ring, keeping its memory.
+    pub fn reset(&mut self) {
+        self.clear();
+    }
+
     /// Add a line that is already in the short log.
     pub fn seed(&mut self, line: Line) {
         self.push(line);

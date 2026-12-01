@@ -34,6 +34,42 @@ pub enum Program {
     Viewer,
 }
 
+/// One window: a program and which of its windows (0 for the first).
+/// Programs that allow several windows are listed by `Program::multi`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Win {
+    pub program: Program,
+    pub inst: u8,
+}
+
+impl Win {
+    pub const fn first(program: Program) -> Self {
+        Self { program, inst: 0 }
+    }
+}
+
+impl From<Program> for Win {
+    fn from(program: Program) -> Self {
+        Self::first(program)
+    }
+}
+
+impl core::ops::Deref for Win {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        &self.program
+    }
+}
+
+impl PartialEq<Program> for Win {
+    fn eq(&self, other: &Program) -> bool {
+        self.program == *other
+    }
+}
+
+/// Terminal windows open at once (each has its own shell).
+pub const TERMINALS: usize = 6;
+
 /// The preference value for "the Image Viewer's picture".
 pub const PICTURE: u8 = 6;
 
@@ -52,6 +88,11 @@ impl Program {
         Self::Media,
         Self::Viewer,
     ];
+
+    /// Whether the program can have several windows open.
+    pub fn multi(self) -> bool {
+        matches!(self, Self::Terminal)
+    }
 
     pub fn title(self) -> &'static str {
         match self {
@@ -181,12 +222,14 @@ pub struct Apps {
     pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
-    /// The Terminal's mouse selection (anchor, end).
-    sel: Option<(Pos, Pos)>,
-    /// When a key last reached the Terminal: the cursor stays on while typing.
-    last_key_ms: u64,
-    /// Where the Terminal's cursor was last drawn, for blinking.
-    cursor_at: core::cell::Cell<Option<Rect>>,
+    /// Terminal windows after the first: each its own console, in the arena.
+    more: [Option<&'static mut Console>; TERMINALS],
+    /// Each Terminal's mouse selection (anchor, end).
+    sel: [Option<(Pos, Pos)>; TERMINALS],
+    /// When a key last reached each Terminal: the cursor stays on while typing.
+    last_key_ms: [u64; TERMINALS],
+    /// Where each Terminal's cursor was last drawn, for blinking.
+    cursor_at: [core::cell::Cell<Option<Rect>>; TERMINALS],
 }
 
 impl Apps {
@@ -207,9 +250,10 @@ impl Apps {
             editor: Editor::new(),
             media: Media::new(),
             appearance_page: 0,
-            sel: None,
-            last_key_ms: 0,
-            cursor_at: core::cell::Cell::new(None),
+            more: [const { None }; TERMINALS],
+            sel: [None; TERMINALS],
+            last_key_ms: [0; TERMINALS],
+            cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
         }
     }
 
@@ -219,45 +263,113 @@ impl Apps {
 
     /// Give the Terminal its long scrollback (once), starting with what
     /// its short log already holds.
-    fn scrollback(&mut self) {
-        if self.terminal.tap.is_some() || self.terminal.view != View::Activity {
+    fn scrollback(&mut self, inst: u8) {
+        let Some(console) = self.console(inst) else {
+            return;
+        };
+        if console.tap.is_some() || console.view != View::Activity {
             return;
         }
         let Some(lines) = crate::arena::ram().slice::<Line>(SCROLLBACK) else {
             return;
         };
         let mut tap = Tap::new(lines);
-        for i in 0..self.terminal.rows() {
-            if let Some(line) = self.terminal.row(i) {
+        for i in 0..console.rows() {
+            if let Some(line) = console.row(i) {
                 tap.seed(*line);
             }
         }
-        self.terminal.tap = Some(tap);
+        console.tap = Some(tap);
+    }
+
+    /// The console of Terminal window `inst`.
+    pub fn console(&mut self, inst: u8) -> Option<&mut Console> {
+        match inst {
+            0 => Some(&mut self.terminal),
+            i => self.more.get_mut(usize::from(i))?.as_deref_mut(),
+        }
+    }
+
+    fn console_ref(&self, inst: u8) -> Option<&Console> {
+        match inst {
+            0 => Some(&self.terminal),
+            i => self.more.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    /// Get Terminal window `inst` ready: a fresh shell in "/" (its
+    /// scrollback memory is kept from an earlier window in the same slot).
+    fn new_terminal(&mut self, inst: u8) {
+        let i = usize::from(inst);
+        if inst == 0 || i >= TERMINALS {
+            return;
+        }
+        match self.more[i].as_deref_mut() {
+            Some(console) => {
+                let tap = console.tap.take();
+                *console = Console::new();
+                console.tap = tap.map(|mut t| {
+                    t.reset();
+                    t
+                });
+            }
+            None => {
+                let words = core::mem::size_of::<Console>().div_ceil(8);
+                const _: () = assert!(core::mem::align_of::<Console>() <= 8);
+                if let Some(memory) = crate::arena::ram().slice::<u64>(words) {
+                    let at = memory.as_mut_ptr().cast::<Console>();
+                    // SAFETY: fresh, aligned arena memory of the right size,
+                    // owned by this slot for good.
+                    unsafe {
+                        at.write(Console::new());
+                        self.more[i] = Some(&mut *at);
+                    }
+                }
+            }
+        }
+        if let Some(console) = self.more[i].as_deref_mut() {
+            console.theme = self.terminal.theme;
+            console.zoom = self.terminal.zoom;
+        }
+        self.sel[i] = None;
     }
 
     /// A mouse press in a window's content: the Terminal starts a selection.
-    pub fn select_start(&mut self, program: Program, content: Rect, x: u32, y: u32) -> bool {
-        if program != Program::Terminal || self.terminal.view != View::Activity {
+    pub fn select_start(&mut self, win: Win, content: Rect, x: u32, y: u32) -> bool {
+        let style = self.style();
+        let i = usize::from(win.inst);
+        if win.program != Program::Terminal || i >= TERMINALS {
             return false;
         }
-        let had = self.sel.is_some();
-        let l = layout(&self.terminal, content, &self.style());
-        self.sel = hit(&l, x, y).map(|p| (p, p));
-        self.sel.is_some() || had
+        let Some(console) = self.console_ref(win.inst) else {
+            return false;
+        };
+        if console.view != View::Activity {
+            return false;
+        }
+        let l = layout(console, content, &style);
+        let had = self.sel[i].is_some();
+        self.sel[i] = hit(&l, x, y).map(|p| (p, p));
+        self.sel[i].is_some() || had
     }
 
     /// The pointer moved with the button down; returns whether to repaint.
-    pub fn select_to(&mut self, program: Program, content: Rect, x: u32, y: u32) -> bool {
-        let Some((anchor, end)) = self.sel else {
-            return false;
-        };
-        if program != Program::Terminal {
+    pub fn select_to(&mut self, win: Win, content: Rect, x: u32, y: u32) -> bool {
+        let style = self.style();
+        let i = usize::from(win.inst);
+        if win.program != Program::Terminal || i >= TERMINALS {
             return false;
         }
-        let l = layout(&self.terminal, content, &self.style());
+        let Some((anchor, end)) = self.sel[i] else {
+            return false;
+        };
+        let Some(console) = self.console_ref(win.inst) else {
+            return false;
+        };
+        let l = layout(console, content, &style);
         match hit(&l, x, y) {
             Some(p) if p != end => {
-                self.sel = Some((anchor, p));
+                self.sel[i] = Some((anchor, p));
                 true
             }
             _ => false,
@@ -265,29 +377,38 @@ impl Apps {
     }
 
     /// Wheel notches over a window: the Terminal scrolls three lines each.
-    pub fn wheel(&mut self, program: Program, notches: i32) -> Reply {
-        if program != Program::Terminal || self.terminal.view != View::Activity {
+    pub fn wheel(&mut self, win: Win, notches: i32) -> Reply {
+        if win.program != Program::Terminal {
             return Reply::Ignored;
         }
-        let rows = self.terminal.rows() as i64;
-        let to = (self.terminal.scroll as i64 - 3 * i64::from(notches)).clamp(0, rows);
-        self.terminal.scroll = to as usize;
+        let Some(console) = self.console(win.inst) else {
+            return Reply::Ignored;
+        };
+        if console.view != View::Activity {
+            return Reply::Ignored;
+        }
+        let rows = console.rows() as i64;
+        let to = (console.scroll as i64 - 3 * i64::from(notches)).clamp(0, rows);
+        console.scroll = to as usize;
         Reply::Redraw
     }
 
     /// Whether the Terminal's cursor shows at `now_ms`: always while
     /// typing, then blinking about once a second.
-    pub fn cursor_on(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_key_ms) < 600 || (now_ms / 530) % 2 == 0
+    pub fn cursor_on(&self, inst: u8, now_ms: u64) -> bool {
+        let last = self.last_key_ms.get(usize::from(inst)).copied().unwrap_or(0);
+        now_ms.saturating_sub(last) < 600 || (now_ms / 530) % 2 == 0
     }
 
-    pub fn cursor_rect(&self) -> Option<Rect> {
-        self.cursor_at.get()
+    pub fn cursor_rect(&self, inst: u8) -> Option<Rect> {
+        self.cursor_at.get(usize::from(inst))?.get()
     }
 
-    pub fn opened(&mut self, program: Program, services: &Services) {
+    pub fn opened(&mut self, win: Win, services: &Services) {
+        let program = win.program;
         if program == Program::Terminal {
-            self.scrollback();
+            self.new_terminal(win.inst);
+            self.scrollback(win.inst);
         }
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
@@ -351,8 +472,8 @@ impl Apps {
     }
 
     /// The window of `program` now has `content` to draw in.
-    pub fn resized(&mut self, program: Program, content: Rect) {
-        match program {
+    pub fn resized(&mut self, win: Win, content: Rect) {
+        match win.program {
             Program::Browser => self.browser.resized(content),
             Program::Files => self.files.resized(content),
             Program::Editor => self.editor.resized(content),
@@ -360,24 +481,34 @@ impl Apps {
         }
     }
 
-    pub fn key(&mut self, program: Program, key: Key, services: &Services) -> Reply {
+    pub fn key(&mut self, win: Win, key: Key, services: &Services) -> Reply {
+        let program = win.program;
         match program {
             Program::Terminal => {
-                self.scrollback();
-                self.last_key_ms = crate::timer::now_ms().unwrap_or(0);
+                let i = usize::from(win.inst);
+                if i >= TERMINALS {
+                    return Reply::Ignored;
+                }
+                self.scrollback(win.inst);
+                self.last_key_ms[i] = crate::timer::now_ms().unwrap_or(0);
+                let style = self.style();
+                let sel = ordered(self.sel[i].take());
+                let Some(console) = self.console(win.inst) else {
+                    return Reply::Ignored;
+                };
                 // Ctrl+C copies a selection; without one it interrupts.
-                if let Some(sel) = ordered(self.sel.take()) {
+                if let Some(sel) = sel {
                     if key == Key::Copy {
                         let mut buf = [0u8; 4096];
-                        let n = selected_text(&self.terminal, &self.style(), sel, &mut buf);
+                        let n = selected_text(console, &style, sel, &mut buf);
                         crate::clipboard::set(&buf[..n]);
                         return Reply::Redraw;
                     }
-                    let change = self.terminal.event(key, services);
+                    let change = console.event(key, services);
                     // The highlight must go even if nothing else changed.
                     return Reply::Console(if change == console::Change::None { console::Change::Report } else { change });
                 }
-                Reply::Console(self.terminal.event(key, services))
+                Reply::Console(console.event(key, services))
             }
             Program::Monitor => {
                 let count = TABS.len();
@@ -418,12 +549,13 @@ impl Apps {
 
     pub fn click(
         &mut self,
-        program: Program,
+        win: Win,
         content: Rect,
         x: u32,
         y: u32,
         services: &Services,
     ) -> Reply {
+        let program = win.program;
         match program {
             Program::Monitor => match (0..TABS.len()).find(|&tab| tab_rect(content, tab).contains(x, y)) {
                 Some(tab) => {
@@ -516,18 +648,27 @@ impl Apps {
 
     pub fn draw(
         &self,
-        program: Program,
+        win: Win,
         painter: &mut Painter<'_>,
         content: Rect,
         style: &Style,
         clock: Option<DateTime>,
     ) {
+        let program = win.program;
         match program {
-            Program::Terminal if self.terminal.view == View::Activity => {
-                let on = crate::timer::now_ms().map_or(true, |t| self.cursor_on(t));
-                shell_view(painter, content, &self.terminal, style, self.sel, on, &self.cursor_at)
+            Program::Terminal => {
+                let i = usize::from(win.inst).min(TERMINALS - 1);
+                let Some(console) = self.console_ref(win.inst) else {
+                    painter.fill(content, TERM_BG);
+                    return;
+                };
+                if console.view == View::Activity {
+                    let on = crate::timer::now_ms().map_or(true, |t| self.cursor_on(win.inst, t));
+                    shell_view(painter, content, console, style, self.sel[i], on, &self.cursor_at[i])
+                } else {
+                    terminal(painter, content, console, style)
+                }
             }
-            Program::Terminal => terminal(painter, content, &self.terminal, style),
             Program::Monitor => monitor(painter, content, &self.monitor, style),
             Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
             Program::Clock => accessories::clock(painter, content, clock),
@@ -1222,21 +1363,21 @@ mod tests {
         // The row holding "line 39" is just above the prompt.
         let k = (0..l.n).find(|&k| l.rows[k].0 == 39).unwrap();
         let y = l.inner.y + k as u32 * l.line_h + 2;
-        assert!(apps.select_start(Program::Terminal, content, l.inner.x + 1, y));
-        assert!(apps.select_to(Program::Terminal, content, l.inner.x + 6 * l.cell + 1, y));
-        assert_eq!(apps.key(Program::Terminal, Key::Copy, &services), Reply::Redraw);
+        assert!(apps.select_start(Program::Terminal.into(), content, l.inner.x + 1, y));
+        assert!(apps.select_to(Program::Terminal.into(), content, l.inner.x + 6 * l.cell + 1, y));
+        assert_eq!(apps.key(Program::Terminal.into(), Key::Copy, &services), Reply::Redraw);
         let mut clip = [0u8; 32];
         let n = crate::clipboard::get(&mut clip);
         assert_eq!(&clip[..n], b"line 39");
         // Across lines: newline-joined.
-        assert!(apps.select_start(Program::Terminal, content, l.inner.x + 1, y - l.line_h));
-        assert!(apps.select_to(Program::Terminal, content, l.inner.x + 3 * l.cell + 1, y));
-        apps.key(Program::Terminal, Key::Copy, &services);
+        assert!(apps.select_start(Program::Terminal.into(), content, l.inner.x + 1, y - l.line_h));
+        assert!(apps.select_to(Program::Terminal.into(), content, l.inner.x + 3 * l.cell + 1, y));
+        apps.key(Program::Terminal.into(), Key::Copy, &services);
         let n = crate::clipboard::get(&mut clip);
         assert_eq!(&clip[..n], b"line 38\nline");
-        assert_eq!(apps.wheel(Program::Terminal, -2), Reply::Redraw);
+        assert_eq!(apps.wheel(Program::Terminal.into(), -2), Reply::Redraw);
         assert_eq!(apps.terminal.scroll, 6);
-        apps.wheel(Program::Terminal, 5);
+        apps.wheel(Program::Terminal.into(), 5);
         assert_eq!(apps.terminal.scroll, 0);
     }
 
@@ -1266,20 +1407,20 @@ mod tests {
     fn monitor_tabs_reuse_the_console_commands() {
         let services = Services::default();
         let mut apps = Apps::new();
-        apps.opened(Program::Monitor, &services);
+        apps.opened(Program::Monitor.into(), &services);
         assert_eq!(apps.monitor.console.view, View::System);
-        let reply = apps.key(Program::Monitor, Key::Right, &services);
+        let reply = apps.key(Program::Monitor.into(), Key::Right, &services);
         assert_eq!(reply, Reply::Redraw);
         assert_eq!(apps.monitor.console.view, View::Cpu);
         let content = Rect::new(0, 0, 480, 330);
         let memory = tab_rect(content, 2);
-        let reply = apps.click(Program::Monitor, content, memory.x + 1, memory.y + 1, &services);
+        let reply = apps.click(Program::Monitor.into(), content, memory.x + 1, memory.y + 1, &services);
         assert_eq!(reply, Reply::Redraw);
         assert_eq!(apps.monitor.tab, 2);
         // Without a boot memory map the command explains what is missing.
         assert!(apps.monitor.console.row(0).unwrap().text().contains("unavailable"));
-        assert_eq!(apps.key(Program::About, Key::Enter, &services), Reply::Close);
-        assert_eq!(apps.key(Program::Clock, Key::Enter, &services), Reply::Ignored);
+        assert_eq!(apps.key(Program::About.into(), Key::Enter, &services), Reply::Close);
+        assert_eq!(apps.key(Program::Clock.into(), Key::Enter, &services), Reply::Ignored);
     }
 
     #[test]
@@ -1313,13 +1454,13 @@ mod tests {
         let mut apps = Apps::new();
         let content = Rect::new(10, 40, 372, 286);
         let amber = accessories::scheme_row(accessories::appearance_body(content), 1);
-        let reply = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
+        let reply = apps.click(Program::Appearance.into(), content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(reply, Reply::Console(console::Change::Full));
         assert_eq!(apps.terminal.theme, SCHEMES[1]);
-        let again = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
+        let again = apps.click(Program::Appearance.into(), content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(again, Reply::Ignored);
         let teal = accessories::wallpaper_row(accessories::appearance_body(content), 2);
-        let reply = apps.click(Program::Appearance, content, teal.x + 5, teal.y + 5, &services);
+        let reply = apps.click(Program::Appearance.into(), content, teal.x + 5, teal.y + 5, &services);
         assert_eq!(reply, Reply::Restyle);
         assert_eq!(apps.wallpaper, Wallpaper::Teal);
     }

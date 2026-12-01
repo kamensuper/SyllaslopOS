@@ -61,7 +61,8 @@ pub const MENU: [Item; 10] = [
 /// What the Dock shows. The appserver builds one per paint.
 pub struct DockView {
     pub menu: Option<usize>,
-    pub tasks: [Option<Program>; Program::ALL.len()],
+    /// Open windows in Dock order (a program can appear more than once).
+    pub tasks: [Option<Program>; 16],
     pub focused: Option<Program>,
     pub clock: Option<DateTime>,
     /// What shows through the glass.
