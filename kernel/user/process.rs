@@ -308,7 +308,12 @@ pub fn ap_run(cpu: usize) -> ! {
             }
             give_back(slot);
         }
-        if !ran {
+        // A call waiting for CPU 0 comes back in microseconds: spin for
+        // it rather than sleep until the next 4 ms tick.
+        let waiting = procs().iter().any(|p| p.state == State::Syscall);
+        if !ran && waiting {
+            core::hint::spin_loop();
+        } else if !ran {
             // SAFETY: the timer interrupt wakes the CPU every 4 ms.
             unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
         }
@@ -1484,8 +1489,18 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
             (Some(a), Some(b)) => b - a,
             _ => budget_ms,
         };
-        if !ran || spent >= budget_ms || turn > 64 {
+        // While programs run on the APs, keep serving their calls for the
+        // rest of the budget instead of leaving them to the next frame.
+        let on_aps = smp_on()
+            && OWNER.iter().any(|o| {
+                let v = o.load(Ordering::Relaxed);
+                v != FREE_OWNER && v != BSP_OWNER
+            });
+        if spent >= budget_ms || (!on_aps && (!ran || turn > 64)) {
             return;
+        }
+        if !ran {
+            core::hint::spin_loop();
         }
     }
 }

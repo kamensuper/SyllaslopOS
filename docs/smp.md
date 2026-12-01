@@ -70,8 +70,12 @@ Checked: QEMU -smp 2 with two `spin` programs (both finish, the AP
 timer preempts them, 7400 calls served); the full desktop check passes on
 1 and 2 CPUs.
 
-Costs: every system call waits for the BSP's next pump pass, so programs
-that make many calls are slower on an AP than on the BSP.
+Costs (QEMU TCG, /bin/bench, cycles per call): getpid ~600 on CPU 0 and
+~650-850 on an AP (served there); a call forwarded to CPU 0 ~8.3 million
+at first, ~2.7-3.3 million now. Two changes: an AP spins instead of
+sleeping until its next 4 ms tick while a call it handed over is pending,
+and CPU 0's pump keeps serving for the rest of its 8 ms budget while
+programs run on APs. The rest is CPU 0's desktop work between pump passes.
 
 ## Next stage
 
