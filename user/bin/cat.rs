@@ -1,4 +1,4 @@
-//! cat as a real program: print files.
+//! cat as a real program: print files, or copy stdin with none.
 #![no_std]
 #![no_main]
 
@@ -7,12 +7,17 @@
 mod syl;
 
 fn main(args: syl::Args) -> i32 {
-    if args.len() < 2 {
-        eprintln!("usage: cat file ...");
-        return 2;
-    }
     let mut status = 0;
     let mut buf = [0u8; 4096];
+    if args.len() < 2 {
+        loop {
+            let n = syl::read(0, &mut buf);
+            if n <= 0 {
+                return 0;
+            }
+            syl::write_all(1, &buf[..n as usize]);
+        }
+    }
     for name in args.iter().skip(1) {
         let fd = syl::open(name);
         if fd < 0 {

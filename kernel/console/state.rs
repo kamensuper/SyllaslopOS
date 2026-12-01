@@ -650,8 +650,15 @@ impl Console {
     /// Ctrl+C stops it, Ctrl+D ends its input; other keys edit the line.
     pub fn foreground_key(&mut self, pid: u32, key: Key) -> Change {
         match key {
+            Key::Copy if crate::user::interrupt(pid) => {
+                // Its children stopped; the program itself (a shell) goes on.
+                self.prompt = Edit::EMPTY;
+                if self.out_len > 0 {
+                    self.program_output(b"\n");
+                }
+                self.log(Tone::Text, format_args!("^C"));
+            }
             Key::Copy => {
-                crate::user::kill(pid);
                 self.prompt = Edit::EMPTY;
                 if self.out_len > 0 {
                     self.program_output(b"\n");

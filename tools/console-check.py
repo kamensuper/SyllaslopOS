@@ -434,6 +434,8 @@ def programs(guest):
     time.sleep(2.0)
     # The child's line follows sh's "$ " prompt (no newline) on one line.
     run(b"echo from sh", b"$ from sh\r\n")
+    # sh joins its children with a kernel pipe.
+    run(b"echo ci pipe | upper", b"$ CI PIPE\r\n")
     run(b"exit", b"exit\r\n")
     run(b"echo after sh", b"\r\nafter sh\r\n")
 

@@ -66,9 +66,10 @@ kernel reads or writes through it.
 | 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
 | 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
 | 1003 | win_close(win) | close the window |
-| 1004 | spawn(path, argv, argc) | start a child program; returns its pid |
+| 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: pipe id + 1 for its fd 0 (low byte) and fd 1 (next byte), 0 for the Terminal |
 | 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
 | 1006 | kill(pid) | stop a child of this program |
+| 1007 | pipe(0) / pipe(1, id) | a new pipe (its id) whose ends stay with the caller until spawn hands them over / drop the ends still held |
 
 ## Files
 
@@ -126,10 +127,24 @@ program), with stdout and stderr on the Terminal. Its end goes to the
 parent's `wait`, not to the Terminal; a fault message is still printed.
 If the parent ends first, the child is reported like any job. `/bin/sh`
 is a tiny shell built on spawn/wait: `name args...` runs /bin/name (or a
-path), `cd DIR`, `exit [N]`.
+path), `a | b | c` (up to 4) joins children with pipes, `cd DIR`,
+`exit [N]`.
 
-Not yet: pipes or redirection between a program's children, passing a
-child stdin, environment variables.
+Pipes for children: pipe(0) makes a kernel pipe (the same 4 KiB rings as
+Terminal pipelines, 8 in all) and gives the caller both ends; spawn's io
+argument (in r10) moves an end to the child as its fd 0 or fd 1. An end
+closes when its holder ends or with pipe(1, id), so a reader sees end of
+input once every writer is gone.
+
+Terminal input: typed lines and Ctrl+D go to whoever reads the Terminal
+for the foreground program: its newest running child with no pipe on
+fd 0, and so on down (in `a | b`, that is `a`). The shell is parked in
+wait meanwhile, so it never competes for the line. Ctrl+C with children
+running stops them (and their children) and gives the parent exit code
+130 for each; the parent keeps running. Without children, Ctrl+C stops
+the program, its pipeline and anything it started; so does `kill PID`.
+
+Not yet: redirection (`<`, `>`) in sh, environment variables, Ctrl+Z.
 
 ## Control flow
 

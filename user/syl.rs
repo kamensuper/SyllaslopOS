@@ -48,6 +48,7 @@ pub mod nr {
     pub const SPAWN: u64 = 1004;
     pub const WAIT: u64 = 1005;
     pub const KILL: u64 = 1006;
+    pub const PIPE: u64 = 1007;
 }
 
 #[inline(always)]
@@ -57,6 +58,18 @@ pub fn syscall(n: u64, a: u64, b: u64, c: u64) -> i64 {
     unsafe {
         asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a, in("rsi") b, in("rdx") c,
              lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    r
+}
+
+/// A call with a fourth argument (in r10, as on Linux).
+#[inline(always)]
+pub fn syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let r: i64;
+    // SAFETY: as `syscall`.
+    unsafe {
+        asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a, in("rsi") b, in("rdx") c,
+             in("r10") d, lateout("rcx") _, lateout("r11") _, options(nostack));
     }
     r
 }
@@ -164,6 +177,23 @@ pub fn fill(px: &mut [u32], w: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32
 /// Start `path` with `args` (args[0] is its name) as a child; its pid or
 /// a negative error. It runs alongside; `wait` collects its exit code.
 pub fn spawn(path: &[u8], args: &[&[u8]]) -> i64 {
+    spawn_io(path, args, -1, -1)
+}
+
+/// A new pipe (its id, or a negative error). Both ends stay with this
+/// program until `spawn_io` hands them to children; `drop_pipe` closes
+/// whatever is left.
+pub fn pipe() -> i64 {
+    syscall(nr::PIPE, 0, 0, 0)
+}
+
+pub fn drop_pipe(id: i64) -> i64 {
+    syscall(nr::PIPE, 1, id as u64, 0)
+}
+
+/// `spawn`, with pipe `stdin` as the child's fd 0 and pipe `stdout` as
+/// its fd 1 (-1: the Terminal, as for this program).
+pub fn spawn_io(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64) -> i64 {
     const MOST: usize = 12;
     if args.is_empty() || args.len() > MOST {
         return -22;
@@ -175,7 +205,8 @@ pub fn spawn(path: &[u8], args: &[&[u8]]) -> i64 {
         store[i][..n].copy_from_slice(&a[..n]);
         ptrs[i] = store[i].as_ptr() as u64;
     }
-    with_c_path(path, |p| syscall(nr::SPAWN, p, ptrs.as_ptr() as u64, args.len() as u64), -36)
+    let io = (if stdin >= 0 { stdin as u64 + 1 } else { 0 }) | (if stdout >= 0 { stdout as u64 + 1 } else { 0 }) << 8;
+    with_c_path(path, |p| syscall4(nr::SPAWN, p, ptrs.as_ptr() as u64, args.len() as u64, io), -36)
 }
 
 /// Wait for child `pid` to end: Ok(exit code; -1 if it faulted) or the

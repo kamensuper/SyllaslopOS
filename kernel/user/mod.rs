@@ -12,7 +12,7 @@ pub mod window;
 mod process;
 
 #[cfg(target_os = "none")]
-pub use process::{ap_run, eof, fault, hz, input, is_async, kill, kill_owned, list, pump, run, set_async, spawn, spawn_pipeline};
+pub use process::{ap_run, eof, fault, hz, input, interrupt, is_async, kill, kill_owned, list, pump, run, set_async, spawn, spawn_pipeline};
 
 /// What `pump` reports to the Terminals.
 pub enum Event<'a> {
@@ -69,6 +69,8 @@ pub mod nr {
     pub const SPAWN: u64 = 1004;
     pub const WAIT: u64 = 1005;
     pub const KILL: u64 = 1006;
+    /// A pipe a program hands to its children (see `spawn_child`).
+    pub const PIPE: u64 = 1007;
 }
 
 /// Error numbers, returned negated.
@@ -110,6 +112,9 @@ mod host {
         false
     }
     pub fn kill_owned(_: u8) {}
+    pub fn interrupt(_: u32) -> bool {
+        false
+    }
     pub fn list(_: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {}
     pub fn hz() -> u32 {
         250

@@ -576,6 +576,9 @@ struct Process {
     /// The program that spawned it (0: started from a Terminal). Its end
     /// goes to that parent's `wait`, not to the Terminal.
     parent: u32,
+    /// Pipe ends made by PIPE and not yet handed to a child: bit i is
+    /// pipe i's write end, bit 8 + i its read end.
+    held: u16,
 }
 
 impl Process {
@@ -606,6 +609,7 @@ impl Process {
         group: 0,
         quiet: false,
         parent: 0,
+        held: 0,
     };
 }
 
@@ -1024,7 +1028,23 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 }
             }
         }
-        nr::SPAWN => spawn_child(p, a, b, c),
+        nr::SPAWN => spawn_child(p, a, b, c, f.r10),
+        // PIPE(0): a new pipe; both ends stay with the caller until SPAWN
+        // hands them to children. PIPE(1, id): drop the ends still held.
+        nr::PIPE => match a {
+            0 => match alloc_pipe() {
+                Some(i) => {
+                    p.held |= (1 << i) | (1 << (8 + i));
+                    i64::from(i)
+                }
+                None => -EMFILE,
+            },
+            1 if b < PIPES as u64 && p.held & ((1 << b) | (1 << (8 + b))) != 0 => {
+                drop_held(p, (1 << b) | (1 << (8 + b)));
+                0
+            }
+            _ => -EINVAL,
+        },
         nr::WAIT => {
             let pid = a as u32;
             if let Some(code) = take_exit(p.pid, pid) {
@@ -1353,6 +1373,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     };
     p.group = p.pid;
     p.parent = 0;
+    p.held = 0;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
@@ -1380,6 +1401,7 @@ fn release(slot: usize) {
         ends(p.pout).0 = false;
         p.pout = NO_PIPE;
     }
+    drop_held(p, 0xffff);
     if let Some(f) = frames() {
         p.space.destroy(f);
     }
@@ -1521,11 +1543,34 @@ fn take_exit(parent: u32, child: u32) -> Option<i32> {
     Some(code)
 }
 
-/// SPAWN(path, argv, argc): start a child of `p` in its cwd and Terminal.
-fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64) -> i64 {
+/// Close the pipe ends of `p` picked by `mask` (bit layout of `held`).
+fn drop_held(p: &mut Process, mask: u16) {
+    for i in 0..PIPES as u8 {
+        if p.held & mask & (1 << i) != 0 {
+            ends(i).0 = false;
+        }
+        if p.held & mask & (1 << (8 + i)) != 0 {
+            ends(i).1 = false;
+        }
+    }
+    p.held &= !mask;
+}
+
+/// SPAWN(path, argv, argc, io): start a child of `p` in its cwd and
+/// Terminal. `io` low byte: pipe id + 1 for the child's fd 0 (read end),
+/// next byte: pipe id + 1 for its fd 1 (write end); 0 keeps the Terminal.
+/// The ends must come from the caller's PIPE and pass to the child.
+fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64 {
     const MOST: usize = 12;
-    if argc == 0 || argc as usize > MOST {
+    if argc == 0 || argc as usize > MOST || io > 0xffff {
         return -EINVAL;
+    }
+    let (pin, pout) = ((io & 0xff) as u8, (io >> 8) as u8);
+    if pin != 0 && (usize::from(pin) > PIPES || p.held & (1 << (8 + pin - 1)) == 0) {
+        return -EBADF;
+    }
+    if pout != 0 && (usize::from(pout) > PIPES || p.held & (1 << (pout - 1)) == 0) {
+        return -EBADF;
     }
     let program = match user_path(p, path) {
         Ok(path) => path,
@@ -1552,6 +1597,14 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64) -> i64 {
         Ok(slot) => {
             let c = &mut procs()[slot];
             c.parent = me;
+            if pin != 0 {
+                c.pin = pin - 1;
+                p.held &= !(1 << (8 + pin - 1));
+            }
+            if pout != 0 {
+                c.pout = pout - 1;
+                p.held &= !(1 << (pout - 1));
+            }
             i64::from(c.pid)
         }
         Err(_) => -ENOENT,
@@ -1638,8 +1691,29 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
     true
 }
 
+/// Who reads the Terminal for foreground program `pid`: its newest
+/// running child that reads the Terminal (no pipe on fd 0), and so on
+/// down; `pid` itself when it has none. A shell waiting on a child thus
+/// passes typed lines, Ctrl+D included, to the child.
+fn reader(pid: u32) -> u32 {
+    let mut cur = pid;
+    for _ in 0..MAX {
+        let next = procs()
+            .iter()
+            .filter(|c| c.state != State::Free && c.parent == cur && c.pin == NO_PIPE)
+            .map(|c| c.pid)
+            .max();
+        match next {
+            Some(c) => cur = c,
+            None => break,
+        }
+    }
+    cur
+}
+
 /// Typed input for program `pid` (Enter adds the newline).
 pub fn input(pid: u32, bytes: &[u8]) {
+    let pid = reader(pid);
     if let Some(p) = procs().iter_mut().find(|p| p.state != State::Free && p.pid == pid) {
         let n = bytes.len().min(IN - p.in_len);
         p.input[p.in_len..p.in_len + n].copy_from_slice(&bytes[..n]);
@@ -1649,22 +1723,67 @@ pub fn input(pid: u32, bytes: &[u8]) {
 
 /// End of input (Ctrl+D) for program `pid`.
 pub fn eof(pid: u32) {
+    let pid = reader(pid);
     if let Some(p) = procs().iter_mut().find(|p| p.state != State::Free && p.pid == pid) {
         p.eof = true;
     }
 }
 
-/// Stop program `pid` at once. Returns whether it existed.
-/// Stop program `pid` and the rest of its pipeline.
+/// Stop program `pid`, the rest of its pipeline and every program they
+/// started. Returns whether it existed.
 pub fn kill(pid: u32) -> bool {
     let Some(slot) = (0..MAX).find(|&s| procs()[s].state != State::Free && procs()[s].pid == pid) else {
         return false;
     };
     let group = procs()[slot].group;
+    let live = |s: usize| procs()[s].state != State::Free;
+    let mut doomed = 0u32;
     for s in 0..MAX {
-        if procs()[s].state != State::Free && procs()[s].group == group {
+        if live(s) && procs()[s].group == group {
+            doomed |= 1 << s;
+        }
+    }
+    // Add children of doomed programs until nothing changes.
+    loop {
+        let before = doomed;
+        for s in 0..MAX {
+            let parent = procs()[s].parent;
+            if live(s) && parent != 0 && (0..MAX).any(|d| doomed & (1 << d) != 0 && procs()[d].pid == parent) {
+                doomed |= 1 << s;
+            }
+        }
+        if doomed == before {
+            break;
+        }
+    }
+    for s in 0..MAX {
+        if doomed & (1 << s) != 0 {
             stop(s);
         }
+    }
+    true
+}
+
+/// Ctrl+C for foreground program `pid`. If it runs children (a shell
+/// waiting on a command), stop them and their own children, and give the
+/// parent exit code 130 for each, as a shell expects; the parent keeps
+/// running. Otherwise stop it like `kill`. True if `pid` still runs.
+pub fn interrupt(pid: u32) -> bool {
+    let kids = procs().iter().filter(|c| c.state != State::Free && c.parent == pid).count();
+    if kids == 0 || !procs().iter().any(|p| p.state != State::Free && p.pid == pid) {
+        kill(pid);
+        return false;
+    }
+    for s in 0..MAX {
+        let c = &procs()[s];
+        if c.state == State::Free || c.parent != pid {
+            continue;
+        }
+        let child = c.pid;
+        if let Some(e) = exits().iter_mut().find(|e| e.0 == 0) {
+            *e = (pid, child, 130);
+        }
+        kill(child);
     }
     true
 }
