@@ -690,6 +690,11 @@ pub static REGISTRY: &[Command] = &[
     ),
 ];
 
+/// Whether `name` is a built-in command (these come before /bin).
+pub(super) fn is_builtin(name: &str) -> bool {
+    REGISTRY.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+}
+
 /// Run a command line: one command, or a shell line with pipes,
 /// redirection and `;` / `&&` / `||` (see `unix::shell`).
 pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {

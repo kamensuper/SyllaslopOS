@@ -39,6 +39,8 @@ const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const PARKED: u64 = 0;
 /// `read` has nothing yet: park until input comes.
 const WAIT_INPUT: i64 = i64::MIN;
+const WAIT_PIPE: i64 = i64::MIN + 1;
+const EPIPE: i64 = 32;
 const EXITED: u64 = 1;
 const FAULTED: u64 = 2;
 
@@ -221,6 +223,73 @@ enum State {
     Input,
     /// Asleep until this many ms since boot.
     Sleeping(u64),
+    /// Reading an empty pipe (true) or writing a full one (false).
+    Pipe(bool),
+}
+
+/// A pipe between two programs of a pipeline: a ring buffer.
+pub(crate) struct Ring {
+    buf: [u8; RING],
+    head: usize,
+    len: usize,
+}
+
+pub(crate) const RING: usize = 4096;
+
+impl Ring {
+    pub(crate) const EMPTY: Self = Self { buf: [0; RING], head: 0, len: 0 };
+
+    /// Add up to `data.len()` bytes; returns how many fit.
+    pub(crate) fn put(&mut self, data: &[u8]) -> usize {
+        let n = data.len().min(RING - self.len);
+        for (i, &b) in data[..n].iter().enumerate() {
+            self.buf[(self.head + self.len + i) % RING] = b;
+        }
+        self.len += n;
+        n
+    }
+
+    /// Take up to `out.len()` bytes; returns how many.
+    pub(crate) fn take(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len);
+        for (i, b) in out[..n].iter_mut().enumerate() {
+            *b = self.buf[(self.head + i) % RING];
+        }
+        self.head = (self.head + n) % RING;
+        self.len -= n;
+        n
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn is_full(&self) -> bool {
+        self.len == RING
+    }
+}
+
+/// Pipes: the ring and whether its writer and reader still run.
+const PIPES: usize = 8;
+static mut PIPE_RING: [Ring; PIPES] = [Ring::EMPTY; PIPES];
+static mut PIPE_ENDS: [(bool, bool); PIPES] = [(false, false); PIPES];
+const NO_PIPE: u8 = 255;
+
+fn ring(i: u8) -> &'static mut Ring {
+    // SAFETY: one CPU; each pipe has one reader and one writer.
+    unsafe { &mut (*core::ptr::addr_of_mut!(PIPE_RING))[usize::from(i)] }
+}
+
+fn ends(i: u8) -> &'static mut (bool, bool) {
+    // SAFETY: one CPU.
+    unsafe { &mut (*core::ptr::addr_of_mut!(PIPE_ENDS))[usize::from(i)] }
+}
+
+fn alloc_pipe() -> Option<u8> {
+    let i = (0..PIPES as u8).find(|&i| *ends(i) == (false, false))?;
+    *ring(i) = Ring::EMPTY;
+    *ends(i) = (true, true);
+    Some(i)
 }
 
 #[derive(Clone, Copy)]
@@ -317,6 +386,13 @@ struct Process {
     message: [u8; 128],
     message_len: usize,
     code: i32,
+    /// Pipe on fd 0 / fd 1, or NO_PIPE.
+    pin: u8,
+    pout: u8,
+    /// Pid of the pipeline's first program (its own pid if alone).
+    group: u32,
+    /// An earlier stage of a pipeline: its end is not reported.
+    quiet: bool,
 }
 
 impl Process {
@@ -342,6 +418,10 @@ impl Process {
         message: [0; 128],
         message_len: 0,
         code: 0,
+        pin: NO_PIPE,
+        pout: NO_PIPE,
+        group: 0,
+        quiet: false,
     };
 }
 
@@ -528,10 +608,29 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 p.state = State::Input;
                 park(p, f);
             }
+            if r == WAIT_PIPE {
+                p.state = State::Pipe(true);
+                park(p, f);
+            }
             r
         }
         nr::WRITE => {
-            if a == 1 || a == 2 {
+            if a == 1 && p.pout != NO_PIPE {
+                if !p.space.check(b, c, false) {
+                    return -EFAULT;
+                }
+                if !ends(p.pout).1 {
+                    return -EPIPE; // the reader has ended
+                }
+                if c > 0 && ring(p.pout).is_full() {
+                    p.state = State::Pipe(false);
+                    park(p, f);
+                }
+                let n = (c as usize).min(512);
+                let mut chunk = [0u8; 512];
+                p.space.read(b, &mut chunk[..n]);
+                ring(p.pout).put(&chunk[..n]) as i64
+            } else if a == 1 || a == 2 {
                 if !p.space.check(b, c, false) {
                     return -EFAULT;
                 }
@@ -754,6 +853,20 @@ fn write_file(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
 }
 
 fn read(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
+    if fd == 0 && p.pin != NO_PIPE {
+        let r = ring(p.pin);
+        if r.is_empty() {
+            return if ends(p.pin).0 { WAIT_PIPE } else { 0 };
+        }
+        let n = (len as usize).min(r.len).min(512);
+        if !p.space.check(va, n as u64, true) {
+            return -EFAULT;
+        }
+        let mut chunk = [0u8; 512];
+        let got = r.take(&mut chunk[..n]);
+        p.space.write(va, &chunk[..got]);
+        return got as i64;
+    }
     if fd == 0 {
         if p.in_len > 0 {
             let n = (len as usize).min(p.in_len);
@@ -919,6 +1032,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
         NEXT_PID += 1;
         pid
     };
+    p.group = p.pid;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
@@ -931,6 +1045,14 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
 fn release(slot: usize) {
     let p = &mut procs()[slot];
     close_all(p);
+    if p.pin != NO_PIPE {
+        ends(p.pin).1 = false;
+        p.pin = NO_PIPE;
+    }
+    if p.pout != NO_PIPE {
+        ends(p.pout).0 = false;
+        p.pout = NO_PIPE;
+    }
     if let Some(f) = frames() {
         p.space.destroy(f);
     }
@@ -964,6 +1086,61 @@ pub fn spawn(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: b
     Ok(procs()[slot].pid)
 }
 
+/// Start the programs of a pipeline at once, each one's output piped
+/// into the next one's input; the last one writes to the Terminal.
+/// Returns the last program's pid.
+pub fn spawn_pipeline(
+    cwd: Path,
+    stages: &[(Path, &[&[u8]])],
+    owner: u8,
+    background: bool,
+) -> Result<u32, &'static str> {
+    init_preemption();
+    let mut slots = [0usize; MAX];
+    let mut made = 0usize;
+    let mut fail = None;
+    for (k, (program, args)) in stages.iter().enumerate() {
+        if k >= MAX {
+            fail = Some("too many programs running");
+            break;
+        }
+        // Earlier stages end quietly; the last one reports like any job.
+        match create(cwd, program, args, owner, background && k + 1 == stages.len()) {
+            Ok(slot) => {
+                slots[k] = slot;
+                made += 1;
+            }
+            Err(e) => {
+                fail = Some(e);
+                break;
+            }
+        }
+    }
+    if fail.is_none() {
+        for k in 0..made.saturating_sub(1) {
+            let Some(pipe) = alloc_pipe() else {
+                fail = Some("too many pipes");
+                break;
+            };
+            procs()[slots[k]].pout = pipe;
+            procs()[slots[k + 1]].pin = pipe;
+        }
+    }
+    if let Some(e) = fail {
+        for &slot in &slots[..made] {
+            release(slot);
+        }
+        return Err(e);
+    }
+    let group = procs()[slots[0]].pid;
+    for &slot in &slots[..made] {
+        procs()[slot].group = group;
+        procs()[slot].quiet = true;
+    }
+    procs()[slots[made - 1]].quiet = false;
+    Ok(procs()[slots[made - 1]].pid)
+}
+
 /// Give the programs about `budget_ms` of CPU, round robin, and report
 /// their output and their ends.
 pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
@@ -978,6 +1155,8 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
                 State::Free => continue,
                 State::Sleeping(wake) if now >= wake => p.state = State::Runnable,
                 State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
+                State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
+                State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
                 State::Runnable => {}
                 _ => continue,
             }
@@ -996,6 +1175,10 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
                 EXITED => Outcome::Exited(p.code),
                 _ => Outcome::Faulted,
             };
+            if p.quiet && matches!(outcome, Outcome::Exited(_)) {
+                release(slot);
+                continue;
+            }
             sink(super::Event::Ended {
                 owner: p.owner,
                 pid: p.pid,
@@ -1034,14 +1217,18 @@ pub fn eof(pid: u32) {
 }
 
 /// Stop program `pid` at once. Returns whether it existed.
+/// Stop program `pid` and the rest of its pipeline.
 pub fn kill(pid: u32) -> bool {
-    match (0..MAX).find(|&s| procs()[s].state != State::Free && procs()[s].pid == pid) {
-        Some(slot) => {
-            release(slot);
-            true
+    let Some(slot) = (0..MAX).find(|&s| procs()[s].state != State::Free && procs()[s].pid == pid) else {
+        return false;
+    };
+    let group = procs()[slot].group;
+    for s in 0..MAX {
+        if procs()[s].state != State::Free && procs()[s].group == group {
+            release(s);
         }
-        None => false,
     }
+    true
 }
 
 /// Stop every program of Terminal window `owner` (its window closed).
@@ -1059,7 +1246,7 @@ pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
         let stat = match p.state {
             State::Free => continue,
             State::Runnable => 'R',
-            State::Input | State::Sleeping(_) => 'S',
+            State::Input | State::Sleeping(_) | State::Pipe(_) => 'S',
         };
         each(p.pid, stat, p.ticks, &p.name[..p.name_len], p.owner);
     }

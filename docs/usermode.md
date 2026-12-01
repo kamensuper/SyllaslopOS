@@ -76,6 +76,18 @@ EFBIG (over 1 MiB). A disk error at close is returned by close.
 alone run the built-in commands; a path (`/bin/cp`, `./prog`) runs a
 program. A program at the end of a pipeline reads the pipe on stdin.
 
+## Pipes
+
+In the desktop, a pipeline made only of programs (`/bin/spin 3 | /bin/upper`)
+starts all its programs at once. Each `|` is a kernel pipe, a 4 KiB ring
+(8 pipes in all). read on an empty pipe parks until data comes, and
+returns 0 once the writer has ended; write to a full pipe parks; write
+after the reader has ended returns EPIPE. The pipeline is one job of its
+Terminal: the last program is the foreground one, Ctrl+C or `kill` stops
+every program in it, and a final `&` runs it in the background. Only the
+last program's end is reported. A pipeline with a built-in command, or
+with `<` / `>`, runs stage by stage as before.
+
 ## Control flow
 
 The kernel stays single-threaded and runs with interrupts masked. Up to
@@ -109,7 +121,7 @@ any single-core machine.
 
 ## Not yet
 
-- Pipes between two running programs (pipelines buffer stage by stage).
+- Pipes between programs and built-in commands (those buffer stage by stage).
 - More than one CPU.
 - Programs are soft-float (`x86_64-unknown-none`); SSE is not enabled for
   ring 3.

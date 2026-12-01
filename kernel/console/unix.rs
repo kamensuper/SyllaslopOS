@@ -1822,6 +1822,11 @@ fn pipeline(c: &mut Console, s: &Services, text: &str) -> (Change, bool) {
         let change = super::commands::run_single(c, s, stages[0].trim());
         return (change, !c.failed);
     }
+    if input.is_none() && output.is_none() {
+        if let Some(change) = program_pipeline(c, &stages[..n]) {
+            return (change, true);
+        }
+    }
     let Some(bufs) = pipe_buffers() else {
         c.log(Tone::Error, format_args!("Not enough memory for a pipe."));
         return (Change::Report, false);
@@ -1866,6 +1871,52 @@ fn pipeline(c: &mut Console, s: &Services, text: &str) -> (Change, bool) {
         }
     }
     (change, ok)
+}
+
+/// In the desktop, a pipeline of programs only (no built-in commands)
+/// runs all at once, joined by kernel pipes, as one job of this
+/// Terminal. None: run it stage by stage instead.
+fn program_pipeline(c: &mut Console, stages: &[&str]) -> Option<Change> {
+    const MOST: usize = 8;
+    if !crate::user::is_async() || c.capture.is_some() || c.stdin.is_some() || stages.len() < 2 || stages.len() > MOST {
+        return None;
+    }
+    let mut words = [([""; ARGS], 0usize); MOST];
+    for (k, stage) in stages.iter().enumerate() {
+        let (w, n) = split(stage.trim()).ok()?;
+        if n == 0 || super::commands::is_builtin(w[0]) || !is_program(&c.cwd, w[0]) {
+            return None;
+        }
+        words[k] = (w, n);
+    }
+    let last = stages.len() - 1;
+    let background = words[last].1 > 1 && words[last].0[words[last].1 - 1] == "&";
+    if background {
+        words[last].1 -= 1;
+    }
+    if words[..last].iter().any(|(w, n)| w[..*n].contains(&"&")) {
+        return None;
+    }
+    let mut argv = [[&b""[..]; ARGS]; MOST];
+    let mut paths = [Path::ROOT; MOST];
+    for k in 0..stages.len() {
+        let (w, n) = &words[k];
+        for i in 0..*n {
+            argv[k][i] = w[i].as_bytes();
+        }
+        let Some(p) = program_path(c, w[0]) else {
+            too_long(c, w[0]);
+            return Some(Change::Report);
+        };
+        paths[k] = p;
+    }
+    let list: [(Path, &[&[u8]]); MOST] = core::array::from_fn(|k| (paths[k], &argv[k][..words[k].1]));
+    match crate::user::spawn_pipeline(c.cwd, &list[..stages.len()], c.owner, background) {
+        Err(e) => c.log(Tone::Error, format_args!("slc: {e}")),
+        Ok(pid) if background => c.log(Tone::Text, format_args!("[{pid}] {pid}")),
+        Ok(pid) => c.fg = Some(pid),
+    }
+    Some(Change::Report)
 }
 
 /// Read the file `name` into the pipe buffer at `at`; returns its length.
