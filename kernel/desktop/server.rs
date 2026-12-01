@@ -400,11 +400,13 @@ impl Server {
                 icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
             }
         }
+        let work = self.work_area();
         for (index, window) in self.windows().iter().enumerate().skip(covering.unwrap_or(0)) {
-            if window.hidden || !painter.visible(window.frame) {
+            if window.hidden || !painter.visible(shadowed(window.frame)) {
                 continue;
             }
             let focused = index + 1 == self.depth;
+            shadow(&mut painter.clipped(work), window.frame, focused);
             self.decorator.draw(
                 &mut painter,
                 window.frame,
@@ -484,7 +486,7 @@ impl Server {
         let frame = Rect::new(x, y, w, h);
         // The previous top window loses its focused title colours.
         if let Some(previous) = self.top_frame() {
-            self.damage.add(previous);
+            self.damage.add(shadowed(previous));
         }
         self.stack[self.depth] = Window {
             program,
@@ -495,7 +497,7 @@ impl Server {
         self.depth += 1;
         self.apps.opened(program, services);
         self.apps.resized(program, self.decorator.content(frame));
-        self.damage.add(frame);
+        self.damage.add(shadowed(frame));
         self.damage_dock();
         fx.notice = Some(Notice::Opened(program));
     }
@@ -515,9 +517,9 @@ impl Server {
         window.hidden = false;
         self.stack.copy_within(index + 1..self.depth, index);
         self.stack[top] = window;
-        self.damage.add(window.frame);
+        self.damage.add(shadowed(window.frame));
         if let Some(previous) = previous {
-            self.damage.add(previous);
+            self.damage.add(shadowed(previous));
         }
         self.damage_dock();
         fx.notice = Some(Notice::Focused(program));
@@ -539,9 +541,9 @@ impl Server {
         if self.drag.is_some_and(|drag| drag.program == program) {
             self.drag = None;
         }
-        self.damage.add(window.frame);
+        self.damage.add(shadowed(window.frame));
         if let Some(top) = self.top_frame() {
-            self.damage.add(top);
+            self.damage.add(shadowed(top));
         }
         self.damage_dock();
         fx.notice = Some(Notice::Hidden(program));
@@ -564,8 +566,8 @@ impl Server {
             }
         }
         let new = window.frame;
-        self.damage.add(old);
-        self.damage.add(new);
+        self.damage.add(shadowed(old));
+        self.damage.add(shadowed(new));
         self.apps.resized(program, self.decorator.content(new));
         fx.notice = Some(Notice::Zoomed(program));
     }
@@ -583,10 +585,10 @@ impl Server {
         if self.drag.is_some_and(|drag| drag.program == program) {
             self.drag = None;
         }
-        self.damage.add(frame);
+        self.damage.add(shadowed(frame));
         // The new top window gains the focused title colours.
         if let Some(top) = self.top_frame() {
-            self.damage.add(top);
+            self.damage.add(shadowed(top));
         }
         self.damage_dock();
         fx.notice = Some(Notice::Closed(program));
@@ -663,8 +665,8 @@ impl Server {
         if (x, y) != (old.x, old.y) {
             let frame = Rect::new(x, y, old.w, old.h);
             self.stack[index].frame = frame;
-            self.damage.add(old);
-            self.damage.add(frame);
+            self.damage.add(shadowed(old));
+            self.damage.add(shadowed(frame));
         }
     }
 
@@ -690,7 +692,7 @@ impl Server {
             frame,
             selected: None,
         });
-        self.damage.add(frame);
+        self.damage.add(shadowed(frame));
     }
 
     /// With the context menu open, the pointer selects its rows; any click
@@ -760,8 +762,8 @@ impl Server {
         if frame != old {
             self.stack[index].frame = frame;
             self.stack[index].restore = None;
-            self.damage.add(old);
-            self.damage.add(frame);
+            self.damage.add(shadowed(old));
+            self.damage.add(shadowed(frame));
             self.apps.resized(drag.program, self.decorator.content(frame));
         }
     }
@@ -872,6 +874,41 @@ impl Server {
             .enumerate()
             .find(|(slot, _)| dock::task(self.screen, *slot, count).contains(x, y))
             .map(|(_, &program)| program)
+    }
+}
+
+/// How far a window's shadow reaches beyond its right and bottom edges.
+pub const SHADOW: u32 = 6;
+
+/// A window's frame plus the shadow it casts.
+pub fn shadowed(frame: Rect) -> Rect {
+    Rect::new(frame.x, frame.y, frame.w + SHADOW, frame.h + SHADOW)
+}
+
+/// A soft drop shadow down and to the right of `frame`, stippled so it
+/// darkens whatever is underneath without reading the framebuffer back:
+/// dense next to the window, sparse at the edge. The focused window casts
+/// a slightly deeper one.
+fn shadow(painter: &mut Painter<'_>, frame: Rect, focused: bool) {
+    let tone = if focused { crate::graphics::Color(6, 6, 10) } else { crate::graphics::Color(18, 18, 24) };
+    let dense = |d: u32, x: u32, y: u32| match d {
+        0 | 1 => (x + y) % 2 == 0,
+        2 | 3 => x % 2 == 0 && y % 2 == 0,
+        _ => (x + 2 * y) % 4 == 0 && y % 2 == 0,
+    };
+    for d in 0..SHADOW {
+        let x = frame.right() + d;
+        for y in frame.y + SHADOW..frame.bottom() + d {
+            if dense(d, x, y) {
+                painter.plot(x, y, tone);
+            }
+        }
+        let y = frame.bottom() + d;
+        for x in frame.x + SHADOW..frame.right() + d + 1 {
+            if dense(d, x, y) {
+                painter.plot(x, y, tone);
+            }
+        }
     }
 }
 
