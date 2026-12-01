@@ -409,6 +409,8 @@ def programs(guest):
     run(b"echo alive", b"\r\nalive\r\n")
     run(b"/bin/cp README.TXT ci-copy.txt", b"\r\n")
     run(b"/bin/cat ci-copy.txt | /bin/wc", b"     11      70     462")
+    # x87/SSE in ring 3: the same value the host computes.
+    run(b"/bin/fpu 20000", b"fpu 20000: ok 11.455648328", timeout=max(TIMEOUT, 60))
     guest.screen("programs")
 
     # A program with its own window: calc draws it, takes keys, and ends

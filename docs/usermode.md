@@ -66,7 +66,7 @@ kernel reads or writes through it.
 | 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
 | 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
 | 1003 | win_close(win) | close the window |
-| 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: low byte for its fd 0, next byte for its fd 1: 0 the Terminal, pipe id + 1, or 0x80 \| fd for one of the caller's open files (it moves to the child) |
+| 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: low byte for its fd 0, next byte for its fd 1: 0 the Terminal, pipe id + 1, or 0x80 \| fd for one of the caller's open files (it moves to the child); third byte for its fd 2: 0 the Terminal, 0x80 \| fd, or 0x7f for wherever fd 1 goes |
 | 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
 | 1006 | kill(pid) | stop a child of this program |
 | 1007 | pipe(0) / pipe(1, id) | a new pipe (its id) whose ends stay with the caller until spawn hands them over / drop the ends still held |
@@ -141,7 +141,9 @@ parent's `wait`, not to the Terminal; a fault message is still printed.
 If the parent ends first, the child is reported like any job. `/bin/sh`
 is a tiny shell built on spawn/wait: `name args...` runs /bin/name (or a
 path), `a | b | c` (up to 4) joins children with pipes, `< in` on the
-first program, `> out` or `>> out` on the last, `cd DIR`, `exit [N]`.
+first program, `> out`, `>> out`, `2> err` or `2>> err` on the last,
+`2>&1` on any (its fd 2 follows its fd 1: the pipe to the next program
+or the `>` file), `cd DIR`, `exit [N]`.
 
 Files for children: spawn's io byte 0x80 | fd moves one of the
 caller's open files to the child as its fd 0 or fd 1 (the caller's fd
@@ -164,7 +166,7 @@ running stops them (and their children) and gives the parent exit code
 130 for each; the parent keeps running. Without children, Ctrl+C stops
 the program, its pipeline and anything it started; so does `kill PID`.
 
-Not yet: `2>`, here-documents, environment variables, Ctrl+Z.
+Not yet: here-documents, environment variables, Ctrl+Z, `n>` for fds other than 1 and 2.
 
 ## Control flow
 

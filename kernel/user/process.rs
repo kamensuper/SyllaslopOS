@@ -582,6 +582,8 @@ struct Process {
     /// fd 0 / fd 1 redirected to an open file (its fd, 3 and up), or 0.
     fd0: u8,
     fd1: u8,
+    /// fd 2: 0 the Terminal, an open file's fd (3 and up), or ERR_TO_OUT.
+    fd2: u8,
     /// x87/SSE registers while the program is off the CPU (FXSAVE
     /// image). The kernel itself never touches them (soft-float target).
     fx: Fx,
@@ -634,6 +636,7 @@ impl Process {
         held: 0,
         fd0: 0,
         fd1: 0,
+        fd2: 0,
         fx: Fx::INIT,
     };
 }
@@ -859,7 +862,7 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
         }
         // Terminal output goes to the slot's buffer; the BSP drains it
         // when the slot comes back. A full buffer is the BSP's to handle.
-        nr::WRITE if a == 2 || (a == 1 && p.pout == NO_PIPE && p.fd1 == 0) => {
+        nr::WRITE if (a == 2 && p.fd2 == 0) || (a == 1 && p.pout == NO_PIPE && p.fd1 == 0) => {
             if !p.space.check(b, c, false) {
                 return Some(-EFAULT);
             }
@@ -880,9 +883,12 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
     // fd 0 / fd 1 redirected to a file act as that file's descriptor.
+    // fd 2 sent where fd 1 goes (2>&1) is fd 1 from here on.
+    let a = if f.rax == nr::WRITE && a == 2 && p.fd2 == ERR_TO_OUT { 1 } else { a };
     let a = match f.rax {
         nr::READ if a == 0 && p.fd0 != 0 => u64::from(p.fd0),
         nr::WRITE if a == 1 && p.fd1 != 0 => u64::from(p.fd1),
+        nr::WRITE if a == 2 && p.fd2 != 0 => u64::from(p.fd2),
         _ => a,
     };
     match f.rax {
@@ -1411,6 +1417,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     p.held = 0;
     p.fd0 = 0;
     p.fd1 = 0;
+    p.fd2 = 0;
     p.fx = Fx::INIT;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
@@ -1594,25 +1601,32 @@ fn drop_held(p: &mut Process, mask: u16) {
     p.held &= !mask;
 }
 
+/// io byte for the child's fd 2: send it wherever fd 1 goes (2>&1).
+const ERR_TO_OUT: u8 = 0x7f;
+
 /// SPAWN(path, argv, argc, io): start a child of `p` in its cwd and
-/// Terminal. `io` low byte is the child's fd 0, the next byte its fd 1:
+/// Terminal. `io` low byte is the child's fd 0, the next byte its fd 1,
+/// the third its fd 2 (0x80 | fd or ERR_TO_OUT only):
 /// 0 keeps the Terminal, 1-8 is pipe id + 1 (an end from the caller's
 /// PIPE), 0x80 | fd is one of the caller's open files. Pipe ends and
 /// files move to the child: the caller no longer has them.
 fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64 {
     const MOST: usize = 12;
-    if argc == 0 || argc as usize > MOST || io > 0xffff {
+    if argc == 0 || argc as usize > MOST || io > 0xff_ffff {
         return -EINVAL;
     }
-    let (in_b, out_b) = ((io & 0xff) as u8, (io >> 8) as u8);
+    let (in_b, out_b, err_b) = ((io & 0xff) as u8, (io >> 8) as u8, (io >> 16) as u8);
     let file_of = |b: u8| (b & 0x80 != 0).then(|| usize::from(b & 0x7f).wrapping_sub(3));
-    let (fin, fout) = (file_of(in_b), file_of(out_b));
-    for f in [fin, fout].into_iter().flatten() {
+    let (fin, fout, ferr) = (file_of(in_b), file_of(out_b), file_of(err_b));
+    if err_b != 0 && err_b != ERR_TO_OUT && ferr.is_none() {
+        return -EINVAL;
+    }
+    for f in [fin, fout, ferr].into_iter().flatten() {
         if f >= FILES || p.files[f].is_none() {
             return -EBADF;
         }
     }
-    if fin.is_some() && fin == fout {
+    if (fin.is_some() && (fin == fout || fin == ferr)) || (fout.is_some() && fout == ferr) {
         return -EINVAL;
     }
     let pin = if fin.is_some() { 0 } else { in_b };
@@ -1658,7 +1672,10 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64
             }
             // A fresh child has no files: they land in slots 0 and 1.
             let mut next = 0;
-            for (from, fd) in [(fin, &mut c.fd0), (fout, &mut c.fd1)] {
+            if err_b == ERR_TO_OUT {
+                c.fd2 = ERR_TO_OUT;
+            }
+            for (from, fd) in [(fin, &mut c.fd0), (fout, &mut c.fd1), (ferr, &mut c.fd2)] {
                 if let Some(i) = from {
                     c.files[next] = p.files[i].take();
                     *fd = 3 + next as u8;

@@ -1,7 +1,8 @@
 //! sh: a tiny shell program. Reads lines, runs /bin/<word> (or a path)
 //! with the rest as arguments and waits for it; `a | b | c` joins
 //! programs with pipes; `< in` on the first, `> out` or `>> out` on the
-//! last; `cd DIR`, `exit [N]`.
+//! last, `2> err` or `2>> err` on the last, `2>&1` on any; `cd DIR`,
+//! `exit [N]`.
 #![no_std]
 #![no_main]
 
@@ -39,7 +40,7 @@ fn main(_: syl::Args) -> i32 {
         let mut counts = [0usize; STAGES];
         let mut count = 0;
         let mut bad = false;
-        let mut redir = Redir { input: None, output: None, append: false };
+        let mut redir = Redir { input: None, output: None, append: false, err: None, err_append: false, err_to_out: [false; STAGES] };
         let parts = line[..n].split(|&c| c == b'|').count();
         for part in line[..n].split(|&c| c == b'|') {
             if count == STAGES {
@@ -50,7 +51,20 @@ fn main(_: syl::Args) -> i32 {
             // `<` / `>` / `>>`, alone or stuck to the file name.
             let mut want: Option<u8> = None;
             for w in part.split(|&c| c == b' ').filter(|w| !w.is_empty()) {
-                let (op, rest): (Option<u8>, &[u8]) = if let Some(r) = w.strip_prefix(b">>") {
+                if w == b"2>&1" {
+                    // fd 2 follows this program's fd 1: a pipe or a file.
+                    if want.is_none() {
+                        redir.err_to_out[count] = true;
+                    } else {
+                        bad = true;
+                    }
+                    continue;
+                }
+                let (op, rest): (Option<u8>, &[u8]) = if let Some(r) = w.strip_prefix(b"2>>") {
+                    (Some(b'E'), r)
+                } else if let Some(r) = w.strip_prefix(b"2>") {
+                    (Some(b'e'), r)
+                } else if let Some(r) = w.strip_prefix(b">>") {
                     (Some(b'A'), r)
                 } else if let Some(r) = w.strip_prefix(b">") {
                     (Some(b'>'), r)
@@ -74,6 +88,11 @@ fn main(_: syl::Args) -> i32 {
                 match op {
                     Some(b'<') if count == 0 => redir.input = Some(rest),
                     Some(b'<') => bad = true,
+                    Some(o @ (b'e' | b'E')) if count + 1 == parts => {
+                        redir.err = Some(rest);
+                        redir.err_append = o == b'E';
+                    }
+                    Some(b'e' | b'E') => bad = true,
                     Some(o) if count + 1 == parts => {
                         redir.output = Some(rest);
                         redir.append = o == b'A';
@@ -92,7 +111,7 @@ fn main(_: syl::Args) -> i32 {
             count += 1;
         }
         if bad {
-            eprintln!("sh: syntax error: `<` goes on the first program, `>`/`>>` on the last, each with a file");
+            eprintln!("sh: syntax error: `<` goes on the first program, `>`, `>>`, `2>`, `2>>` on the last, each with a file");
             continue;
         }
         if count > 1 && counts[..count].iter().any(|&c| c == 0) {
@@ -129,6 +148,9 @@ struct Redir<'a> {
     input: Option<&'a [u8]>,
     output: Option<&'a [u8]>,
     append: bool,
+    err: Option<&'a [u8]>,
+    err_append: bool,
+    err_to_out: [bool; STAGES],
 }
 
 /// Start every stage at once, joined by pipes, then wait for all of them.
@@ -150,6 +172,19 @@ fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize
             eprintln!("sh: {}: {}", syl::text(name), syl::error(fout));
             if fin >= 0 {
                 syl::close(fin as u64);
+            }
+            return;
+        }
+    }
+    let mut ferr = -1i64;
+    if let Some(name) = redir.err {
+        ferr = if redir.err_append { syl::append(name) } else { syl::create(name) };
+        if ferr < 0 {
+            eprintln!("sh: {}: {}", syl::text(name), syl::error(ferr));
+            for fd in [fin, fout] {
+                if fd >= 0 {
+                    syl::close(fd as u64);
+                }
             }
             return;
         }
@@ -179,7 +214,14 @@ fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize
             path[5..5 + m].copy_from_slice(&name[..m]);
             &path[..5 + m]
         };
-        let pid = syl::spawn_io(p, words, prev, out);
+        let err = if k + 1 == count && ferr >= 0 {
+            syl::file_io(ferr)
+        } else if redir.err_to_out[k] {
+            syl::ERR_TO_OUT
+        } else {
+            -1
+        };
+        let pid = syl::spawn_io3(p, words, prev, out, err);
         if prev >= 0 {
             syl::drop_pipe(prev); // no-op once handed over
         }
@@ -203,6 +245,9 @@ fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize
     }
     if fout >= 0 {
         syl::close(fout as u64);
+    }
+    if ferr >= 0 {
+        syl::close(ferr as u64);
     }
     for k in 0..count {
         if pids[k] < 0 {

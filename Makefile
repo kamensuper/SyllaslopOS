@@ -165,10 +165,13 @@ test-faults: $(ISO)
 
 # The desktop image boots the `desktop` GRUB entry. The check drives the real
 # PS/2 keyboard and mouse and COM1 and captures the scanout.
+# The second run gives the guest two CPUs, so programs also run on an AP.
 test-desktop:
 	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop all
 	$(ANNOTATE) --title desktop-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+	$(ANNOTATE) --title desktop-check-smp2 -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop-smp2" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
 
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio

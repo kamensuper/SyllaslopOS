@@ -350,6 +350,15 @@ fn io_byte(v: i64) -> u64 {
 /// `spawn`, with `stdin` as the child's fd 0 and `stdout` as its fd 1:
 /// a pipe id from `pipe`, `file_io(fd)`, or -1 for the Terminal.
 pub fn spawn_io(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64) -> i64 {
+    spawn_io3(path, args, stdin, stdout, -1)
+}
+
+/// For `spawn_io3`'s stderr: the child's fd 2 goes wherever its fd 1 goes.
+pub const ERR_TO_OUT: i64 = -2;
+
+/// `spawn_io` plus the child's fd 2: `file_io(fd)`, ERR_TO_OUT, or -1 for
+/// the Terminal.
+pub fn spawn_io3(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64, stderr: i64) -> i64 {
     const MOST: usize = 12;
     if args.is_empty() || args.len() > MOST {
         return -22;
@@ -361,7 +370,12 @@ pub fn spawn_io(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64) -> i64 {
         store[i][..n].copy_from_slice(&a[..n]);
         ptrs[i] = store[i].as_ptr() as u64;
     }
-    let io = io_byte(stdin) | io_byte(stdout) << 8;
+    let err = match stderr {
+        ERR_TO_OUT => 0x7f,
+        v if v >= FILE_IO => io_byte(v),
+        _ => 0,
+    };
+    let io = io_byte(stdin) | io_byte(stdout) << 8 | err << 16;
     with_c_path(path, |p| syscall4(nr::SPAWN, p, ptrs.as_ptr() as u64, args.len() as u64, io), -36)
 }
 
