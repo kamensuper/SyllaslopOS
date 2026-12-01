@@ -1,6 +1,7 @@
 use core::arch::{asm, x86_64::__cpuid};
 
 use super::state::{Change, Console, Theme, Tone, View};
+use super::unix;
 use crate::bootinfo::{BootInfo, Memory, Video};
 
 pub const VERSION: &str = "0.3.0";
@@ -375,6 +376,182 @@ pub static REGISTRY: &[Command] = &[
         Need::Base,
         sync,
     ),
+    cmd(
+        "pwd",
+        "pwd",
+        "Print the working folder",
+        Args::Text,
+        Need::Base,
+        unix::pwd,
+    ),
+    cmd(
+        "cd",
+        "cd [folder]",
+        "Change the working folder (no folder: the top)",
+        Args::Text,
+        Need::Base,
+        unix::cd,
+    ),
+    cmd(
+        "ls",
+        "ls [-l] [path ...]",
+        "List a folder; -l shows sizes",
+        Args::Text,
+        Need::Base,
+        unix::ls,
+    ),
+    cmd(
+        "cat",
+        "cat [-n] file ...",
+        "Print files; -n numbers the lines",
+        Args::Text,
+        Need::Base,
+        unix::cat,
+    ),
+    cmd(
+        "head",
+        "head [-n lines] file ...",
+        "Print the first lines of files (10)",
+        Args::Text,
+        Need::Base,
+        unix::head,
+    ),
+    cmd(
+        "tail",
+        "tail [-n lines] file",
+        "Print the last lines of a file (10)",
+        Args::Text,
+        Need::Base,
+        unix::tail,
+    ),
+    cmd(
+        "wc",
+        "wc file ...",
+        "Count lines, words and bytes",
+        Args::Text,
+        Need::Base,
+        unix::wc,
+    ),
+    cmd(
+        "grep",
+        "grep [-i] [-v] [-n] [-c] text file ...",
+        "Print lines containing text",
+        Args::Text,
+        Need::Base,
+        unix::grep,
+    ),
+    cmd(
+        "cp",
+        "cp file destination",
+        "Copy a file (into a folder, or to a new name)",
+        Args::Text,
+        Need::Base,
+        unix::cp,
+    ),
+    cmd(
+        "mv",
+        "mv file destination",
+        "Move or rename a file",
+        Args::Text,
+        Need::Base,
+        unix::mv,
+    ),
+    cmd(
+        "rm",
+        "rm file ...",
+        "Delete files",
+        Args::Text,
+        Need::Base,
+        unix::rm,
+    ),
+    cmd(
+        "rmdir",
+        "rmdir folder ...",
+        "Delete empty folders",
+        Args::Text,
+        Need::Base,
+        unix::rmdir,
+    ),
+    cmd(
+        "mkdir",
+        "mkdir [-p] folder ...",
+        "Make folders; -p makes the missing parents too",
+        Args::Text,
+        Need::Base,
+        unix::mkdir,
+    ),
+    cmd(
+        "touch",
+        "touch file ...",
+        "Create empty files that do not exist yet",
+        Args::Text,
+        Need::Base,
+        unix::touch,
+    ),
+    cmd(
+        "cmp",
+        "cmp file1 file2",
+        "Compare two files byte by byte",
+        Args::Text,
+        Need::Base,
+        unix::cmp,
+    ),
+    cmd(
+        "stat",
+        "stat path",
+        "Show a file's type, size and first cluster",
+        Args::Text,
+        Need::Base,
+        unix::stat,
+    ),
+    cmd(
+        "df",
+        "df",
+        "Show disk size and free space",
+        Args::Text,
+        Need::Base,
+        unix::df,
+    ),
+    cmd(
+        "find",
+        "find [folder] [-name pattern]",
+        "List files below a folder; * and ? wildcards",
+        Args::Text,
+        Need::Base,
+        unix::find,
+    ),
+    cmd(
+        "hexdump",
+        "hexdump [-n bytes] file",
+        "Show a file's bytes in hex (first 256)",
+        Args::Text,
+        Need::Base,
+        unix::hexdump,
+    ),
+    cmd(
+        "uname",
+        "uname [-a | -s | -n | -r | -m]",
+        "Print the system name and version",
+        Args::Text,
+        Need::Base,
+        unix::uname,
+    ),
+    cmd(
+        "whoami",
+        "whoami",
+        "Print the user name",
+        Args::Text,
+        Need::Base,
+        unix::whoami,
+    ),
+    cmd(
+        "hostname",
+        "hostname",
+        "Print the machine name",
+        Args::Text,
+        Need::Base,
+        unix::hostname,
+    ),
 ];
 
 pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {
@@ -383,9 +560,6 @@ pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {
     let argument = rest.trim_ascii();
     let Some(command) = REGISTRY.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else {
         let detail = match name {
-            "ls" | "cd" | "cat" | "pwd" | "mkdir" => {
-                "Filesystem commands need a mounted filesystem."
-            }
             "ps" | "kill" | "tasks" => "Process commands need a scheduler and userspace.",
             _ => "Use help to see available commands.",
         };
@@ -1024,12 +1198,8 @@ mod tests {
         }
         let mut console = Console::new();
         let system = Services::default();
-        assert_eq!(run(&mut console, &system, "ls"), Change::Report);
-        assert!(console
-            .row(1)
-            .unwrap()
-            .text()
-            .contains("mounted filesystem"));
+        assert_eq!(run(&mut console, &system, "ps"), Change::Report);
+        assert!(console.row(1).unwrap().text().contains("scheduler"));
         run(&mut console, &system, "cpu extra");
         assert_eq!(console.row(2).unwrap().text(), "Usage: cpu");
         run(&mut console, &system, "memory");

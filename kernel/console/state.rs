@@ -7,6 +7,8 @@ const INPUT: usize = 96;
 /// A log line holds a full prompt behind its two-byte "> " echo marker.
 const LINE: usize = INPUT + 2;
 const LOG: usize = 48;
+/// Help lists every command, so its panel holds more than the log.
+const PANEL: usize = 96;
 const HISTORY: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,11 +288,13 @@ pub struct Console {
     pub selected: usize,
     pub hint: Line,
     log: Lines<LOG>,
-    panel: Lines<LOG>,
+    panel: Lines<PANEL>,
     history: Lines<HISTORY>,
     recalled: Option<usize>,
     draft: Edit,
     pub fresh: usize,
+    /// The working folder for the file commands.
+    pub cwd: super::unix::Path,
 }
 
 impl Console {
@@ -310,6 +314,7 @@ impl Console {
             recalled: None,
             draft: Edit::EMPTY,
             fresh: 0,
+            cwd: super::unix::Path::ROOT,
         }
     }
 
