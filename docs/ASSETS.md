@@ -97,3 +97,19 @@ synthesized in the script (no sampled audio from elsewhere) and its
 patterns are composed there, so it is released under CC0. The module is
 written to the disk's `Music` folder by `tools/mkdisk.rs`; it is not part
 of the kernel image. Rebuild it with `python3 tools/make-mod.py`.
+
+## Trusted root certificates (HTTPS)
+
+`assets/roots/cacert.pem` is curl's extract of Mozilla's CA certificate
+store ("Certificate data from Mozilla as of: Thu Nov 5 04:12:01 2026 GMT",
+118 roots), from https://curl.se/ca/cacert.pem. The certificate data comes
+from Mozilla's NSS `certdata.txt` and is distributed under the Mozilla
+Public License 2.0 (https://www.mozilla.org/MPL/2.0/). `tools/bake-roots.py`
+(`make roots`) keeps only each root's subject name and public key in
+`kernel/net/assets/roots.bin` (about 54 KiB), which `kernel/net/x509.rs`
+uses as the trust anchors for every HTTPS connection. Update by replacing
+cacert.pem and running `make roots`.
+
+`kernel/net/testdata/chains/*.bin` are certificate chains served by
+www.wikipedia.org, example.com, github.com and www.google.com on
+2026-12-01, kept as test fixtures (public certificates).

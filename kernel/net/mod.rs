@@ -10,6 +10,7 @@
 #[cfg(target_os = "none")]
 mod e1000;
 pub mod tls;
+pub mod x509;
 
 pub const MTU_FRAME: usize = 1536;
 
