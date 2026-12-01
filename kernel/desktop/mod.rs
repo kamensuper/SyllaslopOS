@@ -120,7 +120,14 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
             }
         }
-        desk.pump_programs();
+        if desk.pump_programs() {
+            // Program output reaches COM1 like command output.
+            let terminal = desk.terminal();
+            console::report(&mut serial, terminal);
+            if terminal.fg.is_none() {
+                console::serial_prompt(&mut serial, terminal);
+            }
+        }
         desk.pump_media();
         desk.pump_browser();
         match crate::time::take_report() {

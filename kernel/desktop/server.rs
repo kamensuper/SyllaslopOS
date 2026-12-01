@@ -808,13 +808,15 @@ impl Server {
 
     /// Keep music playing; repaint the player while it is open.
     /// Give running programs their share of the CPU and show their output.
-    pub fn pump_programs(&mut self) {
+    /// True when the first Terminal (the one COM1 mirrors) changed.
+    pub fn pump_programs(&mut self) -> bool {
         let changed = self.apps.pump_programs();
         for inst in 0..super::apps::TERMINALS as u8 {
             if changed & (1 << inst) != 0 {
                 self.damage_content(Win { program: Program::Terminal, inst });
             }
         }
+        changed & 1 != 0
     }
 
     pub fn pump_media(&mut self) {

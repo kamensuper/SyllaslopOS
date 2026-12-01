@@ -302,6 +302,8 @@ def desktop(guest, resolution):
     guest.wait_for(b"\r\ntyped\r\n", start)
     assert home != guest.screen("terminal"), "the Terminal window did not redraw"
 
+    programs(guest)
+
     # Ctrl+Esc opens the launcher and the keyboard picks System Monitor.
     start = len(guest.serial_log)
     guest.key("ctrl-esc")
@@ -389,6 +391,25 @@ def desktop(guest, resolution):
     start = len(guest.serial_log)
     guest.serial(b"echo after\r")
     guest.wait_for(b"\r\nafter\r\n", start)
+
+
+def programs(guest):
+    """Ring-3 programs from the Terminal (over COM1): output, a crash the
+    system survives, a file written by a program and a pipe between two
+    programs running at once. Each command waits for the one before it
+    to end, or its line would go to that program's input."""
+    def run(command, needle, timeout=TIMEOUT):
+        start = len(guest.serial_log)
+        guest.serial(command + b"\r")
+        guest.wait_for(needle, start, timeout=timeout)
+        time.sleep(1.0)
+
+    run(b"hello", b"Hello from ring 3.")
+    run(b"crash null", b"crash: ")
+    run(b"echo alive", b"\r\nalive\r\n")
+    run(b"/bin/cp README.TXT ci-copy.txt", b"\r\n")
+    run(b"/bin/cat ci-copy.txt | /bin/wc", b"     11      70     462")
+    guest.screen("programs")
 
 
 def wander(guest):
