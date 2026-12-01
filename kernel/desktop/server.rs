@@ -920,6 +920,23 @@ impl Server {
         }
     }
 
+    /// A background time sync ended: tell the Terminals (bit per window)
+    /// that asked. True if Terminal 0 got a line (for COM1).
+    pub fn time_synced(&mut self, result: Result<i64, &'static str>, waiters: u32) -> bool {
+        for inst in 0..super::apps::TERMINALS as u8 {
+            if waiters & (1 << inst) == 0 {
+                continue;
+            }
+            if let Some(c) = self.apps.console(inst) {
+                crate::console::sync_result(c, result);
+                self.damage_content(Win { program: Program::Terminal, inst });
+            }
+        }
+        // The Date & Time panel shows the new state.
+        self.invalidate();
+        waiters & 1 != 0
+    }
+
     /// Wander's line about its last finished load, for the serial log.
     pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
         self.apps.take_wander_report()

@@ -331,7 +331,12 @@ pub fn set(unix: i64) {
 /// Ask the internet time server and set the clock. Waits a few seconds at
 /// worst (DHCP the first time, DNS, then one UDP exchange).
 pub fn sync() -> Result<i64, &'static str> {
-    match crate::net::sync_time() {
+    settle(crate::net::sync_time())
+}
+
+/// Record a sync's result: set the clock, or keep the problem.
+fn settle(result: Result<i64, &'static str>) -> Result<i64, &'static str> {
+    match result {
         Ok(unix) => {
             set(unix);
             Ok(unix)
@@ -357,8 +362,37 @@ pub fn sync_once() {
         first
     });
     if first {
-        let _ = sync();
+        start_sync();
     }
+}
+
+/// Terminals (bit per window) waiting for the background sync's result.
+static WAITERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Start syncing in the background (the desktop): DHCP, DNS and SNTP run a
+/// slice per frame from `pump`, so no window waits. Nothing happens if a
+/// sync already runs.
+pub fn start_sync() {
+    if let Err(problem) = crate::net::time_begin() {
+        let _ = settle(Err(problem));
+    }
+}
+
+/// Terminal window `owner` wants the result of the running sync.
+pub fn wait_for_sync(owner: u8) {
+    WAITERS.fetch_or(1 << owner.min(31), core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn syncing() -> bool {
+    crate::net::time_busy()
+}
+
+/// Advance the background sync: Some(result) once it ends (the clock is
+/// already set), with the Terminals that asked for it.
+pub fn pump() -> Option<(Result<i64, &'static str>, u32)> {
+    let result = crate::net::time_step(crate::net::STEP_BUDGET)?;
+    let waiters = WAITERS.swap(0, core::sync::atomic::Ordering::Relaxed);
+    Some((settle(result), waiters))
 }
 
 /// Why the last sync failed, if it did.

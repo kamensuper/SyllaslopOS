@@ -1237,7 +1237,22 @@ fn cal(console: &mut Console, _: &Services, args: &str) -> Change {
 }
 
 fn sync(console: &mut Console, _: &Services, _: &str) -> Change {
-    match crate::time::sync() {
+    if crate::user::is_async() {
+        // The desktop: sync in the background; the result comes later.
+        crate::time::start_sync();
+        if crate::time::syncing() {
+            crate::time::wait_for_sync(console.owner);
+            console.log(Tone::Muted, format_args!("Syncing with pool.ntp.org in the background..."));
+        }
+        return Change::Report;
+    }
+    sync_result(console, crate::time::sync());
+    Change::Report
+}
+
+/// Print how a sync went.
+pub fn sync_result(console: &mut Console, result: Result<i64, &'static str>) {
+    match result {
         Ok(unix) => {
             let t = crate::time::at(unix, crate::desktop::prefs::get().offset());
             let mut buf = [0u8; 64];
@@ -1249,7 +1264,6 @@ fn sync(console: &mut Console, _: &Services, _: &str) -> Change {
         }
         Err(problem) => console.log(Tone::Error, format_args!("Could not sync: {problem}")),
     }
-    Change::Report
 }
 
 fn uptime(console: &mut Console, _: &Services, _: &str) -> Change {

@@ -748,6 +748,21 @@ impl<N: Nic> Stack<N> {
     /// (first time only), the DNS lookup and the TCP handshake all run in
     /// `step`, a slice at a time.
     pub fn begin(&mut self, url: &[u8]) -> Result<Fetch, &'static str> {
+        self.begin_with(url, false)
+    }
+
+    /// Start a time sync with `host`: DHCP if needed, DNS, then SNTP, each
+    /// a phase of `step` like a fetch's. `time_step` gives the result.
+    pub fn begin_time(&mut self, host: &[u8]) -> Result<Fetch, &'static str> {
+        let mut url = [0u8; 280];
+        let n = host.len().min(255);
+        url[..7].copy_from_slice(b"http://");
+        url[7..7 + n].copy_from_slice(&host[..n]);
+        url[7 + n] = b'/';
+        self.begin_with(&url[..8 + n], true)
+    }
+
+    fn begin_with(&mut self, url: &[u8], ntp: bool) -> Result<Fetch, &'static str> {
         let parsed = parse_url(url).ok_or("Only http:// and https:// addresses can be fetched.")?;
         if parsed.host.len() > 255 {
             return Err("That address is not a valid host name.");
@@ -795,6 +810,7 @@ impl<N: Nic> Stack<N> {
             offer: ([0; 4], [0; 4]),
             dns_id: 0,
             dns_port: 0,
+            ntp,
         };
         f.host[..parsed.host.len()].copy_from_slice(parsed.host);
         if parsed.secure {
@@ -838,7 +854,11 @@ impl<N: Nic> Stack<N> {
         let mut host = [0u8; 256];
         host[..f.host_len].copy_from_slice(&f.host[..f.host_len]);
         if let Some(ip) = dotted(&host[..f.host_len]) {
-            self.connect(f, ip);
+            if f.ntp {
+                self.ntp_send(f, ip);
+            } else {
+                self.connect(f, ip);
+            }
             return Ok(());
         }
         self.ident = self.ident.wrapping_add(7);
@@ -857,6 +877,29 @@ impl<N: Nic> Stack<N> {
         f.idle = 0;
         f.idle_since = self.nic.millis();
         Ok(())
+    }
+
+    /// Send the SNTP request to `ip` (again, on a retry).
+    fn ntp_send(&mut self, f: &mut Fetch, ip: Ip) {
+        if f.phase != Phase::Ntp {
+            f.tries = 1;
+        }
+        f.ip = ip;
+        self.send_udp(ip, f.sport, 123, &sntp_request());
+        f.phase = Phase::Ntp;
+        f.idle = 0;
+        f.idle_since = self.nic.millis();
+    }
+
+    /// Advance a time sync from `begin_time` by at most `budget` receive
+    /// attempts: None while it runs, then its UNIX seconds or the problem.
+    pub fn time_step(&mut self, f: &mut Fetch, budget: u32) -> Option<Result<i64, &'static str>> {
+        match self.step(f, &mut [], budget) {
+            Step::Pending => None,
+            Step::Done(Err(NTP_DONE)) => Some(Ok(f.now)),
+            Step::Done(Err(e)) => Some(Err(e)),
+            Step::Done(Ok(_)) => Some(Err("The time server did not answer.")),
+        }
     }
 
     /// Send the TCP SYN to `ip`.
@@ -951,9 +994,31 @@ impl<N: Nic> Stack<N> {
                     let reply = &self.frame[at..at + n];
                     let ours = n >= 4 && be16(reply) == f.dns_id;
                     match dns_answer(reply, f.dns_id) {
+                        Some(ip) if f.ntp => self.ntp_send(f, ip),
                         Some(ip) => self.connect(f, ip),
                         None if ours => return self.finish(f, out, Err("The name could not be found (DNS).")),
                         None => {}
+                    }
+                }
+                Phase::Ntp => {
+                    let Some(len) = self.poll() else {
+                        self.nic.pause();
+                        f.idle += 1;
+                        if self.expired(f.idle_since, 2000, f.idle, PATIENCE) {
+                            if f.tries >= 3 {
+                                return self.finish(f, out, Err("The time server did not answer."));
+                            }
+                            f.tries += 1;
+                            let ip = f.ip;
+                            self.ntp_send(f, ip);
+                        }
+                        continue;
+                    };
+                    let Some((at, n)) = self.udp_for(len, f.sport) else { continue };
+                    if let Some(unix) = sntp_parse(&self.frame[at..at + n]) {
+                        f.now = unix;
+                        f.phase = Phase::Finished;
+                        return Step::Done(Err(NTP_DONE));
                     }
                 }
                 Phase::Connecting => {
@@ -1114,6 +1179,10 @@ impl<N: Nic> Stack<N> {
     }
 }
 
+/// How `step` reports a finished time sync (its seconds are in `now`);
+/// `time_step` turns it into the result.
+const NTP_DONE: &str = "time sync done";
+
 /// Receive attempts one `step` makes before handing the CPU back.
 pub const STEP_BUDGET: u32 = 4000;
 
@@ -1123,6 +1192,8 @@ enum Phase {
     Dhcp(u8),
     /// Waiting for the DNS answer.
     Dns,
+    /// A time sync: waiting for the SNTP reply.
+    Ntp,
     Connecting,
     Talking,
     Finished,
@@ -1165,6 +1236,8 @@ pub struct Fetch {
     offer: (Ip, Ip),
     dns_id: u16,
     dns_port: u16,
+    /// A time sync (SNTP to `host`) rather than a page.
+    ntp: bool,
 }
 
 impl Fetch {
@@ -1327,6 +1400,62 @@ pub fn step(out: &mut [u8], budget: u32) -> Step {
 #[cfg(target_os = "none")]
 pub fn progress() -> (usize, bool) {
     fetch_slot().as_ref().map_or((0, false), |f| (f.received(), f.connected()))
+}
+
+/// The one time sync the desktop runs in the background.
+#[cfg(target_os = "none")]
+static mut TIME_SYNC: Option<Fetch> = None;
+
+#[cfg(target_os = "none")]
+fn time_slot() -> &'static mut Option<Fetch> {
+    // SAFETY: as `fetch_slot`.
+    unsafe { &mut *core::ptr::addr_of_mut!(TIME_SYNC) }
+}
+
+/// Start a background time sync with TIME_SERVER (unless one runs).
+#[cfg(target_os = "none")]
+pub fn time_begin() -> Result<(), &'static str> {
+    if time_slot().is_some() {
+        return Ok(());
+    }
+    let f = e1000::with_stack(|stack| stack.begin_time(TIME_SERVER)).unwrap_or(Err("No supported network card was found."))?;
+    *time_slot() = Some(f);
+    Ok(())
+}
+
+/// Advance the background time sync: None while it runs (or waits for a
+/// page fetch to finish, so the two never take each other's frames).
+#[cfg(target_os = "none")]
+pub fn time_step(budget: u32) -> Option<Result<i64, &'static str>> {
+    if fetch_slot().is_some() {
+        return None;
+    }
+    let f = time_slot().as_mut()?;
+    let result = e1000::with_stack(|stack| stack.time_step(f, budget)).unwrap_or(Some(Err("The network card is busy.")));
+    if result.is_some() {
+        *time_slot() = None;
+    }
+    result
+}
+
+#[cfg(target_os = "none")]
+pub fn time_busy() -> bool {
+    time_slot().is_some()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn time_begin() -> Result<(), &'static str> {
+    Err("This build has no network card.")
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn time_step(_budget: u32) -> Option<Result<i64, &'static str>> {
+    None
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn time_busy() -> bool {
+    false
 }
 
 /// Stop the background fetch, if any.

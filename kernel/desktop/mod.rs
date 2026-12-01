@@ -135,6 +135,15 @@ pub fn run(
         }
         desk.pump_media();
         desk.pump_browser();
+        if let Some((result, waiters)) = crate::time::pump() {
+            if desk.time_synced(result, waiters) {
+                let terminal = desk.terminal();
+                console::report(&mut serial, terminal);
+                if terminal.fg.is_none() {
+                    console::serial_prompt(&mut serial, terminal);
+                }
+            }
+        }
         match crate::time::take_report() {
             Some(Ok(moved)) => {
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP time synced {moved:+} s\r\n");

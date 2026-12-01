@@ -41,7 +41,7 @@ fn flag(p: &Prefs, i: usize) -> bool {
 /// Apply a click; returns true when something changed (and was saved).
 pub fn click(body: Rect, x: u32, y: u32) -> bool {
     if sync_button(body).contains(x, y) {
-        let _ = crate::time::sync();
+        crate::time::start_sync();
         return true;
     }
     let mut p = prefs::get();

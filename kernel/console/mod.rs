@@ -1,4 +1,5 @@
 mod commands;
+pub use commands::sync_result;
 mod numbers;
 mod screen;
 mod state;
