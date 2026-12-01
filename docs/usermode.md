@@ -62,6 +62,10 @@ kernel reads or writes through it.
 | 79 | getcwd(buf, len) | |
 | 80 | chdir(path) | |
 | 201 | time() | Unix seconds |
+| 1000 | win_create(w, h, title) | a desktop window with w x h content (max 640 x 480); returns a handle |
+| 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
+| 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
+| 1003 | win_close(win) | close the window |
 
 ## Files
 
@@ -87,6 +91,27 @@ Terminal: the last program is the foreground one, Ctrl+C or `kill` stops
 every program in it, and a final `&` runs it in the background. Only the
 last program's end is reported. A pipeline with a built-in command, or
 with `<` / `>`, runs stage by stage as before.
+
+## Windows from programs
+
+`kernel/user/window.rs` keeps up to 4 program windows. Each has a
+surface of 640 x 480 pixels from the RAM arena (taken on first use, kept
+for the slot) and a queue of 32 events. The desktop opens a window as
+soon as a program asks (its content is the size asked for, the title the
+one given), draws the surface each time a blit comes in, and puts keys
+and clicks in the queue:
+
+    struct Event { kind: u32, a: i32, b: i32, c: u32 }   // 16 bytes
+    kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete
+    kind 2 click: (a, b) in content coordinates, c = button
+
+win_event parks the program until an event arrives (it uses no CPU
+meanwhile). A window goes when the program closes it or ends for any
+reason; closing the window ends the program. `user/syl.rs` has
+win_create, win_blit, win_event, win_close and fill; `/bin/calc` (a
+four-function integer calculator) is the first program built on them.
+Not yet: mouse up/move, resizing, more than one event kind per key
+(no key-up), text drawing in syl.rs (calc carries its own 5 x 7 font).
 
 ## Control flow
 

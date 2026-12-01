@@ -41,6 +41,10 @@ pub mod nr {
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;
     pub const TIME: u64 = 201;
+    pub const WIN_CREATE: u64 = 1000;
+    pub const WIN_BLIT: u64 = 1001;
+    pub const WIN_EVENT: u64 = 1002;
+    pub const WIN_CLOSE: u64 = 1003;
 }
 
 #[inline(always)]
@@ -106,6 +110,52 @@ pub fn create(path: &[u8]) -> i64 {
 /// Open a file for adding to its end, creating it if needed.
 pub fn append(path: &[u8]) -> i64 {
     open_with(path, O_WRONLY | O_CREAT | O_APPEND)
+}
+
+/// An input event from a window (see docs/usermode.md).
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub struct Event {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: u32,
+}
+
+/// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape.
+pub const EV_KEY: u32 = 1;
+/// A mouse button went down at (a, b) in the window.
+pub const EV_DOWN: u32 = 2;
+
+/// Open a desktop window with `w` x `h` pixels of content; a handle or a
+/// negative error. It closes when the program ends.
+pub fn win_create(w: u32, h: u32, title: &[u8]) -> i64 {
+    with_c_path(title, |t| syscall(nr::WIN_CREATE, w as u64, h as u64, t), -36)
+}
+
+/// Show `pixels` (w * h values, 0x00RRGGBB) in window `win`.
+pub fn win_blit(win: u64, pixels: &[u32]) -> i64 {
+    syscall(nr::WIN_BLIT, win, pixels.as_ptr() as u64, 0)
+}
+
+/// Wait for the next event in window `win`: 1 with `event` filled, 0 once
+/// the window has been closed.
+pub fn win_event(win: u64, event: &mut Event) -> i64 {
+    syscall(nr::WIN_EVENT, win, event as *mut Event as u64, 0)
+}
+
+pub fn win_close(win: u64) -> i64 {
+    syscall(nr::WIN_CLOSE, win, 0, 0)
+}
+
+/// Fill a rectangle of a `w`-wide pixel buffer.
+pub fn fill(px: &mut [u32], w: u32, x: u32, y: u32, rw: u32, rh: u32, color: u32) {
+    for row in y..y + rh {
+        let at = (row * w + x) as usize;
+        if let Some(line) = px.get_mut(at..at + rw as usize) {
+            line.fill(color);
+        }
+    }
 }
 
 pub fn close(fd: u64) -> i64 {

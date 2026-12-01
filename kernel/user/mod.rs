@@ -7,6 +7,7 @@
 
 pub mod elf;
 pub mod memory;
+pub mod window;
 #[cfg(target_os = "none")]
 mod process;
 
@@ -59,6 +60,11 @@ pub mod nr {
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;
     pub const TIME: u64 = 201;
+    /// Windows for programs (SyllaslopOS's own numbers, past Linux's).
+    pub const WIN_CREATE: u64 = 1000;
+    pub const WIN_BLIT: u64 = 1001;
+    pub const WIN_EVENT: u64 = 1002;
+    pub const WIN_CLOSE: u64 = 1003;
 }
 
 /// Error numbers, returned negated.

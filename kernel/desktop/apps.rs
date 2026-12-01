@@ -32,6 +32,8 @@ pub enum Program {
     Editor,
     Media,
     Viewer,
+    /// A window of a ring-3 program (inst = its slot in user::window).
+    User,
 }
 
 /// One window: a program and which of its windows (0 for the first).
@@ -118,6 +120,7 @@ impl Program {
     pub fn max_windows(self) -> u8 {
         match self {
             Self::Terminal => TERMINALS as u8,
+            Self::User => crate::user::window::MAX as u8,
             p if p.multi() => EXTRA as u8,
             _ => 1,
         }
@@ -137,6 +140,7 @@ impl Program {
             Self::Editor => "Text Editor",
             Self::Media => "Media Player",
             Self::Viewer => "Image Viewer",
+            Self::User => "Program",
         }
     }
 
@@ -155,6 +159,7 @@ impl Program {
             Self::Editor => "editor",
             Self::Media => "media",
             Self::Viewer => "viewer",
+            Self::User => "program",
         }
     }
 
@@ -174,6 +179,7 @@ impl Program {
             Self::Editor => (660, 480),
             Self::Media => (620, 530),
             Self::Viewer => (680, 560),
+            Self::User => (400, 300),
         }
     }
 
@@ -188,7 +194,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media | Self::Viewer => (
+            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media | Self::Viewer | Self::User => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -615,6 +621,12 @@ impl Apps {
                 b.closed();
             }
         }
+        // Closing a program's window ends the program.
+        if win.program == Program::User {
+            if let Some(pid) = crate::user::window::closed_by_user(usize::from(win.inst)) {
+                crate::user::kill(pid);
+            }
+        }
     }
 
     pub fn opened(&mut self, win: Win, services: &Services) {
@@ -748,6 +760,19 @@ impl Apps {
     pub fn key(&mut self, win: Win, key: Key, services: &Services) -> Reply {
         let program = win.program;
         match program {
+            Program::User => {
+                use crate::user::window;
+                let code = match key {
+                    Key::Char(c) => i32::from(c),
+                    Key::Enter => 13,
+                    Key::Backspace => 8,
+                    Key::Escape => 27,
+                    Key::Delete => 127,
+                    _ => return Reply::Ignored,
+                };
+                window::push(usize::from(win.inst), window::Event { kind: window::EV_KEY, a: code, b: 0, c: 0 });
+                Reply::Ignored
+            }
             Program::Terminal => {
                 let i = usize::from(win.inst);
                 if i >= TERMINALS {
@@ -837,6 +862,12 @@ impl Apps {
     ) -> Reply {
         let program = win.program;
         match program {
+            Program::User => {
+                use crate::user::window;
+                let (dx, dy) = (x.saturating_sub(content.x) as i32, y.saturating_sub(content.y) as i32);
+                window::push(usize::from(win.inst), window::Event { kind: window::EV_DOWN, a: dx, b: dy, c: 1 });
+                Reply::Ignored
+            }
             Program::Monitor => match (0..TABS.len()).find(|&tab| tab_rect(content, tab).contains(x, y)) {
                 Some(tab) => {
                     self.monitor.select(tab, services);
@@ -945,6 +976,22 @@ impl Apps {
     ) {
         let program = win.program;
         match program {
+            Program::User => {
+                use crate::user::window;
+                painter.fill(content, Color(255, 255, 255));
+                let slot = usize::from(win.inst);
+                let (w, h) = window::size(slot);
+                let Some(px) = window::pixels(slot) else { return };
+                let mut row = [Color(0, 0, 0); window::MAX_W as usize];
+                let cols = w.min(content.w) as usize;
+                for y in 0..h.min(content.h) {
+                    let line = &px[(y * w * 4) as usize..][..cols * 4];
+                    for (i, c) in row[..cols].iter_mut().enumerate() {
+                        *c = Color(line[i * 4 + 2], line[i * 4 + 1], line[i * 4]);
+                    }
+                    painter.pixels(content.x, content.y + y, &row[..cols]);
+                }
+            }
             Program::Terminal => {
                 let i = usize::from(win.inst).min(TERMINALS - 1);
                 let Some(console) = self.console_ref(win.inst) else {

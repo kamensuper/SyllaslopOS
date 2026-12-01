@@ -45,6 +45,7 @@ impl Icon {
             Program::Editor => Self::Editor,
             Program::Media => Self::Media,
             Program::Viewer => Self::Viewer,
+            Program::User => Self::Terminal,
         }
     }
 }
@@ -171,6 +172,7 @@ pub fn caption(program: Program) -> &'static str {
         Program::Editor => "Editor",
         Program::Media => "Media",
         Program::Viewer => "Pictures",
+        Program::User => "Program",
     }
 }
 

@@ -1,0 +1,250 @@
+//! Windows for ring-3 programs. A program asks for one with `win_create`;
+//! the desktop opens it as a `Program::User` window, draws its surface
+//! (filled by `win_blit`) and queues its input for `win_event`. The table
+//! holds 4 windows; each surface is MAX_W x MAX_H BGRX, carved from the
+//! arena on first use and kept for the slot.
+
+pub const MAX: usize = 4;
+pub const MAX_W: u32 = 640;
+pub const MAX_H: u32 = 480;
+const QUEUE: usize = 32;
+const SURFACE: usize = (MAX_W * MAX_H * 4) as usize;
+
+/// One input event, as the program receives it (16 bytes).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(C)]
+pub struct Event {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: u32,
+}
+
+/// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape,
+/// 127 Delete.
+pub const EV_KEY: u32 = 1;
+/// A mouse button went down at (a, b) in the window's content.
+pub const EV_DOWN: u32 = 2;
+
+/// A ring of events; when full the newest is dropped.
+#[derive(Clone, Copy)]
+pub struct Queue {
+    ev: [Event; QUEUE],
+    head: usize,
+    len: usize,
+}
+
+impl Queue {
+    pub const EMPTY: Self = Self { ev: [Event { kind: 0, a: 0, b: 0, c: 0 }; QUEUE], head: 0, len: 0 };
+
+    pub fn push(&mut self, e: Event) -> bool {
+        if self.len == QUEUE {
+            return false;
+        }
+        self.ev[(self.head + self.len) % QUEUE] = e;
+        self.len += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<Event> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.ev[self.head];
+        self.head = (self.head + 1) % QUEUE;
+        self.len -= 1;
+        Some(e)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    used: bool,
+    pid: u32,
+    w: u32,
+    h: u32,
+    title: [u8; 32],
+    title_len: usize,
+    surface: usize,
+    queue: Queue,
+    /// The desktop has a window for it.
+    shown: bool,
+    dirty: bool,
+}
+
+impl Slot {
+    const EMPTY: Self = Self { used: false, pid: 0, w: 0, h: 0, title: [0; 32], title_len: 0, surface: 0, queue: Queue::EMPTY, shown: false, dirty: false };
+}
+
+static mut SLOTS: [Slot; MAX] = [Slot::EMPTY; MAX];
+
+fn slots() -> &'static mut [Slot; MAX] {
+    // SAFETY: one CPU; the kernel never re-enters this module.
+    unsafe { &mut *core::ptr::addr_of_mut!(SLOTS) }
+}
+
+fn owned(slot: usize, pid: u32) -> Option<&'static mut Slot> {
+    slots().get_mut(slot).filter(|s| s.used && s.pid == pid)
+}
+
+/// A window of `w` x `h` for process `pid`; its slot, or an error message.
+pub fn create(pid: u32, w: u32, h: u32, title: &[u8]) -> Result<usize, &'static str> {
+    if w == 0 || h == 0 || w > MAX_W || h > MAX_H {
+        return Err("bad window size");
+    }
+    let i = slots().iter().position(|s| !s.used && !s.shown).ok_or("too many program windows")?;
+    let s = &mut slots()[i];
+    if s.surface == 0 {
+        s.surface = crate::arena::ram().slice::<u8>(SURFACE).ok_or("no memory for the window")?.as_mut_ptr() as usize;
+    }
+    let n = title.len().min(32);
+    *s = Slot { used: true, pid, w, h, title: [0; 32], title_len: n, surface: s.surface, queue: Queue::EMPTY, shown: false, dirty: true };
+    s.title[..n].copy_from_slice(&title[..n]);
+    surface_mut(i)[..(w * h * 4) as usize].fill(0xff);
+    Ok(i)
+}
+
+fn surface_mut(slot: usize) -> &'static mut [u8] {
+    let s = &slots()[slot];
+    // SAFETY: SURFACE bytes of arena memory owned by the slot.
+    unsafe { core::slice::from_raw_parts_mut(s.surface as *mut u8, SURFACE) }
+}
+
+/// The bytes a blit by `pid` to `slot` goes into (w * h * 4).
+pub fn blit_target(slot: usize, pid: u32) -> Option<&'static mut [u8]> {
+    let s = owned(slot, pid)?;
+    s.dirty = true;
+    let n = (s.w * s.h * 4) as usize;
+    Some(&mut surface_mut(slot)[..n])
+}
+
+/// The next event for `pid`'s window: Ok(Some), Ok(None) (wait), or Err
+/// when the window is gone.
+pub fn next_event(slot: usize, pid: u32) -> Result<Option<Event>, ()> {
+    match owned(slot, pid) {
+        Some(s) => Ok(s.queue.pop()),
+        None => Err(()),
+    }
+}
+
+/// Whether a program waiting on `slot` can run again.
+pub fn ready(slot: usize, pid: u32) -> bool {
+    owned(slot, pid).is_none_or(|s| !s.queue.is_empty())
+}
+
+pub fn close(slot: usize, pid: u32) -> bool {
+    match owned(slot, pid) {
+        Some(s) => {
+            s.used = false;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Process `pid` ended: its windows go.
+pub fn close_owned(pid: u32) {
+    for s in slots().iter_mut() {
+        if s.used && s.pid == pid {
+            s.used = false;
+        }
+    }
+}
+
+// The desktop's side.
+
+/// A window waiting to be opened, now marked shown.
+pub fn take_new() -> Option<usize> {
+    let i = slots().iter().position(|s| s.used && !s.shown)?;
+    slots()[i].shown = true;
+    Some(i)
+}
+
+/// A shown window whose program closed it or ended.
+pub fn take_gone() -> Option<usize> {
+    let i = slots().iter().position(|s| !s.used && s.shown)?;
+    slots()[i].shown = false;
+    Some(i)
+}
+
+/// The desktop closed window `slot`: the program loses it.
+pub fn closed_by_user(slot: usize) -> Option<u32> {
+    let s = slots().get_mut(slot)?;
+    s.shown = false;
+    s.used.then(|| {
+        s.used = false;
+        s.pid
+    })
+}
+
+pub fn size(slot: usize) -> (u32, u32) {
+    slots().get(slot).map_or((0, 0), |s| (s.w, s.h))
+}
+
+pub fn title(slot: usize) -> &'static [u8] {
+    slots().get(slot).map_or(&b""[..], |s| &s.title[..s.title_len])
+}
+
+/// The window's pixels (BGRX rows of w * 4 bytes), if it is in use.
+pub fn pixels(slot: usize) -> Option<&'static [u8]> {
+    let s = slots().get(slot).filter(|s| s.used && s.surface != 0)?;
+    let n = (s.w * s.h * 4) as usize;
+    Some(&surface_mut(slot)[..n])
+}
+
+/// Whether a blit came in since the last call.
+pub fn take_dirty(slot: usize) -> bool {
+    slots().get_mut(slot).is_some_and(|s| core::mem::take(&mut s.dirty) && s.used)
+}
+
+pub fn push(slot: usize, e: Event) {
+    if let Some(s) = slots().get_mut(slot).filter(|s| s.used) {
+        s.queue.push(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_queue_keeps_order_and_drops_when_full() {
+        let mut q = Queue::EMPTY;
+        assert!(q.pop().is_none());
+        for i in 0..QUEUE as i32 {
+            assert!(q.push(Event { kind: EV_KEY, a: i, b: 0, c: 0 }));
+        }
+        assert!(!q.push(Event { kind: EV_KEY, a: 99, b: 0, c: 0 }), "full");
+        for i in 0..QUEUE as i32 {
+            assert_eq!(q.pop().unwrap().a, i);
+        }
+        assert!(q.is_empty());
+        q.push(Event { kind: EV_DOWN, a: 5, b: 6, c: 1 });
+        assert_eq!(q.pop(), Some(Event { kind: EV_DOWN, a: 5, b: 6, c: 1 }));
+    }
+
+    #[test]
+    fn windows_belong_to_their_process() {
+        let a = create(7, 100, 50, b"calc").unwrap();
+        assert_eq!(take_new(), Some(a));
+        assert_eq!(size(a), (100, 50));
+        assert_eq!(title(a), b"calc");
+        assert!(blit_target(a, 8).is_none(), "another process");
+        assert_eq!(blit_target(a, 7).unwrap().len(), 100 * 50 * 4);
+        assert!(take_dirty(a));
+        assert!(!ready(a, 7), "no events yet");
+        push(a, Event { kind: EV_KEY, a: b'5' as i32, b: 0, c: 0 });
+        assert!(ready(a, 7));
+        assert_eq!(next_event(a, 7).unwrap().unwrap().a, b'5' as i32);
+        assert_eq!(next_event(a, 8), Err(()));
+        close_owned(7);
+        assert_eq!(take_gone(), Some(a));
+        assert!(ready(a, 7), "a waiter wakes when its window goes");
+        assert!(create(1, 0, 10, b"").is_err());
+        assert!(create(1, MAX_W + 1, 10, b"").is_err());
+    }
+}

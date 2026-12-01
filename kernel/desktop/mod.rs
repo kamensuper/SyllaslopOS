@@ -120,7 +120,12 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
             }
         }
-        if desk.pump_programs() {
+        let mut program_fx = Effects::default();
+        let terminal_changed = desk.pump_programs(&services, &mut program_fx);
+        if program_fx.notice.is_some() {
+            settle(&mut serial, &mut keyboard, &mut desk, program_fx, false);
+        }
+        if terminal_changed {
             // Program output reaches COM1 like command output.
             let terminal = desk.terminal();
             console::report(&mut serial, terminal);

@@ -225,6 +225,8 @@ enum State {
     Sleeping(u64),
     /// Reading an empty pipe (true) or writing a full one (false).
     Pipe(bool),
+    /// Waiting for an event in its window (slot).
+    Event(u8),
 }
 
 /// A pipe between two programs of a pipeline: a ring buffer.
@@ -730,6 +732,58 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
         }
         nr::TIME => crate::time::now().unwrap_or(0),
+        nr::WIN_CREATE => {
+            let mut title = [0u8; 32];
+            let n = match user_path(p, c) {
+                Ok(path) => {
+                    let name = path.name();
+                    let n = name.len().min(32);
+                    title[..n].copy_from_slice(&name[..n]);
+                    n
+                }
+                Err(_) => 0,
+            };
+            match super::window::create(p.pid, a as u32, b as u32, &title[..n]) {
+                Ok(slot) => slot as i64,
+                Err(_) => -EINVAL,
+            }
+        }
+        nr::WIN_BLIT => {
+            let Some(target) = super::window::blit_target(a as usize, p.pid) else {
+                return -EBADF;
+            };
+            if !p.space.check(b, target.len() as u64, false) {
+                return -EFAULT;
+            }
+            p.space.read(b, target);
+            0
+        }
+        nr::WIN_EVENT => {
+            const SIZE: u64 = core::mem::size_of::<super::window::Event>() as u64;
+            if !p.space.check(b, SIZE, true) {
+                return -EFAULT;
+            }
+            match super::window::next_event(a as usize, p.pid) {
+                Err(()) => 0, // the window is gone
+                Ok(Some(e)) => {
+                    let mut raw = [0u8; 16];
+                    raw[..4].copy_from_slice(&e.kind.to_le_bytes());
+                    raw[4..8].copy_from_slice(&e.a.to_le_bytes());
+                    raw[8..12].copy_from_slice(&e.b.to_le_bytes());
+                    raw[12..].copy_from_slice(&e.c.to_le_bytes());
+                    p.space.write(b, &raw);
+                    1
+                }
+                Ok(None) if p.owner == 255 => 0,
+                Ok(None) => {
+                    p.state = State::Event(a as u8);
+                    park(p, f);
+                }
+            }
+        }
+        nr::WIN_CLOSE => {
+            if super::window::close(a as usize, p.pid) { 0 } else { -EBADF }
+        }
         _ => -ENOSYS,
     }
 }
@@ -1045,6 +1099,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
 fn release(slot: usize) {
     let p = &mut procs()[slot];
     close_all(p);
+    super::window::close_owned(p.pid);
     if p.pin != NO_PIPE {
         ends(p.pin).1 = false;
         p.pin = NO_PIPE;
@@ -1157,6 +1212,7 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
                 State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
                 State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
                 State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
+                State::Event(w) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
                 State::Runnable => {}
                 _ => continue,
             }
@@ -1246,7 +1302,7 @@ pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
         let stat = match p.state {
             State::Free => continue,
             State::Runnable => 'R',
-            State::Input | State::Sleeping(_) | State::Pipe(_) => 'S',
+            State::Input | State::Sleeping(_) | State::Pipe(_) | State::Event(_) => 'S',
         };
         each(p.pid, stat, p.ticks, &p.name[..p.name_len], p.owner);
     }

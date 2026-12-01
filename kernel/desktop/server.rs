@@ -500,10 +500,18 @@ impl Server {
             }
             let focused = index + 1 == self.depth;
             shadow(&mut painter.clipped(work), window.frame, focused);
+            // A program's window carries the title the program gave.
+            let title = match window.program {
+                Program::User => core::str::from_utf8(crate::user::window::title(usize::from(window.inst)))
+                    .ok()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("Program"),
+                p => p.title(),
+            };
             self.decorator.draw(
                 &mut painter,
                 window.frame,
-                window.program.title(),
+                title,
                 focused,
                 self.hot
                     .filter(|&(program, _)| program == window.program)
@@ -816,16 +824,58 @@ impl Server {
     }
 
     /// Keep music playing; repaint the player while it is open.
-    /// Give running programs their share of the CPU and show their output.
-    /// True when the first Terminal (the one COM1 mirrors) changed.
-    pub fn pump_programs(&mut self) -> bool {
+    /// Give running programs their share of the CPU and show their output;
+    /// open, repaint and close the windows they asked for. True when the
+    /// first Terminal (the one COM1 mirrors) changed.
+    pub fn pump_programs(&mut self, services: &Services, fx: &mut Effects) -> bool {
+        use crate::user::window;
         let changed = self.apps.pump_programs();
         for inst in 0..super::apps::TERMINALS as u8 {
             if changed & (1 << inst) != 0 {
                 self.damage_content(Win { program: Program::Terminal, inst });
             }
         }
+        while let Some(slot) = window::take_new() {
+            self.open_user(slot as u8, services, fx);
+        }
+        while let Some(slot) = window::take_gone() {
+            self.close(Win { program: Program::User, inst: slot as u8 }, fx);
+        }
+        for slot in 0..window::MAX as u8 {
+            if window::take_dirty(usize::from(slot)) {
+                self.damage_content(Win { program: Program::User, inst: slot });
+            }
+        }
         changed & 1 != 0
+    }
+
+    /// Open the window a program asked for: its content is the size it
+    /// gave, the frame adds the decorations.
+    fn open_user(&mut self, slot: u8, services: &Services, fx: &mut Effects) {
+        let win = Win { program: Program::User, inst: slot };
+        if self.depth == WINDOWS || self.index_win(win).is_some() {
+            return;
+        }
+        let (cw, ch) = crate::user::window::size(usize::from(slot));
+        let probe = Rect::new(0, 0, 1000, 1000);
+        let inner = self.decorator.content(probe);
+        let area = self.work_area();
+        let w = (cw + probe.w - inner.w).min(area.w);
+        let h = (ch + probe.h - inner.h).min(area.h);
+        let (x, y) = Program::User.place(area, w, h);
+        let step = 28 * u32::from(slot);
+        let x = (x + step).min(area.right().saturating_sub(w));
+        let y = (y + step).min(area.bottom().saturating_sub(h));
+        let frame = Rect::new(x, y, w, h);
+        if let Some(previous) = self.top_frame() {
+            self.damage.add(shadowed(previous));
+        }
+        self.stack[self.depth] = Window { program: Program::User, inst: slot, frame, hidden: false, restore: None };
+        self.depth += 1;
+        self.apps.opened(win, services);
+        self.damage.add(shadowed(frame));
+        self.damage_dock();
+        fx.notice = Some(Notice::Opened(Program::User));
     }
 
     pub fn pump_media(&mut self) {
