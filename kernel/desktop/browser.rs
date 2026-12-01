@@ -33,6 +33,8 @@ struct Fetching {
     redirects: u8,
     /// The progress last shown in the status line.
     shown: usize,
+    /// A page image (its src as written), not a page.
+    image: Option<([u8; 192], usize)>,
 }
 
 /// "<lead><url> ..." for the status line.
@@ -73,6 +75,9 @@ pub struct Browser {
     view_h: u32,
     /// Which window this is (0 the first).
     id: u8,
+    /// Page images still to fetch from the network: next wanted index,
+    /// how many were fetched, how many there were. None when idle.
+    images: Option<(usize, usize, usize)>,
 }
 
 /// The network card serves one fetch at a time: the window running it.
@@ -161,6 +166,7 @@ impl Browser {
             width: 720,
             view_h: 400,
             id: 0,
+            images: None,
         }
     }
 
@@ -234,6 +240,7 @@ impl Browser {
     /// Navigate: `about:` and `file://` pages at once; network addresses
     /// on the next frame, after the address bar and status show them.
     pub fn request(&mut self, url: &[u8], remember: bool) {
+        self.images = None;
         if self.fetching.take().is_some() && net_owner() == self.id {
             net::abandon();
             set_net_owner(NO_OWNER);
@@ -259,6 +266,7 @@ impl Browser {
         if self.fetching.is_some() && net_owner() != self.id {
             // Another window started a load and took the network.
             self.fetching = None;
+            self.images = None;
             self.set_status(b"Stopped: another Wander window is loading.");
             return true;
         }
@@ -274,6 +282,8 @@ impl Browser {
                 }
             };
             return match net::step(out, net::STEP_BUDGET) {
+                // An image keeps its "Loading images k/n ..." line.
+                net::Step::Pending if f.image.is_some() => false,
                 net::Step::Pending => {
                     let (got, connected) = net::progress();
                     let shown = if connected { 1 + got / 1024 } else { 0 };
@@ -295,6 +305,27 @@ impl Browser {
                     self.set_status(&line[..n]);
                     true
                 }
+                net::Step::Done(result) if f.image.is_some() => {
+                    self.fetching = None;
+                    let (src, n) = f.image.unwrap_or(([0; 192], 0));
+                    let body = match (&result, in_big) {
+                        (Ok(r), true) if r.status < 400 => r.body_len,
+                        _ => 0,
+                    };
+                    let width = self.width;
+                    if let (Some(page), Some(big)) = (self.page.as_deref_mut(), self.big.as_deref()) {
+                        let (_, scratch) = super::viewer::decode_buffers();
+                        if add_image(page, &src[..n], &big[..body.min(big.len())], scratch) {
+                            page.layout(width);
+                        }
+                    }
+                    if let Some(q) = self.images.as_mut() {
+                        q.1 += 1;
+                    }
+                    self.next_image();
+                    self.clamp();
+                    true
+                }
                 net::Step::Done(result) => {
                     self.fetching = None;
                     self.download_next = f.download;
@@ -303,9 +334,61 @@ impl Browser {
                 }
             };
         }
-        let Some((url, n, remember)) = self.pending.take() else { return false };
+        let Some((url, n, remember)) = self.pending.take() else {
+            // The page is up: start on its network images.
+            if self.images.is_some() {
+                self.next_image();
+                return true;
+            }
+            return false;
+        };
         self.go(&url[..n], remember);
         true
+    }
+
+    /// Start fetching the next network image of the page, or finish.
+    fn next_image(&mut self) {
+        // Scan from the start each time: a relayout drops loaded images
+        // from the wanted list, so indices shift; loaded and failed ones
+        // are skipped by `find`.
+        let Some((_, done, total)) = self.images else { return };
+        let mut i = 0;
+        let Some(page) = self.page.as_deref() else {
+            self.images = None;
+            return;
+        };
+        while i < page.out.nwanted {
+            let mut src = [0u8; 192];
+            let n = copy(&mut src, page.out.wanted(i));
+            i += 1;
+            if page.images.find(&src[..n]).is_some() {
+                continue;
+            }
+            let mut url = [0u8; 256];
+            let u = web::resolve(page.url(), &src[..n], &mut url);
+            if !starts(&url[..u], b"http://") {
+                continue;
+            }
+            set_net_owner(self.id);
+            if net::begin(&url[..u]).is_err() {
+                continue;
+            }
+            self.images = Some((i, done, total));
+            self.fetching = Some(Fetching { url, len: u, remember: false, download: false, redirects: 0, shown: usize::MAX, image: Some((src, n)) });
+            let mut line = [0u8; 120];
+            let mut digits = [0u8; 24];
+            let mut m = copy(&mut line, b"Loading images ");
+            let k = web::format_number((done + 1) as i64, &mut digits);
+            m += copy(&mut line[m..], &digits[..k]);
+            m += copy(&mut line[m..], b"/");
+            let k = web::format_number(total as i64, &mut digits);
+            m += copy(&mut line[m..], &digits[..k]);
+            m += copy(&mut line[m..], b" ...");
+            self.set_status(&line[..m]);
+            return;
+        }
+        self.images = None;
+        self.set_status(b"Done");
     }
 
     /// The line about the last finished load, once.
@@ -353,7 +436,7 @@ impl Browser {
             set_net_owner(self.id);
             match net::begin(&target[..len]) {
                 Ok(()) => {
-                    self.fetching = Some(Fetching { url: target, len, remember, download: force_download, redirects: 0, shown: usize::MAX });
+                    self.fetching = Some(Fetching { url: target, len, remember, download: force_download, redirects: 0, shown: usize::MAX, image: None });
                     self.address_len = copy(&mut self.address, &target[..len]);
                     self.editing = false;
                     self.status_len = status_line(&mut self.status, b"Connecting to ", &target[..len]);
@@ -432,7 +515,7 @@ impl Browser {
                     set_net_owner(self.id);
                     match net::begin(&next[..n]) {
                         Ok(()) => {
-                            self.fetching = Some(Fetching { url: next, len: n, remember: false, download: force_download, redirects: redirects + 1, shown: usize::MAX });
+                            self.fetching = Some(Fetching { url: next, len: n, remember: false, download: force_download, redirects: redirects + 1, shown: usize::MAX, image: None });
                             self.address_len = copy(&mut self.address, &next[..n]);
                             self.status_len = status_line(&mut self.status, b"Redirected to ", &next[..n]);
                             return;
@@ -535,9 +618,16 @@ impl Browser {
         }
         page.set_url(&url_now[..len]);
         page.layout(width);
-        if load_images(page) {
+        let (local, remote) = load_images(page);
+        if local {
             page.layout(width);
         }
+        // Network images come after the page shows, one at a time (into
+        // the shared buffer, which a local page has not needed so far).
+        if remote > 0 && big.is_none() {
+            *big = shared_big();
+        }
+        self.images = (remote > 0 && big.is_some()).then_some((0, 0, remote));
         self.address_len = copy(&mut self.address, &url_now[..len]);
         self.scroll = 0;
         self.editing = false;
@@ -976,10 +1066,12 @@ impl Browser {
     }
 }
 
-/// Fetch and decode the images the last layout asked for (PNG, from
-/// `file://` or `http://`). Returns whether any were added.
-fn load_images(page: &mut web::Page) -> bool {
+/// Load the `file://` images the last layout asked for at once (the disk
+/// is quick); count the `http://` ones, which `pump` fetches in the
+/// background. Returns (any added, network images waiting).
+fn load_images(page: &mut web::Page) -> (bool, usize) {
     let mut added = false;
+    let mut remote = 0;
     for i in 0..page.out.nwanted {
         let mut src = [0u8; 192];
         let n = copy(&mut src, page.out.wanted(i));
@@ -990,6 +1082,10 @@ fn load_images(page: &mut web::Page) -> bool {
         let mut url = [0u8; 256];
         let u = web::resolve(page.url(), src, &mut url);
         let url = &url[..u];
+        if starts(url, b"http://") {
+            remote += 1;
+            continue;
+        }
         let (file, scratch) = super::viewer::decode_buffers();
         let len = if starts(url, b"file://") {
             storage::with_fs(|fs| {
@@ -998,33 +1094,36 @@ fn load_images(page: &mut web::Page) -> bool {
                 fs.read(&entry, 0, &mut file[..size]).ok()
             })
             .flatten()
-        } else if starts(url, b"http://") {
-            net::get(url, file).ok().filter(|r| r.status < 400).map(|r| r.body_len)
         } else {
             None
         };
-        let data = &file[..len.unwrap_or(0)];
-        let is_jpeg = data.starts_with(&[0xFF, 0xD8]);
-        let size = if is_jpeg {
-            jpeg::info(data).ok().map(|i| (i.width, i.height))
-        } else {
-            png::info(data).ok().map(|i| (i.width, i.height))
-        };
-        added |= page.images.add(src, size, |pixels, k| {
-            let w = size.map_or(1, |s| s.0.div_ceil(k));
-            let mut put = |x: u32, y: u32, p: [u8; 4]| {
-                if x % k == 0 && y % k == 0 {
-                    let at = (((y / k) * w + x / k) * 3) as usize;
-                    let a = p[3] as u16;
-                    for c in 0..3 {
-                        pixels[at + c] = ((p[c] as u16 * a + 255 * (255 - a)) / 255) as u8;
-                    }
-                }
-            };
-            if is_jpeg { jpeg::decode(data, &mut put).is_ok() } else { png::decode(data, scratch, &mut put).is_ok() }
-        });
+        added |= add_image(page, src, &file[..len.unwrap_or(0)], scratch);
     }
-    added
+    (added, remote)
+}
+
+/// Decode `data` (PNG or baseline JPEG) as the page image `src`. An
+/// empty or broken `data` still records the image, as failed.
+fn add_image(page: &mut web::Page, src: &[u8], data: &[u8], scratch: &mut [u8]) -> bool {
+    let is_jpeg = data.starts_with(&[0xFF, 0xD8]);
+    let size = if is_jpeg {
+        jpeg::info(data).ok().map(|i| (i.width, i.height))
+    } else {
+        png::info(data).ok().map(|i| (i.width, i.height))
+    };
+    page.images.add(src, size, |pixels, k| {
+        let w = size.map_or(1, |s| s.0.div_ceil(k));
+        let mut put = |x: u32, y: u32, p: [u8; 4]| {
+            if x % k == 0 && y % k == 0 {
+                let at = (((y / k) * w + x / k) * 3) as usize;
+                let a = p[3] as u16;
+                for c in 0..3 {
+                    pixels[at + c] = ((p[c] as u16 * a + 255 * (255 - a)) / 255) as u8;
+                }
+            }
+        };
+        if is_jpeg { jpeg::decode(data, &mut put).is_ok() } else { png::decode(data, scratch, &mut put).is_ok() }
+    })
 }
 
 /// Save `data` to /Downloads under the last part of `url`'s path.
