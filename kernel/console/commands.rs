@@ -168,38 +168,6 @@ const fn cmd(
 
 pub static REGISTRY: &[Command] = &[
     cmd(
-        "date",
-        "date",
-        "Show the local date, time and time zone",
-        Args::None,
-        Need::Base,
-        date,
-    ),
-    cmd(
-        "tz",
-        "tz [utc | +3 | -3:30]",
-        "Show or set the time zone (a fixed offset from UTC)",
-        Args::Text,
-        Need::Base,
-        tz,
-    ),
-    cmd(
-        "cal",
-        "cal [month [year]]",
-        "Show a month calendar (weeks start on Monday)",
-        Args::Text,
-        Need::Base,
-        cal,
-    ),
-    cmd(
-        "sync",
-        "sync",
-        "Set the clock from internet time (pool.ntp.org)",
-        Args::None,
-        Need::Base,
-        sync,
-    ),
-    cmd(
         "help",
         "help [filter]",
         "Search the command reference",
@@ -374,6 +342,38 @@ pub static REGISTRY: &[Command] = &[
         Args::Choices(&["confirm"]),
         Need::Base,
         halt,
+    ),
+    cmd(
+        "date",
+        "date",
+        "Show the local date, time and time zone",
+        Args::None,
+        Need::Base,
+        date,
+    ),
+    cmd(
+        "tz",
+        "tz [utc | +3 | -3:30]",
+        "Show or set the time zone (a fixed offset from UTC)",
+        Args::Text,
+        Need::Base,
+        tz,
+    ),
+    cmd(
+        "cal",
+        "cal [month [year]]",
+        "Show a month calendar (weeks start on Monday)",
+        Args::Text,
+        Need::Base,
+        cal,
+    ),
+    cmd(
+        "timesync",
+        "timesync",
+        "Set the clock from internet time (pool.ntp.org)",
+        Args::None,
+        Need::Base,
+        sync,
     ),
 ];
 
@@ -863,7 +863,7 @@ fn date(console: &mut Console, _: &Services, _: &str) -> Change {
     match (crate::time::since_sync(), crate::time::sync_error()) {
         (Some(ms), _) => console.log(Tone::Muted, format_args!("Synced {} min ago from pool.ntp.org.", ms / 60_000)),
         (None, Some(problem)) => console.log(Tone::Muted, format_args!("Not synced: {problem}")),
-        (None, None) => console.log(Tone::Muted, format_args!("Not synced: using the PC clock. Try sync.")),
+        (None, None) => console.log(Tone::Muted, format_args!("Not synced: using the PC clock. Try timesync.")),
     }
     Change::Report
 }
