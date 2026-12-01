@@ -134,6 +134,7 @@ pub fn run(
             serial.write(&line[..n]);
             serial.write(b"\r\n");
         }
+        desk.blink(clock.now_ms());
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(crate::time::now());

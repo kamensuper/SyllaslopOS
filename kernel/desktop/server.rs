@@ -137,6 +137,10 @@ pub struct Server {
     pointer_enabled: bool,
     buttons: Buttons,
     drag: Option<Drag>,
+    /// A text selection being dragged out in this program's window.
+    selecting: Option<Program>,
+    /// The cursor blink phase last drawn (see `blink`).
+    blink_on: bool,
     /// The title bar control under the pointer, drawn lit.
     hot: Option<(Program, Hit)>,
     /// The Dock task tile under the pointer (for its tooltip).
@@ -172,6 +176,8 @@ impl Server {
             pointer_enabled,
             buttons: Buttons::default(),
             drag: None,
+            selecting: None,
+            blink_on: true,
             hot: None,
             dock_hover: None,
             clock_hover: false,
@@ -354,6 +360,21 @@ impl Server {
             self.context_motion(x, y, pressed || secondary, services, &mut fx);
             return fx;
         }
+        if motion.wheel != 0 {
+            self.wheel(x, y, motion.wheel, services, &mut fx);
+        }
+        if let Some(program) = self.selecting {
+            if motion.buttons.left {
+                if let Some(index) = self.index(program) {
+                    let content = self.decorator.content(self.stack[index].frame);
+                    if self.apps.select_to(program, content, x, y) {
+                        self.damage_content(program);
+                    }
+                }
+                return fx;
+            }
+            self.selecting = None;
+        }
         if secondary && self.drag.is_none() {
             self.open_context(x, y);
             return fx;
@@ -365,6 +386,28 @@ impl Server {
             None => {}
         }
         fx
+    }
+
+    /// The wheel scrolls the window under the pointer.
+    fn wheel(&mut self, x: u32, y: u32, notches: i32, services: &Services, fx: &mut Effects) {
+        let window = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
+        if let Some(window) = window {
+            let reply = self.apps.wheel(window.program, notches);
+            self.apply(window.program, reply, services, fx);
+        }
+    }
+
+    /// Blink the Terminal's cursor: call often with the time in ms.
+    pub fn blink(&mut self, now_ms: u64) {
+        let on = self.apps.cursor_on(now_ms);
+        if on != self.blink_on {
+            self.blink_on = on;
+            if self.focused() == Some(Program::Terminal) {
+                if let Some(rect) = self.apps.cursor_rect() {
+                    self.damage.add(rect);
+                }
+            }
+        }
     }
 
     /// A clock reading in UNIX seconds (`time::now`). `None` means it could
@@ -951,6 +994,9 @@ impl Server {
             }
             Hit::Content => {
                 let content = self.decorator.content(window.frame);
+                if self.apps.select_start(window.program, content, x, y) {
+                    self.selecting = Some(window.program);
+                }
                 let reply = self.apps.click(window.program, content, x, y, services);
                 self.apply(window.program, reply, services, fx);
             }
@@ -1076,6 +1122,7 @@ mod tests {
                 left,
                 ..Buttons::default()
             },
+            wheel: 0,
         }
     }
 
@@ -1176,6 +1223,7 @@ mod tests {
                 right: down,
                 ..Buttons::default()
             },
+            wheel: 0,
         };
         point(&mut desk, &services, 600, 400);
         desk.motion(right(true), &services);
@@ -1414,12 +1462,12 @@ mod tests {
         desk.open(Program::Files, &services);
         let tile = dock::task(screen, 1, 2);
         let (cx, cy) = desk.cursor;
-        desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default() }, &services);
+        desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default(), wheel: 0 }, &services);
         assert_eq!(desk.dock_hover, Some(1));
         let tip = dock::tooltip(screen, 1, 2, Program::Media.title().as_bytes());
         assert!(tip.y >= dock::bar(screen).bottom(), "below a top Dock");
         assert!(desk.damage.rects().iter().any(|r| r.intersect(tip) == tip), "the tooltip area is repainted");
-        desk.motion(Motion { dx: 0, dy: 300, buttons: Default::default() }, &services);
+        desk.motion(Motion { dx: 0, dy: 300, buttons: Default::default(), wheel: 0 }, &services);
         assert_eq!(desk.dock_hover, None);
     }
 }

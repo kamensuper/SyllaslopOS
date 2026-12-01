@@ -181,6 +181,12 @@ pub struct Apps {
     pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
+    /// The Terminal's mouse selection (anchor, end).
+    sel: Option<(Pos, Pos)>,
+    /// When a key last reached the Terminal: the cursor stays on while typing.
+    last_key_ms: u64,
+    /// Where the Terminal's cursor was last drawn, for blinking.
+    cursor_at: core::cell::Cell<Option<Rect>>,
 }
 
 impl Apps {
@@ -201,6 +207,9 @@ impl Apps {
             editor: Editor::new(),
             media: Media::new(),
             appearance_page: 0,
+            sel: None,
+            last_key_ms: 0,
+            cursor_at: core::cell::Cell::new(None),
         }
     }
 
@@ -224,6 +233,56 @@ impl Apps {
             }
         }
         self.terminal.tap = Some(tap);
+    }
+
+    /// A mouse press in a window's content: the Terminal starts a selection.
+    pub fn select_start(&mut self, program: Program, content: Rect, x: u32, y: u32) -> bool {
+        if program != Program::Terminal || self.terminal.view != View::Activity {
+            return false;
+        }
+        let had = self.sel.is_some();
+        let l = layout(&self.terminal, content, &self.style());
+        self.sel = hit(&l, x, y).map(|p| (p, p));
+        self.sel.is_some() || had
+    }
+
+    /// The pointer moved with the button down; returns whether to repaint.
+    pub fn select_to(&mut self, program: Program, content: Rect, x: u32, y: u32) -> bool {
+        let Some((anchor, end)) = self.sel else {
+            return false;
+        };
+        if program != Program::Terminal {
+            return false;
+        }
+        let l = layout(&self.terminal, content, &self.style());
+        match hit(&l, x, y) {
+            Some(p) if p != end => {
+                self.sel = Some((anchor, p));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Wheel notches over a window: the Terminal scrolls three lines each.
+    pub fn wheel(&mut self, program: Program, notches: i32) -> Reply {
+        if program != Program::Terminal || self.terminal.view != View::Activity {
+            return Reply::Ignored;
+        }
+        let rows = self.terminal.rows() as i64;
+        let to = (self.terminal.scroll as i64 - 3 * i64::from(notches)).clamp(0, rows);
+        self.terminal.scroll = to as usize;
+        Reply::Redraw
+    }
+
+    /// Whether the Terminal's cursor shows at `now_ms`: always while
+    /// typing, then blinking about once a second.
+    pub fn cursor_on(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.last_key_ms) < 600 || (now_ms / 530) % 2 == 0
+    }
+
+    pub fn cursor_rect(&self) -> Option<Rect> {
+        self.cursor_at.get()
     }
 
     pub fn opened(&mut self, program: Program, services: &Services) {
@@ -305,6 +364,19 @@ impl Apps {
         match program {
             Program::Terminal => {
                 self.scrollback();
+                self.last_key_ms = crate::timer::now_ms().unwrap_or(0);
+                // Ctrl+C copies a selection; without one it interrupts.
+                if let Some(sel) = ordered(self.sel.take()) {
+                    if key == Key::Copy {
+                        let mut buf = [0u8; 4096];
+                        let n = selected_text(&self.terminal, &self.style(), sel, &mut buf);
+                        crate::clipboard::set(&buf[..n]);
+                        return Reply::Redraw;
+                    }
+                    let change = self.terminal.event(key, services);
+                    // The highlight must go even if nothing else changed.
+                    return Reply::Console(if change == console::Change::None { console::Change::Report } else { change });
+                }
                 Reply::Console(self.terminal.event(key, services))
             }
             Program::Monitor => {
@@ -451,6 +523,10 @@ impl Apps {
         clock: Option<DateTime>,
     ) {
         match program {
+            Program::Terminal if self.terminal.view == View::Activity => {
+                let on = crate::timer::now_ms().map_or(true, |t| self.cursor_on(t));
+                shell_view(painter, content, &self.terminal, style, self.sel, on, &self.cursor_at)
+            }
             Program::Terminal => terminal(painter, content, &self.terminal, style),
             Program::Monitor => monitor(painter, content, &self.monitor, style),
             Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
@@ -768,20 +844,32 @@ fn draw_run(painter: &mut Painter<'_>, x: u32, y: u32, cell: u32, glyph: u32, sc
     }
 }
 
-/// The Terminal's main view: scrollback with the prompt inline below
-/// the last line, like a real terminal.
-fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
-    painter.fill(frame, TERM_BG);
-    let scale = console.zoom.clamp(1, MAX_SCALE);
-    let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
-    // A plain character grid: the font's own height plus one pixel.
-    let line_h = glyph + scale;
-    let bar = 8;
-    let inner = Rect::new(frame.x + 6, frame.y + 4, frame.w.saturating_sub(12 + bar), frame.h.saturating_sub(8));
-    let cols = (inner.w / cell).max(8) as usize;
-    console.width.set(cols);
-    let capacity = ((inner.h / line_h) as usize).clamp(1, 96);
-    // The live prompt, with the suggestion in grey after the cursor.
+/// Row ids for the live prompt and the completion hint under it.
+const PROMPT: usize = usize::MAX;
+const HINT: usize = usize::MAX - 1;
+
+/// A selection end: (line id, column). Line ids are scrollback indexes,
+/// or PROMPT for the line being typed.
+pub type Pos = (usize, usize);
+
+/// Where everything in the Terminal's main view goes.
+struct Layout {
+    inner: Rect,
+    cell: u32,
+    glyph: u32,
+    line_h: u32,
+    cols: usize,
+    scale: u32,
+    /// Rows top to bottom: (line id, first column).
+    rows: [(usize, usize); 96],
+    n: usize,
+    total: usize,
+    end: usize,
+    capacity: usize,
+}
+
+/// The line being typed, styled, with where the typing starts and the cursor.
+fn prompt_line(console: &Console) -> (Styled, usize, usize) {
     let mut prompt = Styled::new();
     prompt.prompt(console.cwd.bytes());
     let typed_at = prompt.len;
@@ -790,26 +878,33 @@ fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: 
     if let Some(suffix) = console.suggestion() {
         prompt.put(suffix, GHOST);
     }
-    let hint = console.hint_line();
-    // Rows from the bottom up: (line index or usize::MAX for the prompt
-    // and usize::MAX - 1 for the hint, start column).
-    let mut rows = [(0usize, 0usize); 96];
+    (prompt, typed_at, cursor)
+}
+
+fn layout(console: &Console, frame: Rect, style: &Style) -> Layout {
+    let scale = console.zoom.clamp(1, MAX_SCALE);
+    let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
+    // A plain character grid: the font's own height plus one pixel.
+    let line_h = glyph + scale;
+    let inner = Rect::new(frame.x + 6, frame.y + 4, frame.w.saturating_sub(20), frame.h.saturating_sub(8));
+    let cols = (inner.w / cell).max(8) as usize;
+    let capacity = ((inner.h / line_h) as usize).clamp(1, 96);
+    let mut up = [(0usize, 0usize); 96];
     let mut n = 0;
-    let at_bottom = console.scroll == 0;
-    let mut push_rows = |rows: &mut [(usize, usize); 96], n: &mut usize, id: usize, len: usize| {
-        let pieces = len.max(1).div_ceil(cols);
-        for p in (0..pieces).rev() {
+    let mut push = |up: &mut [(usize, usize); 96], n: &mut usize, id: usize, len: usize| {
+        for p in (0..len.max(1).div_ceil(cols)).rev() {
             if *n < capacity {
-                rows[*n] = (id, p * cols);
+                up[*n] = (id, p * cols);
                 *n += 1;
             }
         }
     };
-    if at_bottom {
-        if let Some(h) = hint {
-            push_rows(&mut rows, &mut n, usize::MAX - 1, h.bytes().len());
+    if console.scroll == 0 {
+        if let Some(h) = console.hint_line() {
+            push(&mut up, &mut n, HINT, h.bytes().len());
         }
-        push_rows(&mut rows, &mut n, usize::MAX, (prompt.len).max(cursor + 1));
+        let (prompt, _, cursor) = prompt_line(console);
+        push(&mut up, &mut n, PROMPT, prompt.len.max(cursor + 1));
     }
     let total = console.rows();
     let end = total.saturating_sub(console.scroll);
@@ -817,55 +912,142 @@ fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: 
     while index > 0 && n < capacity {
         index -= 1;
         if let Some(line) = console.row(index) {
-            let s = styled(line, style);
-            push_rows(&mut rows, &mut n, index, s.len);
+            push(&mut up, &mut n, index, styled(line, style).len);
         }
     }
-    // Top-aligned: draw the collected rows oldest first.
-    for (k, &(id, from)) in rows[..n].iter().rev().enumerate() {
-        let y = inner.y + k as u32 * line_h;
-        match id {
-            usize::MAX => {
-                draw_run(painter, inner.x, y, cell, glyph, scale, &prompt, from, cols);
-                if (from..from + cols).contains(&cursor) {
-                    let cx = inner.x + (cursor - from) as u32 * cell;
-                    // A block cursor in the text colour, the character inverted.
-                    painter.fill(Rect::new(cx, y, cell, glyph), TERM_FG);
-                    let under = if cursor < prompt.len && cursor < typed_at + console.prompt.bytes().len() { prompt.chars[cursor] } else { b' ' };
-                    painter.text_fixed(Rect::new(cx, y, cell, glyph), &[under], &BODY, scale, TERM_BG, TERM_FG);
-                }
+    let mut rows = [(0usize, 0usize); 96];
+    for k in 0..n {
+        rows[k] = up[n - 1 - k];
+    }
+    Layout { inner, cell, glyph, line_h, cols, scale, rows, n, total, end, capacity }
+}
+
+/// The text position under (x, y), if it is on a line of text.
+fn hit(l: &Layout, x: u32, y: u32) -> Option<Pos> {
+    if l.n == 0 {
+        return None;
+    }
+    let k = ((y.saturating_sub(l.inner.y) / l.line_h) as usize).min(l.n - 1);
+    let (id, from) = l.rows[k];
+    if id == HINT {
+        return None;
+    }
+    let col = ((x.saturating_sub(l.inner.x) / l.cell) as usize).min(l.cols - 1);
+    Some((id, from + col))
+}
+
+fn ordered(sel: Option<(Pos, Pos)>) -> Option<(Pos, Pos)> {
+    let (a, b) = sel?;
+    (a != b).then(|| if a <= b { (a, b) } else { (b, a) })
+}
+
+/// The selected text, lines joined with newlines, trailing spaces dropped.
+fn selected_text(console: &Console, style: &Style, sel: (Pos, Pos), out: &mut [u8]) -> usize {
+    let ((la, ca), (lb, cb)) = sel;
+    let mut n = 0;
+    let mut add = |n: &mut usize, s: &Styled, from: usize, to: usize, newline: bool| {
+        let to = to.min(s.len);
+        let mut piece = &s.chars[from.min(to)..to];
+        while let [rest @ .., b' '] = piece {
+            piece = rest;
+        }
+        for &b in piece.iter().chain(newline.then_some(&b'\n')) {
+            if *n < out.len() {
+                out[*n] = b;
+                *n += 1;
             }
-            id if id == usize::MAX - 1 => {
-                if let Some(h) = hint {
-                    let mut s = Styled::new();
+        }
+    };
+    let total = console.rows();
+    if la != PROMPT {
+        for id in la..=lb.min(total.saturating_sub(1)) {
+            if let Some(line) = console.row(id) {
+                let s = styled(line, style);
+                let from = if id == la { ca } else { 0 };
+                let to = if id == lb { cb + 1 } else { s.len };
+                add(&mut n, &s, from, to, id != lb);
+            }
+        }
+    }
+    if lb == PROMPT {
+        let (prompt, _, _) = prompt_line(console);
+        let from = if la == PROMPT { ca } else { 0 };
+        add(&mut n, &prompt, from, cb + 1, false);
+    }
+    n
+}
+
+/// The Terminal's main view: scrollback with the prompt inline below
+/// the last line, like a real terminal.
+fn shell_view(
+    painter: &mut Painter<'_>,
+    frame: Rect,
+    console: &Console,
+    style: &Style,
+    sel: Option<(Pos, Pos)>,
+    cursor_on: bool,
+    cursor_at: &core::cell::Cell<Option<Rect>>,
+) {
+    painter.fill(frame, TERM_BG);
+    let l = layout(console, frame, style);
+    console.width.set(l.cols);
+    let (cell, glyph, scale) = (l.cell, l.glyph, l.scale);
+    let (prompt, typed_at, cursor) = prompt_line(console);
+    let sel = ordered(sel);
+    cursor_at.set(None);
+    for (k, &(id, from)) in l.rows[..l.n].iter().enumerate() {
+        let y = l.inner.y + k as u32 * l.line_h;
+        let s = match id {
+            PROMPT => prompt_line(console).0,
+            HINT => {
+                let mut s = Styled::new();
+                if let Some(h) = console.hint_line() {
                     s.put(h.bytes(), TERM_FG);
-                    draw_run(painter, inner.x, y, cell, glyph, scale, &s, from, cols);
+                }
+                s
+            }
+            index => match console.row(index) {
+                Some(line) => styled(line, style),
+                None => continue,
+            },
+        };
+        draw_run(painter, l.inner.x, y, cell, glyph, scale, &s, from, l.cols);
+        // Selected characters are drawn inverted.
+        if let Some((a, b)) = sel {
+            if id != HINT {
+                for col in from..(from + l.cols).min(s.len) {
+                    if a <= (id, col) && (id, col) <= b {
+                        let cx = l.inner.x + (col - from) as u32 * cell;
+                        painter.fill(Rect::new(cx, y, cell, l.line_h), TERM_FG);
+                        painter.text_fixed(Rect::new(cx, y, cell, glyph), &s.chars[col..=col], &BODY, scale, TERM_BG, TERM_FG);
+                    }
                 }
             }
-            index => {
-                if let Some(line) = console.row(index) {
-                    let s = styled(line, style);
-                    draw_run(painter, inner.x, y, cell, glyph, scale, &s, from, cols);
-                }
+        }
+        if id == PROMPT && (from..from + l.cols).contains(&cursor) {
+            let rect = Rect::new(l.inner.x + (cursor - from) as u32 * cell, y, cell, glyph);
+            cursor_at.set(Some(rect));
+            if cursor_on {
+                // A block cursor in the text colour, the character inverted.
+                painter.fill(rect, TERM_FG);
+                let under = if cursor < typed_at + console.prompt.bytes().len() { prompt.chars[cursor] } else { b' ' };
+                painter.text_fixed(rect, &[under], &BODY, scale, TERM_BG, TERM_FG);
             }
         }
     }
     // Scrollbar: where the view sits in the scrollback.
+    let bar = 8;
     let track = Rect::new(frame.right().saturating_sub(bar), frame.y, bar, frame.h);
-    if total > capacity {
+    if l.total > l.capacity {
         painter.fill(track, BAR_TRACK);
-        let shown = capacity.min(total) as u64;
-        let h = ((u64::from(track.h) * shown / total as u64) as u32).max(12).min(track.h);
-        let top_line = end.saturating_sub(capacity) as u64;
-        let y = track.y + ((u64::from(track.h - h) * top_line) / (total.saturating_sub(capacity).max(1)) as u64) as u32;
+        let h = ((u64::from(track.h) * l.capacity as u64 / l.total as u64) as u32).max(12).min(track.h);
+        let top_line = l.end.saturating_sub(l.capacity) as u64;
+        let y = track.y + ((u64::from(track.h - h) * top_line) / (l.total.saturating_sub(l.capacity).max(1)) as u64) as u32;
         painter.fill(Rect::new(track.x + 2, y.min(track.bottom().saturating_sub(h)), bar - 4, h), BAR_THUMB);
     }
 }
 
 fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
-    if console.view == View::Activity {
-        return shell_view(painter, frame, console, style);
-    }
     painter.border(frame, 2, FACE);
     painter.bevel(frame.inset(2), false);
     let area = frame.inset(4);
@@ -1027,6 +1209,36 @@ fn monitor(painter: &mut Painter<'_>, area: Rect, monitor: &Monitor, style: &Sty
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_selection_copies_text_and_the_wheel_scrolls() {
+        let services = Services::default();
+        let mut apps = Apps::new();
+        for i in 0..40 {
+            apps.terminal.log(Tone::Text, format_args!("line {i}"));
+        }
+        let content = Rect::new(100, 100, 640, 400);
+        let l = layout(&apps.terminal, content, &apps.style());
+        // The row holding "line 39" is just above the prompt.
+        let k = (0..l.n).find(|&k| l.rows[k].0 == 39).unwrap();
+        let y = l.inner.y + k as u32 * l.line_h + 2;
+        assert!(apps.select_start(Program::Terminal, content, l.inner.x + 1, y));
+        assert!(apps.select_to(Program::Terminal, content, l.inner.x + 6 * l.cell + 1, y));
+        assert_eq!(apps.key(Program::Terminal, Key::Copy, &services), Reply::Redraw);
+        let mut clip = [0u8; 32];
+        let n = crate::clipboard::get(&mut clip);
+        assert_eq!(&clip[..n], b"line 39");
+        // Across lines: newline-joined.
+        assert!(apps.select_start(Program::Terminal, content, l.inner.x + 1, y - l.line_h));
+        assert!(apps.select_to(Program::Terminal, content, l.inner.x + 3 * l.cell + 1, y));
+        apps.key(Program::Terminal, Key::Copy, &services);
+        let n = crate::clipboard::get(&mut clip);
+        assert_eq!(&clip[..n], b"line 38\nline");
+        assert_eq!(apps.wheel(Program::Terminal, -2), Reply::Redraw);
+        assert_eq!(apps.terminal.scroll, 6);
+        apps.wheel(Program::Terminal, 5);
+        assert_eq!(apps.terminal.scroll, 0);
+    }
 
     #[test]
     fn activity_rows_wrap_and_anchor_to_the_newest_line() {
