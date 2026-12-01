@@ -632,8 +632,9 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
-        // Clock, Calculator, Image Viewer and Text Editor are ring-3
-        // programs (/bin/clock, /bin/calc, /bin/view, /bin/edit):
+        // Clock, Calculator, Image Viewer, Text Editor and Files are
+        // ring-3 programs (/bin/clock, /bin/calc, /bin/view, /bin/edit,
+        // /bin/files):
         // each launch starts one, and its window arrives through the
         // program-window path.
         let program_file: Option<(&[u8], &[u8])> = match program {
@@ -641,6 +642,7 @@ impl Server {
             Program::Calculator => Some((b"/bin/calc", b"calc")),
             Program::Viewer => Some((b"/bin/view", b"view")),
             Program::Editor => Some((b"/bin/edit", b"edit")),
+            Program::Files => Some((b"/bin/files", b"files")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -895,6 +897,11 @@ impl Server {
         }
         while let Some(slot) = window::take_gone() {
             self.close(Win { program: Program::User, inst: slot as u8 }, fx);
+        }
+        // /bin/files asked for documents to be opened.
+        while let Some((path, n)) = window::take_open() {
+            let reply = self.apps.open_document(&path[..n]);
+            self.apply(Win { program: Program::Files, inst: 0 }, reply, services, fx);
         }
         // /bin/view asked for its picture as the wallpaper.
         if let Some((path, n)) = window::take_wallpaper() {
@@ -1377,13 +1384,14 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        // Clock, Calculator, Image Viewer and Text Editor are ring-3
-        // programs: no kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 4);
+        // Clock, Calculator, Image Viewer, Text Editor and Files are
+        // ring-3 programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 5);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
         assert!(desk.index(Program::Viewer).is_none());
         assert!(desk.index(Program::Editor).is_none());
+        assert!(desk.index(Program::Files).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }
@@ -1675,7 +1683,7 @@ mod tests {
         let services = Services::default();
         let mut desk = Server::new(screen, true);
         desk.open(Program::Media, &services);
-        desk.open(Program::Files, &services);
+        desk.open(Program::Monitor, &services);
         let tile = dock::task(screen, 1, 2);
         let (cx, cy) = desk.cursor;
         desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default(), wheel: 0 }, &services);

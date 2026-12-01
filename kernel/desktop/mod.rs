@@ -10,7 +10,6 @@
 mod accessories;
 mod apps;
 mod browser;
-mod files;
 mod media;
 mod customize;
 mod datetime;

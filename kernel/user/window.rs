@@ -211,6 +211,35 @@ pub fn take_wallpaper() -> Option<([u8; 256], usize)> {
     }
 }
 
+/// Files programs asked the desktop to open (OPEN_DOC), oldest first.
+static mut OPENS: [([u8; 256], usize); 4] = [([0; 256], 0); 4];
+
+/// Queue `path` for the desktop; false when 4 are already waiting.
+pub fn request_open(path: &[u8]) -> bool {
+    // SAFETY: system calls and the desktop run on CPU 0, one at a time.
+    let q = unsafe { &mut *core::ptr::addr_of_mut!(OPENS) };
+    let Some(slot) = q.iter_mut().find(|s| s.1 == 0) else {
+        return false;
+    };
+    let n = path.len().min(256);
+    slot.0[..n].copy_from_slice(&path[..n]);
+    slot.1 = n.max(1);
+    true
+}
+
+/// The desktop's side: the oldest waiting OPEN_DOC path.
+pub fn take_open() -> Option<([u8; 256], usize)> {
+    // SAFETY: as in `request_open`.
+    let q = unsafe { &mut *core::ptr::addr_of_mut!(OPENS) };
+    let first = q[0];
+    if first.1 == 0 {
+        return None;
+    }
+    q.copy_within(1.., 0);
+    q[3].1 = 0;
+    Some(first)
+}
+
 pub fn closed_by_user(slot: usize) -> Option<u32> {
     let s = slots().get_mut(slot)?;
     s.shown = false;

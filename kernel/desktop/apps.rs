@@ -6,7 +6,6 @@
 use super::accessories;
 use super::browser::Browser;
 use super::media::Media;
-use super::files::{Files, Open};
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
@@ -251,12 +250,10 @@ pub struct Apps {
     /// Why DOOM is unavailable, shown in its window.
     pub doom_problem: &'static str,
     pub browser: Browser,
-    pub files: Files,
     pub media: Media,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
-    /// Files and Wander windows after the first.
-    more_files: [Option<&'static mut Files>; EXTRA],
+    /// Wander windows after the first.
     more_browsers: [Option<&'static mut Browser>; EXTRA],
     /// Terminal windows after the first: each its own console, in the arena.
     more: [Option<&'static mut Console>; TERMINALS],
@@ -280,12 +277,10 @@ impl Apps {
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
-            files: Files::new(),
             media: Media::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
             more_browsers: [const { None }; EXTRA],
-            more_files: [const { None }; EXTRA],
             sel: [None; TERMINALS],
             last_key_ms: [0; TERMINALS],
             cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
@@ -328,20 +323,6 @@ impl Apps {
         }
     }
 
-    fn files_at(&mut self, inst: u8) -> Option<&mut Files> {
-        match inst {
-            0 => Some(&mut self.files),
-            i => self.more_files.get_mut(usize::from(i))?.as_deref_mut(),
-        }
-    }
-
-    fn files_ref(&self, inst: u8) -> Option<&Files> {
-        match inst {
-            0 => Some(&self.files),
-            i => self.more_files.get(usize::from(i))?.as_deref(),
-        }
-    }
-
     fn browser_at(&mut self, inst: u8) -> Option<&mut Browser> {
         match inst {
             0 => Some(&mut self.browser),
@@ -380,10 +361,6 @@ impl Apps {
             return;
         }
         match win.program {
-            Program::Files => match self.more_files[i].as_deref_mut() {
-                Some(f) => *f = Files::new(),
-                None => self.more_files[i] = place(Files::new()),
-            },
             // Each Wander window keeps its own page (about 1.6 MiB, taken
             // on first open); the download buffer is shared.
             Program::Browser => match self.more_browsers[i].as_deref_mut() {
@@ -566,11 +543,6 @@ impl Apps {
                     b.opened();
                 }
             }
-            Program::Files => {
-                if let Some(f) = self.files_at(win.inst) {
-                    f.refresh();
-                }
-            }
             Program::Media => self.media.opened(),
             _ => {}
         }
@@ -597,7 +569,27 @@ impl Apps {
         }
     }
 
-    /// Act on what Files asked for: hand the path to the right program.
+    /// A program asked for `path` to be opened (OPEN_DOC, from /bin/files):
+    /// hand it to the program for its kind, as the built-in Files did.
+    pub fn open_document(&mut self, path: &[u8]) -> Reply {
+        let mut full = [0u8; 256];
+        let n = path.len().min(256);
+        full[..n].copy_from_slice(&path[..n]);
+        let ext = path.rsplit(|&b| b == b'.').next().unwrap_or(b"");
+        let is = |x: &[u8]| ext.eq_ignore_ascii_case(x) && ext.len() < path.len();
+        let program = if is(b"html") || is(b"htm") {
+            Program::Browser
+        } else if is(b"wav") {
+            Program::Media
+        } else if is(b"png") || is(b"ppm") || is(b"jpg") || is(b"jpeg") {
+            Program::Viewer
+        } else {
+            Program::Editor
+        };
+        self.launch(Some(Open::Program(program, full, n)))
+    }
+
+    /// Hand a document's path to the right program.
     fn launch(&mut self, open: Option<Open>) -> Reply {
         match open {
             None => Reply::Ignored,
@@ -634,11 +626,6 @@ impl Apps {
             Program::Browser => {
                 if let Some(b) = self.browser_at(win.inst) {
                     b.resized(content);
-                }
-            }
-            Program::Files => {
-                if let Some(f) = self.files_at(win.inst) {
-                    f.resized(content);
                 }
             }
             _ => {}
@@ -739,13 +726,7 @@ impl Apps {
             Program::Editor => Reply::Ignored,
             Program::Media => self.media.key(key),
             Program::Viewer => Reply::Ignored,
-            Program::Files => {
-                let Some(files) = self.files_at(win.inst) else {
-                    return Reply::Ignored;
-                };
-                let open = files.key(key);
-                self.launch(open)
-            }
+            Program::Files => Reply::Ignored,
             Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
@@ -780,13 +761,7 @@ impl Apps {
             Program::Editor => Reply::Ignored,
             Program::Media => self.media.click(content, x, y),
             Program::Viewer => Reply::Ignored,
-            Program::Files => {
-                let Some(files) = self.files_at(win.inst) else {
-                    return Reply::Ignored;
-                };
-                let open = files.click(content, x, y);
-                self.launch(open)
-            }
+            Program::Files => Reply::Ignored,
             _ => Reply::Ignored,
         }
     }
@@ -916,16 +891,18 @@ impl Apps {
                     b.draw(painter, content, style);
                 }
             }
-            Program::Files => {
-                if let Some(f) = self.files_ref(win.inst) {
-                    f.draw(painter, content, style);
-                }
-            }
+            Program::Files => {}
             Program::Editor => {}
             Program::Media => self.media.draw(painter, content, style),
             Program::Viewer => {}
         }
     }
+}
+
+/// What opening a document asks the desktop to do.
+pub enum Open {
+    Nothing,
+    Program(Program, [u8; 256], usize),
 }
 
 /// Start /bin/edit on `path` (a text file from Files).

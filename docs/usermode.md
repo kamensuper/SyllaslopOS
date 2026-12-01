@@ -79,6 +79,11 @@ kernel reads or writes through it.
 | 1009 | wallpaper(path) | ask the desktop to make that picture the wallpaper (it decodes and saves the choice); 0 once queued |
 | 1010 | clip_get(buf, len) | the desktop clipboard's text (shared with the Terminal and Wander); its length, copied up to len |
 | 1011 | clip_set(buf, len) | replace the clipboard's text (at most 8 KiB) |
+| 1012 | open_doc(path) | ask the desktop to open the file in its program, as Files does (at most 4 waiting; EAGAIN past that) |
+| 1013 | mkdir(path) | make a folder (EEXIST if the name is taken) |
+| 1014 | remove(path) | delete a file or an empty folder |
+| 1015 | list(path, buf, len) | as readdir, each line `name<TAB>size` |
+| 1016 | statfs(out) | the disk's free and total bytes, two u64 |
 
 ## Files
 
@@ -140,9 +145,9 @@ the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
 the hovered position in its bar) are built on them, and so is the
-desktop's Clock, Calculator, Image Viewer and Text Editor: their
-launcher and Dock entries start `/bin/clock`, `/bin/calc`, `/bin/view`
-and `/bin/edit`, and a picture or text file opened in Files starts
+desktop's Clock, Calculator, Image Viewer, Text Editor and Files: their
+launcher and Dock entries start `/bin/clock`, `/bin/calc`, `/bin/view`,
+`/bin/edit` and `/bin/files`, and a picture or text file opened in Files starts
 `/bin/view PATH` or `/bin/edit PATH` (`kernel/desktop/server.rs`, via
 `user::launch`, quiet, output to the first Terminal), one process per
 launch. `/bin/calc` carries its own copy of the console's precedence

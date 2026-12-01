@@ -80,11 +80,25 @@ pub mod nr {
     /// (copied up to len). CLIP_SET(buf, len): replace it.
     pub const CLIP_GET: u64 = 1010;
     pub const CLIP_SET: u64 = 1011;
+    /// OPEN_DOC(path): ask the desktop to open a file in its program (as
+    /// Files does: pictures in /bin/view, text in /bin/edit, pages in
+    /// Wander, WAV in Media).
+    pub const OPEN_DOC: u64 = 1012;
+    /// MKDIR(path) / REMOVE(path): make a folder; delete a file or an empty
+    /// folder.
+    pub const MKDIR: u64 = 1013;
+    pub const REMOVE: u64 = 1014;
+    /// LIST(path, buf, len): as READDIR, each line `name<TAB>size`.
+    pub const LIST: u64 = 1015;
+    /// STATFS(out): the disk's free and total bytes (two u64).
+    pub const STATFS: u64 = 1016;
 }
 
 /// Error numbers, returned negated.
 pub mod errno {
     pub const ENOENT: i64 = 2;
+    pub const EAGAIN: i64 = 11;
+    pub const EEXIST: i64 = 17;
     pub const EIO: i64 = 5;
     pub const EBADF: i64 = 9;
     pub const ENOMEM: i64 = 12;

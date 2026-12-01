@@ -64,7 +64,7 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | Clock | `/bin/clock`, a ring-3 program: an anti-aliased dial with a second hand, the digital time, the date and zone, three world clocks. Each launch starts another one |
 | Appearance | Window scheme (runs the Terminal's `theme` command) and desktop background |
 | About Syllaslop | Version and credits. Enter, Esc or OK closes it |
-| Files | Browse the FAT32 disk, create folders and files, delete; opens files in the program for their type |
+| Files | `/bin/files`, a ring-3 program: Places, the folder as a list with smooth-drawn icons, sizes and kinds, Up / New Folder (or n) / New File / Delete, free space; Enter or clicking the selection opens it: folders in place, other files through the OPEN_DOC call (pictures in `/bin/view`, text in `/bin/edit`, pages in Wander, WAV in Media). Each launch is its own process |
 | Text Editor | `/bin/edit`, a ring-3 program: one file up to 128 KiB, line numbers, current line highlighted; Save (F2), Save As (Ctrl+S) and Open (Ctrl+O) through a folder list in the window; Ctrl+C / Ctrl+X copy or cut the cursor's line and Ctrl+V pastes through the desktop clipboard. Each launch, and each text file opened from Files, is its own process |
 | Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |
 | Wander | The web browser: HTTP/1.0 and HTTPS (TLS 1.3, certificates checked against Mozilla's roots), a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |

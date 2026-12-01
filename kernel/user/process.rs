@@ -1095,7 +1095,61 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
             _ => -EINVAL,
         },
-        nr::READDIR => readdir(p, a, b, c),
+        nr::READDIR => readdir(p, a, b, c, false),
+        nr::LIST => readdir(p, a, b, c, true),
+        nr::OPEN_DOC => match user_path(p, a) {
+            Ok(path) => {
+                if super::window::request_open(path.bytes()) {
+                    0
+                } else {
+                    -EAGAIN
+                }
+            }
+            Err(e) => e,
+        },
+        nr::MKDIR => match user_path(p, a) {
+            Ok(path) => {
+                let full = path.bytes();
+                let name = &full[full.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1)..];
+                let r = storage::with_fs(|fs| {
+                    let dir = fs.open(storage::parent(full))?;
+                    if fs.find(dir.cluster, name).is_ok() {
+                        return Err(Error::Exists);
+                    }
+                    fs.mkdir(dir.cluster, name)
+                });
+                match r {
+                    Some(Ok(_)) => 0,
+                    Some(Err(Error::Exists)) => -EEXIST,
+                    Some(Err(e)) => errno_of(e),
+                    None => -EIO,
+                }
+            }
+            Err(e) => e,
+        },
+        nr::REMOVE => match user_path(p, a) {
+            Ok(path) => match storage::with_fs(|fs| {
+                let e = fs.open(path.bytes())?;
+                fs.remove(&e)
+            }) {
+                Some(Ok(())) => 0,
+                Some(Err(e)) => errno_of(e),
+                None => -EIO,
+            },
+            Err(e) => e,
+        },
+        nr::STATFS => {
+            let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
+                return -EIO;
+            };
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&free.to_le_bytes());
+            out[8..].copy_from_slice(&total.to_le_bytes());
+            if !p.space.write(a, &out) {
+                return -EFAULT;
+            }
+            0
+        }
         nr::CLIP_GET => {
             let mut clip = [0u8; crate::clipboard::CAPACITY];
             let n = crate::clipboard::get(&mut clip);
@@ -1164,7 +1218,7 @@ fn errno_of(e: Error) -> i64 {
 }
 
 /// READDIR: list the folder at `va` into the program's buffer.
-fn readdir(p: &mut Process, va: u64, buf: u64, len: u64) -> i64 {
+fn readdir(p: &mut Process, va: u64, buf: u64, len: u64, sizes: bool) -> i64 {
     const MAX: usize = 96;
     let path = match user_path(p, va) {
         Ok(path) => path,
@@ -1190,7 +1244,29 @@ fn readdir(p: &mut Process, va: u64, buf: u64, len: u64) -> i64 {
     let room = (len as usize).min(out.len());
     for e in &entries[..n.min(MAX)] {
         let name = &e.name[..usize::from(e.name_len)];
-        let line = name.len() + usize::from(e.dir) + 1;
+        let mut size = [0u8; 12];
+        let mut k = 0;
+        if sizes {
+            let mut v = e.size;
+            let mut digits = [0u8; 10];
+            let mut d = 0;
+            loop {
+                digits[d] = b'0' + (v % 10) as u8;
+                d += 1;
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            size[0] = b'\t';
+            k = 1;
+            while d > 0 {
+                d -= 1;
+                size[k] = digits[d];
+                k += 1;
+            }
+        }
+        let line = name.len() + usize::from(e.dir) + k + 1;
         if used + line > room {
             break;
         }
@@ -1200,6 +1276,8 @@ fn readdir(p: &mut Process, va: u64, buf: u64, len: u64) -> i64 {
             out[used] = b'/';
             used += 1;
         }
+        out[used..used + k].copy_from_slice(&size[..k]);
+        used += k;
         out[used] = b'\n';
         used += 1;
     }
