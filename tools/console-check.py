@@ -346,10 +346,10 @@ def desktop(guest, resolution):
     assert about != guest.screen("dragged"), "dragging did not move the window"
 
     # About is a program window, and program windows do not resize, so
-    # there is no zoom step. Escape ends the focused program and its
-    # window closes.
+    # there is no zoom step. Its close box is at (457, 371, 16, 16).
+    guest.mouse(-134, 0)
     start = len(guest.serial_log)
-    guest.key("esc")
+    guest.click()
     guest.wait_for(b"SLC DESKTOP close program", start)
     guest.screen("closed")
 

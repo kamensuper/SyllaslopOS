@@ -1192,11 +1192,14 @@ impl Server {
             return;
         };
         self.select_icon(None);
-        self.raise(window.program, fx);
+        // window.win(), not window.program: a second window of a program
+        // (a second program window, a second Terminal) must raise itself,
+        // not the program's first window.
+        self.raise(window.win(), fx);
         match self.decorator.hit(window.frame, x, y) {
-            Hit::Close => self.close(window.program, fx),
-            Hit::Zoom => self.zoom(window.program, fx),
-            Hit::Minimize => self.minimize(window.program, fx),
+            Hit::Close => self.close(window.win(), fx),
+            Hit::Zoom => self.zoom(window.win(), fx),
+            Hit::Minimize => self.minimize(window.win(), fx),
             Hit::Title => {
                 self.drag = Some(Drag {
                     program: window.win(),
