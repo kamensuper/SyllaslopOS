@@ -76,3 +76,15 @@ Bitstream Vera licence plus public-domain DejaVu changes; full text in
 KiB for both weights). Labels, buttons, menus, window titles and dialog
 text use it; the Terminal, the Editor's text and the address field keep the
 monospace console font because they are laid out in character columns.
+
+## Image Viewer icons and sample pictures
+
+`imagefile` (Tango mimetypes/image-x-generic) and `viewer` (Tango
+categories/applications-graphics) were added to the baked icon table from
+the same public-domain Tango 0.8.90 package (Debian tango-icon-theme
+0.8.90-11); see `assets/icons/tango/SOURCES.txt`.
+
+`assets/pictures/Orion Nebula.png` and `High Tatras.png` are 800x600 PNG
+renditions of the bundled wallpaper photos above (same authors and
+licences). `tools/mkdisk.rs` writes them to the disk's `Pictures` folder;
+they are not part of the kernel image.

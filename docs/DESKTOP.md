@@ -27,15 +27,32 @@ with them. Windows use the Meridian decorator: a 3-pixel frame, a title
 bar in the scheme's colours with the title centred, rounded close,
 minimise and zoom controls, and a quieter, desaturated look when a window
 is in the background. Program icons are Tango artwork baked at 16 and 32
-pixels (see `docs/ASSETS.md`). Etched group boxes, radio buttons and push
+pixels (see `docs/ASSETS.md`). Interface text is DejaVu Sans at 12 px,
+regular and bold, baked into anti-aliased glyphs (`desktop/sans.rs`); text
+that does not fit ends in an ellipsis. The Terminal, the Editor's text and
+Wander's address field stay monospace because they are laid out in
+character columns. Etched group boxes, radio buttons and push
 buttons come from `desktop/canvas.rs`. Text over gradients is drawn
 one scanline at a time against the colour really behind it, so the
 anti-aliased edges stay clean.
 
 Three window schemes follow the console themes: Syllable Blue
-(`graphite`), BeOS Amber (`ember`) and Photon Grey (`mono`). Three
-plain wallpapers are available: Deep Ocean, Dusk and Classic Teal. None
-of them carries a wordmark or emblem.
+(`graphite`), BeOS Amber (`ember`) and Photon Grey (`mono`).
+
+Wallpapers: three gradients (Deep Ocean, Dusk, Classic Teal), three
+bundled photographs (Orion Nebula, the default; High Tatras; Boundary
+Waters; sources and licences in `docs/ASSETS.md`), a custom two-colour
+background, or any PNG/PPM picture set from the Image Viewer. Photos and
+pictures are scaled with Fill, Fit, Stretch, Center or Tile
+(`desktop/photo.rs`). All choices persist in `/Settings/desktop.cfg`, and a
+picture's path in `/Settings/wallpaper.txt`.
+
+The Dock is smoked glass: each pixel is the wallpaper behind it, tinted,
+with a sheen and a bright rim facing the desktop (windows never pass
+under it, so nothing else can be there). The launcher shows the Syllaslop
+planet and wordmark; open windows get glass tiles, the focused one lit
+and marked with a wide accent pip, the others with a dot; the clock sits
+in a recessed amber well. The Dock can sit at the top or the bottom.
 
 ## Programs
 
@@ -47,6 +64,11 @@ of them carries a wordmark or emblem.
 | Clock | An analog dial with a second hand and a digital readout, from the CMOS clock |
 | Appearance | Window scheme (runs the Terminal's `theme` command) and desktop background |
 | About Syllaslop | Version and credits. Enter, Esc or OK closes it |
+| Files | Browse the FAT32 disk, create folders and files, delete; opens files in the program for their type |
+| Text Editor | Edit and save text files |
+| Media Player | WAV playback over AC'97 with visualizers, skins, playlist, repeat and shuffle |
+| Wander | The web browser: HTTP/1.0, a CSS subset, tiny JS, `about:` and `file://` pages |
+| Image Viewer | PNG and binary PPM pictures, Fit or 1:1 with arrow-key panning, Set as Wallpaper (F, 1, W) |
 
 ## Controls
 
@@ -80,6 +102,10 @@ Window events are logged on COM1 as `SLC DESKTOP open terminal`,
 | `kernel/desktop/accessories.rs` | Calculator, Clock, Appearance and About |
 | `kernel/desktop/icons.rs` | Baked bitmap icons, the drawn emblem, and the desktop icon column |
 | `kernel/desktop/canvas.rs` | `Surface`, the clipping `Painter`, the widget kit, schemes, wallpapers, emblem and pointer |
+| `kernel/desktop/photo.rs` | Baked 256-colour photos and RGB pictures, mapped onto any screen with five scale modes |
+| `kernel/desktop/sans.rs` | The proportional interface font: measuring, ellipsis fitting, blended drawing |
+| `kernel/desktop/viewer.rs` | Image Viewer and the picture wallpaper buffer |
+| `kernel/codec/` | DEFLATE/zlib and PNG decoding into caller buffers (no allocator) |
 | `kernel/input.rs` | PS/2 mouse packets on the i8042 auxiliary port, desktop key chords |
 | `kernel/rtc.rs` | CMOS clock for the Dock and Clock |
 
@@ -96,8 +122,9 @@ Input is polled because there are no device IRQs yet. The pointer is a
 PS/2 mouse; there is no USB HID or absolute tablet. Each program has at
 most one window, windows only grow beyond their preferred size, and programs run inside the
 kernel rather than as isolated processes. The clocks show the CMOS time,
-usually UTC in a VM. There is no file system yet, so there is no file
-manager. When IRQs, IPC and processes exist, the appserver can move out of
+usually UTC in a VM. The Image Viewer keeps pictures up to 1024x768
+(larger ones are reduced while decoding), reads files up to 4 MiB and does
+not decode interlaced PNGs. When IRQs, IPC and processes exist, the appserver can move out of
 the kernel and serve programs over messages, as Syllable's does.
 
 ## Verification
