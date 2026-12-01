@@ -3,6 +3,7 @@
 mod arena;
 mod audio;
 mod bootinfo;
+mod codec;
 mod console;
 mod desktop;
 mod doom;

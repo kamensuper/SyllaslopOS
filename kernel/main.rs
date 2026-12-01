@@ -4,6 +4,7 @@
 mod arena;
 mod audio;
 mod bootinfo;
+mod codec;
 mod console;
 mod crash;
 mod desktop;
