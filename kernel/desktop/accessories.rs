@@ -97,7 +97,7 @@ impl Calculator {
             }
             Key::Char(b'=') | Key::Enter => self.evaluate(),
             Key::Backspace => self.erase(),
-            Key::Escape | Key::Erase | Key::Char(b'c' | b'C') => self.clear(),
+            Key::Escape | Key::Erase | Key::Copy | Key::Char(b'c' | b'C') => self.clear(),
             _ => return Reply::Ignored,
         }
         Reply::Redraw

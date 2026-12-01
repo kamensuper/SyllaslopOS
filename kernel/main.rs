@@ -4,6 +4,7 @@
 mod arena;
 mod audio;
 mod bootinfo;
+mod clipboard;
 mod codec;
 mod crypto;
 mod console;

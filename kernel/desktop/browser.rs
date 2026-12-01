@@ -261,6 +261,22 @@ impl Browser {
                     self.address_len += 1;
                 }
                 Key::Backspace | Key::Erase => self.address_len = self.address_len.saturating_sub(1),
+                Key::Copy | Key::Cut => {
+                    crate::clipboard::set(&self.address[..self.address_len]);
+                    if key == Key::Cut {
+                        self.address_len = 0;
+                    }
+                }
+                Key::Paste => {
+                    let mut clip = [0u8; 256];
+                    let n = crate::clipboard::get(&mut clip);
+                    for &c in clip[..n].iter().filter(|c| (33..=126).contains(*c)) {
+                        if self.address_len < self.address.len() {
+                            self.address[self.address_len] = c;
+                            self.address_len += 1;
+                        }
+                    }
+                }
                 Key::Enter => {
                     let mut url = [0u8; 256];
                     let n = copy(&mut url, &self.address[..self.address_len]);

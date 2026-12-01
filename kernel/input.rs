@@ -31,6 +31,12 @@ pub enum Key {
     /// Alt+F4: close the focused window.
     CloseWindow,
     Function(u8),
+    /// Ctrl+C: copy to the clipboard (the console treats it as Erase).
+    Copy,
+    /// Ctrl+X: cut to the clipboard.
+    Cut,
+    /// Ctrl+V: paste from the clipboard.
+    Paste,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -365,7 +371,10 @@ impl Set1 {
                 b'l' => Some(Key::Clear),
                 b'p' => Some(Key::Palette),
                 b'r' => Some(Key::SearchHistory),
-                b'u' | b'c' => Some(Key::Erase),
+                b'u' => Some(Key::Erase),
+                b'c' => Some(Key::Copy),
+                b'x' => Some(Key::Cut),
+                b'v' => Some(Key::Paste),
                 _ => None,
             };
         }
@@ -454,6 +463,8 @@ impl SerialKeys {
             0x12 => Some(Key::SearchHistory),
             0x17 => Some(Key::EraseWord),
             0x03 | 0x15 => Some(Key::Erase),
+            0x16 => Some(Key::Paste),
+            0x18 => Some(Key::Cut),
             0x1d => Some(Key::Escape),
             b' '..=b'~' => Some(Key::Char(byte)),
             _ => None,
@@ -578,6 +589,17 @@ mod tests {
         assert_eq!(keys.feed(0x9d), None);
         assert_eq!(keys.feed(0xe0), None);
         assert_eq!(keys.feed(0x4b), Some(Key::Left));
+    }
+
+    #[test]
+    fn ctrl_c_x_v_reach_the_clipboard() {
+        let mut keys = Set1::default();
+        assert_eq!(keys.feed(0x1d), None);
+        assert_eq!(keys.feed(0x2e), Some(Key::Copy));
+        assert_eq!(keys.feed(0x2d), Some(Key::Cut));
+        assert_eq!(keys.feed(0x2f), Some(Key::Paste));
+        assert_eq!(keys.feed(0x9d), None);
+        assert_eq!(keys.feed(0x2e), Some(Key::Char(b'c')));
     }
 
     #[test]

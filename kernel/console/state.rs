@@ -150,7 +150,24 @@ impl Edit {
             Key::Right if self.cursor < self.len => self.cursor += 1,
             Key::Home => self.cursor = 0,
             Key::End => self.cursor = self.len,
-            Key::Erase => *self = Self::EMPTY,
+            // Ctrl+C keeps its terminal meaning: abandon the line.
+            Key::Erase | Key::Copy => *self = Self::EMPTY,
+            Key::Cut => {
+                crate::clipboard::set(&self.bytes[..self.len]);
+                *self = Self::EMPTY;
+            }
+            Key::Paste => {
+                let mut clip = [0u8; INPUT];
+                let n = crate::clipboard::get(&mut clip);
+                for &byte in clip[..n].iter().take_while(|&&b| b != b'\n' && b != b'\r') {
+                    if (b' '..=b'~').contains(&byte) && self.len < INPUT {
+                        self.bytes.copy_within(self.cursor..self.len, self.cursor + 1);
+                        self.bytes[self.cursor] = byte;
+                        self.len += 1;
+                        self.cursor += 1;
+                    }
+                }
+            }
             Key::WordLeft => self.cursor = self.word_start(),
             Key::WordRight => self.cursor = self.word_end(),
             Key::EraseWord => {
@@ -794,5 +811,24 @@ mod tests {
         assert_eq!(log.get(0).unwrap().text(), "2");
         assert_eq!(log.get(1).unwrap().text(), "3");
         assert!(log.get(2).is_none());
+    }
+
+    #[test]
+    fn the_line_editor_cuts_and_pastes_through_the_clipboard() {
+        let mut line = Edit::EMPTY;
+        for b in b"echo hi" {
+            line.apply(Key::Char(*b));
+        }
+        line.apply(Key::Cut);
+        assert_eq!(line.text(), "");
+        line.apply(Key::Paste);
+        line.apply(Key::Paste);
+        assert_eq!(line.text(), "echo hiecho hi");
+        // Ctrl+C keeps its terminal meaning: abandon the line.
+        line.apply(Key::Copy);
+        assert_eq!(line.text(), "");
+        crate::clipboard::set(b"ls\nrm -rf /");
+        line.apply(Key::Paste);
+        assert_eq!(line.text(), "ls", "a paste stops at the first line break");
     }
 }

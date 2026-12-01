@@ -230,6 +230,30 @@ impl Editor {
             Key::Home => self.cursor = self.line_start(self.cursor),
             Key::End => self.cursor = self.line_end(self.cursor),
             Key::Function(2) => self.save(),
+            // No selection yet: copy and cut work on the cursor's line.
+            Key::Copy | Key::Cut => {
+                let (start, end) = (self.line_start(self.cursor), self.line_end(self.cursor));
+                let end = if end < self.len { end + 1 } else { end };
+                crate::clipboard::set(&self.text()[start..end]);
+                if key == Key::Cut {
+                    for _ in start..end {
+                        self.delete(start);
+                    }
+                    self.cursor = start.min(self.len);
+                }
+            }
+            Key::Paste => {
+                let mut clip = [0u8; crate::clipboard::CAPACITY];
+                let n = crate::clipboard::get(&mut clip);
+                for &byte in &clip[..n] {
+                    match byte {
+                        b'\n' => self.insert(b"\n"),
+                        b'\t' => self.insert(b"    "),
+                        b' '..=b'~' => self.insert(&[byte]),
+                        _ => {}
+                    }
+                }
+            }
             _ => return Reply::Ignored,
         }
         let line = self.line_of(self.cursor);
