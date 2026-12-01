@@ -118,9 +118,11 @@ window holds the pointer for it: moves go to it while the button is
 held, then the release, wherever the pointer is. Moves the program has
 not read yet merge into the newest, so a slow program never falls
 behind a drag. `user/syl.rs` has win_create, win_blit, win_event,
-win_close and a `Canvas` (fill_rect, blend, line, and text from a baked
-7 x 14 DejaVu Sans Mono with 8-bit coverage, any integer scale;
-`user/font.bin`, rebuilt by tools/bake-user-font.py). `/bin/calc` and
+win_close and a `Canvas` (fill_rect, blend, line, and anti-aliased text
+from DejaVu Sans Mono rendered at three real sizes, 7 x 14, 14 x 28 and
+21 x 42, so scales 1-3 are never enlarged pixels; larger scales sample
+the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
+tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, 5 colours, c clears) are built on them.
 Not yet: moves without a button held (hover), right and middle buttons,
 resizing, key-up events.

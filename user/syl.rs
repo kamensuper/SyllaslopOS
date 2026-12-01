@@ -147,11 +147,26 @@ pub const EV_UP: u32 = 3;
 /// The pointer moved to (a, b) with the button held; unread moves merge.
 pub const EV_MOVE: u32 = 4;
 
-/// Printable ASCII from DejaVu Sans Mono, 8-bit coverage, FONT_W x FONT_H
-/// per glyph (tools/bake-user-font.py).
+/// Printable ASCII from DejaVu Sans Mono, 8-bit coverage, rendered at
+/// three real sizes (tools/bake-user-font.py): FONT_W x FONT_H cells at
+/// scale 1, then 2x and 3x cells, glyph after glyph.
 static FONT: &[u8] = include_bytes!("font.bin");
 pub const FONT_W: u32 = 7;
 pub const FONT_H: u32 = 14;
+const GLYPHS: usize = 95;
+
+/// The baked glyph for `c` at scale 1-3: (coverage, width, height).
+fn glyph(c: u8, scale: u32) -> (&'static [u8], u32, u32) {
+    let s = scale.clamp(1, 3);
+    let (w, h) = (FONT_W * s, FONT_H * s);
+    let mut base = 0usize;
+    for k in 1..s {
+        base += GLYPHS * (FONT_W * FONT_H * k * k) as usize;
+    }
+    let size = (w * h) as usize;
+    let at = base + (usize::from(c) - 32) * size;
+    (&FONT[at..at + size], w, h)
+}
 
 /// Drawing on a window's pixels (0x00RRGGBB), clipped to its size.
 pub struct Canvas<'a> {
@@ -200,29 +215,43 @@ impl<'a> Canvas<'a> {
         *p = mix(16) | mix(8) | mix(0);
     }
 
-    /// Draw `s` with its top-left at (x, y), each font pixel `scale` x
-    /// `scale`; returns the x after the last glyph. Bytes outside
-    /// printable ASCII draw as '?'.
+    /// Draw `s` with its top-left at (x, y) in cells of FONT_W x FONT_H
+    /// times `scale`; returns the x after the last glyph. Scales 1-3 use
+    /// glyphs rendered at that size; larger ones sample the 3x glyphs
+    /// smoothly. Bytes outside printable ASCII draw as '?'.
     pub fn text(&mut self, x: i32, y: i32, s: &[u8], color: u32, scale: u32) -> i32 {
         let scale = scale.max(1);
+        let (cw, ch) = (FONT_W * scale, FONT_H * scale);
         let mut at = x;
         for &c in s {
             let c = if (32..127).contains(&c) { c } else { b'?' };
-            let g = (usize::from(c) - 32) * (FONT_W * FONT_H) as usize;
-            for gy in 0..FONT_H {
-                for gx in 0..FONT_W {
-                    let a = u32::from(FONT[g + (gy * FONT_W + gx) as usize]);
-                    if a == 0 {
-                        continue;
+            let (g, gw, gh) = glyph(c, scale);
+            if scale <= 3 {
+                for gy in 0..gh {
+                    for gx in 0..gw {
+                        let a = u32::from(g[(gy * gw + gx) as usize]);
+                        self.blend(at + gx as i32, y + gy as i32, color, a);
                     }
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            self.blend(at + (gx * scale + sx) as i32, y + (gy * scale + sy) as i32, color, a);
-                        }
+                }
+            } else {
+                // Bilinear, in 1/256 steps: no floating point in ring 3.
+                for ty in 0..ch {
+                    let sy = ((2 * ty + 1) * gh * 128 / ch).saturating_sub(128);
+                    let (y0, fy) = ((sy >> 8).min(gh - 1), sy & 255);
+                    let y1 = (y0 + 1).min(gh - 1);
+                    for tx in 0..cw {
+                        let sx = ((2 * tx + 1) * gw * 128 / cw).saturating_sub(128);
+                        let (x0, fx) = ((sx >> 8).min(gw - 1), sx & 255);
+                        let x1 = (x0 + 1).min(gw - 1);
+                        let p = |xx: u32, yy: u32| u32::from(g[(yy * gw + xx) as usize]);
+                        let top = p(x0, y0) * (256 - fx) + p(x1, y0) * fx;
+                        let bottom = p(x0, y1) * (256 - fx) + p(x1, y1) * fx;
+                        let a = (top * (256 - fy) + bottom * fy) >> 16;
+                        self.blend(at + tx as i32, y + ty as i32, color, a);
                     }
                 }
             }
-            at += (FONT_W * scale) as i32;
+            at += cw as i32;
         }
         at
     }
