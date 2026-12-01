@@ -1,3 +1,4 @@
 # Screenshot names that pull-request CI runs upload to a temporary public
 # image host (see tools/screens.py). None by default. To enable, list names
 # on the next line, e.g.: desktop launcher monitor about zoomed showcase menu
+desktop launcher monitor about showcase menu terminal
