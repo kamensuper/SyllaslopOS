@@ -9,6 +9,7 @@ pub const FRAMES: usize = 1024;
 pub const RATE: u32 = 48_000;
 pub type Buffer = [i16; FRAMES * 2];
 
+pub mod tracker;
 #[cfg(target_os = "none")]
 mod ac97;
 

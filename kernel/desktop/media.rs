@@ -23,6 +23,8 @@ pub struct Wav {
     pub bits: u16,
     pub data: u32,
     pub len: u32,
+    /// 32-bit IEEE float samples instead of integers.
+    pub float: bool,
 }
 
 impl Wav {
@@ -51,16 +53,24 @@ pub fn parse_wav(head: &[u8]) -> Result<Wav, &'static str> {
             let channels = u16::from_le_bytes([h[2], h[3]]);
             let rate = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
             let bits = u16::from_le_bytes([h[14], h[15]]);
-            if format != 1 && format != 0xfffe {
-                return Err("Only uncompressed (PCM) WAV files can be played.");
+            // WAVE_FORMAT_EXTENSIBLE names the real format in its sub-format GUID.
+            let format = if format == 0xfffe && size >= 40 && body + 26 <= head.len() {
+                u16::from_le_bytes([h[24], h[25]])
+            } else {
+                format
+            };
+            let float = format == 3;
+            if format != 1 && !float {
+                return Err("Only uncompressed (PCM or float) WAV files can be played.");
             }
-            if !(1..=2).contains(&channels) || !(bits == 8 || bits == 16) || !(4000..=96000).contains(&rate) {
-                return Err("This WAV layout is not supported (8/16-bit, mono/stereo).");
+            let bits_ok = if float { bits == 32 } else { matches!(bits, 8 | 16 | 24 | 32) };
+            if !(1..=2).contains(&channels) || !bits_ok || !(4000..=96000).contains(&rate) {
+                return Err("This WAV layout is not supported (8/16/24/32-bit or float, mono/stereo).");
             }
-            fmt = Some((rate, channels, bits));
+            fmt = Some((rate, channels, bits, float));
         } else if id == b"data" {
-            let (rate, channels, bits) = fmt.ok_or("The WAV file has no format chunk.")?;
-            return Ok(Wav { rate, channels, bits, data: body as u32, len: size });
+            let (rate, channels, bits, float) = fmt.ok_or("The WAV file has no format chunk.")?;
+            return Ok(Wav { rate, channels, bits, data: body as u32, len: size, float });
         }
         at = body + size as usize + (size as usize & 1);
     }
@@ -115,6 +125,24 @@ pub struct Media {
     message_len: usize,
     seed: u32,
     frames_out: u32,
+    /// A tracker module playing from MODULE (instead of a WAV stream).
+    tracker: Option<audio::tracker::Player>,
+    module_len: usize,
+}
+
+/// The module being played: tracker songs are small, so they are read
+/// whole and mixed from memory.
+const MODULE_MAX: usize = 1 << 20;
+static mut MODULE: [u8; MODULE_MAX] = [0; MODULE_MAX];
+
+fn module_bytes() -> &'static mut [u8; MODULE_MAX] {
+    // SAFETY: only the Media Player touches it, on the desktop's one thread.
+    unsafe { &mut *core::ptr::addr_of_mut!(MODULE) }
+}
+
+fn is_track(e: &Entry) -> bool {
+    let ext = e.extension();
+    ext.eq_ignore_ascii_case(b"wav") || ext.eq_ignore_ascii_case(b"mod")
 }
 
 // Layout.
@@ -194,6 +222,8 @@ impl Media {
             message_len: 0,
             seed: 0x5eed_1234,
             frames_out: 0,
+            tracker: None,
+            module_len: 0,
         }
     }
 
@@ -225,7 +255,7 @@ impl Media {
         let result = storage::with_fs(|fs| {
             let dir = fs.open(folder)?;
             fs.walk(dir.cluster, &mut |e| {
-                if !e.dir && e.extension().eq_ignore_ascii_case(b"wav") && count < TRACKS {
+                if !e.dir && is_track(e) && count < TRACKS {
                     found[count] = Some(*e);
                     count += 1;
                 }
@@ -259,6 +289,36 @@ impl Media {
     pub fn play_track(&mut self, i: usize) {
         audio::stop();
         let Some(entry) = self.tracks.get(i).copied().flatten() else { return };
+        self.tracker = None;
+        if entry.extension().eq_ignore_ascii_case(b"mod") {
+            let buf = module_bytes();
+            let size = (entry.size as usize).min(MODULE_MAX);
+            let read = storage::with_fs(|fs| fs.read(&entry, 0, &mut buf[..size]));
+            let Some(Ok(n)) = read else {
+                return self.say(b"The file could not be read.");
+            };
+            match audio::tracker::parse(&buf[..n]) {
+                Ok(module) => {
+                    // A stand-in format so the deck's time and seek bar work:
+                    // the song's length as 48 kHz stereo 16-bit.
+                    let seconds = module.seconds().max(1);
+                    self.wav = Some(Wav { rate: RATE, channels: 2, bits: 16, data: 0, len: seconds * RATE * 4, float: false });
+                    self.tracker = Some(audio::tracker::Player::new());
+                    self.module_len = n;
+                    self.current = Some(i);
+                    self.pos = 0;
+                    self.phase = 0;
+                    self.playing = true;
+                    self.frames_out = 0;
+                    self.message_len = 0;
+                }
+                Err(e) => {
+                    self.playing = false;
+                    self.say(e.as_bytes());
+                }
+            }
+            return;
+        }
         let mut head = [0u8; 512];
         let read = storage::with_fs(|fs| fs.read(&entry, 0, &mut head));
         match read {
@@ -320,6 +380,30 @@ impl Media {
     /// Render one buffer of 48 kHz stereo from the current track. Returns
     /// false at the end of the track.
     fn render(&mut self, out: &mut Buffer) -> bool {
+        if let Some(player) = self.tracker.as_mut() {
+            let Ok(module) = audio::tracker::parse(&module_bytes()[..self.module_len]) else {
+                return false;
+            };
+            let more = player.render(&module, out, self.volume as i32);
+            let mut peaks = [0i32; BARS];
+            for j in 0..FRAMES {
+                let v = (out[j * 2] as i32 + out[j * 2 + 1] as i32) / 2;
+                let bar = j * BARS / FRAMES;
+                peaks[bar] = peaks[bar].max(v.abs());
+                if j % (FRAMES / 128) == 0 {
+                    self.scope[j / (FRAMES / 128)] = (v >> 8) as i8;
+                }
+            }
+            for (level, peak) in self.levels.iter_mut().zip(peaks) {
+                let target = (peak * 255 / 20000).min(255) as u8;
+                *level = if target > *level { target } else { level.saturating_sub(24) };
+            }
+            if let Some(w) = self.wav {
+                self.pos = (self.pos + (FRAMES * 4) as u32).min(w.len);
+            }
+            self.frames_out = self.frames_out.wrapping_add(FRAMES as u32);
+            return more;
+        }
         let (Some(wav), Some(entry)) = (self.wav, self.current.and_then(|i| self.tracks[i])) else {
             return false;
         };
@@ -342,10 +426,15 @@ impl Media {
         let sample = |i: usize, ch: usize| -> i32 {
             let ch = ch.min(wav.channels as usize - 1);
             let at = i * frame + ch * (wav.bits as usize / 8);
-            if wav.bits == 8 {
-                (src[at] as i32 - 128) << 8
-            } else {
-                i16::from_le_bytes([src[at], src[at + 1]]) as i32
+            match (wav.bits, wav.float) {
+                (8, _) => (src[at] as i32 - 128) << 8,
+                (16, _) => i16::from_le_bytes([src[at], src[at + 1]]) as i32,
+                (24, _) => i32::from_le_bytes([0, src[at], src[at + 1], src[at + 2]]) >> 16,
+                (_, false) => i32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]]) >> 16,
+                (_, true) => {
+                    let v = f32::from_le_bytes([src[at], src[at + 1], src[at + 2], src[at + 3]]);
+                    if v.is_nan() { 0 } else { (v * 32767.0).clamp(-32768.0, 32767.0) as i32 }
+                }
             }
         };
         let gain = self.volume as i32;
@@ -450,7 +539,7 @@ impl Media {
         } else if volume_bar(c).inset(0).contains(x, y) || Rect::new(volume_bar(c).x, volume_bar(c).y - 8, volume_bar(c).w, 24).contains(x, y) {
             let v = volume_bar(c);
             self.volume = ((x.saturating_sub(v.x)) * 100 / v.w).min(100) as u8;
-        } else if Rect::new(seek(c).x, seek(c).y - 6, seek(c).w, 22).contains(x, y) {
+        } else if self.tracker.is_none() && Rect::new(seek(c).x, seek(c).y - 6, seek(c).w, 22).contains(x, y) {
             if let Some(wav) = self.wav {
                 let s = seek(c);
                 let f = wav.frame();
@@ -476,14 +565,16 @@ impl Media {
         painter.label(Rect::new(d.x + 16, d.y + 12, d.w.saturating_sub(120), BODY.h), self.track_name(), &BODY, skin.ink, None, true, &back);
         let mut info = [0u8; 120];
         let mut n = 0;
-        if let Some(w) = self.wav {
+        if self.tracker.is_some() {
+            n += copy(&mut info[n..], b"ProTracker module  4 channels  mixed at 48 kHz");
+        } else if let Some(w) = self.wav {
             n += crate::web::format_number(w.rate as i64, &mut info[n..]);
             n += copy(&mut info[n..], b" Hz  ");
             n += copy(&mut info[n..], if w.channels == 2 { b"stereo  " } else { b"mono  " });
             n += crate::web::format_number(w.bits as i64, &mut info[n..]);
-            n += copy(&mut info[n..], b"-bit");
+            n += copy(&mut info[n..], if w.float { b"-bit float".as_slice() } else { b"-bit" });
         } else {
-            n += copy(&mut info[n..], b"Pick a track below, or open a WAV from Files");
+            n += copy(&mut info[n..], b"Pick a track below, or open a WAV or MOD from Files");
         }
         painter.label(Rect::new(d.x + 16, d.y + 36, d.w.saturating_sub(32), SMALL.h), &info[..n], &SMALL, skin.dim, None, false, &back);
         let (elapsed, total) = match self.wav {
@@ -648,7 +739,38 @@ mod tests {
         h.extend_from_slice(b"data");
         h.extend_from_slice(&1000u32.to_le_bytes());
         let w = parse_wav(&h).unwrap();
-        assert_eq!(w, Wav { rate: 44100, channels: 2, bits: 16, data: 56, len: 1000 });
+        assert_eq!(w, Wav { rate: 44100, channels: 2, bits: 16, data: 56, len: 1000, float: false });
+        // 24-bit PCM and 32-bit float (plain and WAVE_FORMAT_EXTENSIBLE).
+        let make = |format: u16, bits: u16, extensible_sub: Option<u16>| {
+            let mut h = std::vec::Vec::new();
+            h.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+            let size: u32 = if extensible_sub.is_some() { 40 } else { 16 };
+            h.extend_from_slice(&size.to_le_bytes());
+            h.extend_from_slice(&format.to_le_bytes());
+            h.extend_from_slice(&2u16.to_le_bytes());
+            h.extend_from_slice(&48000u32.to_le_bytes());
+            h.extend_from_slice(&(48000u32 * 2 * bits as u32 / 8).to_le_bytes());
+            h.extend_from_slice(&(2 * bits / 8).to_le_bytes());
+            h.extend_from_slice(&bits.to_le_bytes());
+            if let Some(sub) = extensible_sub {
+                h.extend_from_slice(&22u16.to_le_bytes());
+                h.extend_from_slice(&bits.to_le_bytes());
+                h.extend_from_slice(&3u32.to_le_bytes());
+                h.extend_from_slice(&sub.to_le_bytes());
+                h.extend_from_slice(&[0; 14]);
+            }
+            h.extend_from_slice(b"data");
+            h.extend_from_slice(&96u32.to_le_bytes());
+            parse_wav(&h)
+        };
+        let w = make(1, 24, None).unwrap();
+        assert_eq!((w.bits, w.float), (24, false));
+        let w = make(3, 32, None).unwrap();
+        assert_eq!((w.bits, w.float), (32, true));
+        let w = make(0xfffe, 32, Some(3)).unwrap();
+        assert!(w.float);
+        assert!(make(3, 16, None).is_err(), "16-bit float does not exist");
+        assert!(make(2, 16, None).is_err(), "ADPCM is not supported");
         assert!(parse_wav(b"RIFF\0\0\0\0AVI ").is_err());
     }
 
@@ -656,7 +778,7 @@ mod tests {
     fn tracks_play_to_the_end_and_advance() {
         let mut m = Media::new();
         m.opened();
-        assert_eq!(m.count, 2);
+        assert_eq!(m.count, 3);
         m.repeat = false;
         m.play_track(0);
         let first = m.current;

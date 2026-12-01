@@ -63,6 +63,7 @@ pub fn populate<D: Disk>(fs: &mut Fs<D>) {
         let c = [523, 659, 784, 1047, 784, 1047];
         let chime_notes: std::vec::Vec<(u32, u32)> = c.iter().map(|&f| (f, 260)).chain([(1319, 900)]).collect();
         let _ = fs.write_file(music.cluster, b"Syllaslop Chime.wav", &chime(&chime_notes));
+        let _ = fs.write_file(music.cluster, b"Orbit Lounge.mod", include_bytes!("../../assets/music/Orbit Lounge.mod"));
         let arp: std::vec::Vec<(u32, u32)> = [262, 330, 392, 494, 587, 494, 392, 330]
             .iter()
             .cycle()

@@ -88,3 +88,12 @@ the same public-domain Tango 0.8.90 package (Debian tango-icon-theme
 renditions of the bundled wallpaper photos above (same authors and
 licences). `tools/mkdisk.rs` writes them to the disk's `Pictures` folder;
 they are not part of the kernel image.
+
+## Music
+
+`assets/music/Orbit Lounge.mod` is an original 4-channel ProTracker module
+written for SyllaslopOS by `tools/make-mod.py`: its five instruments are
+synthesized in the script (no sampled audio from elsewhere) and its
+patterns are composed there, so it is released under CC0. The module is
+written to the disk's `Music` folder by `tools/mkdisk.rs`; it is not part
+of the kernel image. Rebuild it with `python3 tools/make-mod.py`.
