@@ -152,59 +152,6 @@ pub fn appearance(painter: &mut Painter<'_>, area: Rect, theme: Theme, wallpaper
     );
 }
 
-pub fn ok_button(content: Rect) -> Rect {
-    Rect::new(
-        content.right().saturating_sub(96),
-        content.bottom().saturating_sub(38),
-        84,
-        28,
-    )
-}
-
-pub fn about(painter: &mut Painter<'_>, area: Rect, style: &Style) {
-    painter.fill(area, FACE);
-    let behind = |_: u32| FACE;
-    canvas::emblem(painter, (area.x + 56) as i32, (area.y + 50) as i32, 26, &behind);
-    for dx in 0..2 {
-        painter.text(
-            Rect::new(area.x + 112 + dx, area.y + 14, 9 * BODY.w * 2, BODY.h * 2),
-            b"Syllaslop",
-            &BODY,
-            2,
-            INK,
-            FACE,
-        );
-    }
-    painter.text(
-        Rect::new(area.x + 114, area.y + 54, 200, SMALL.h),
-        b"Desktop Edition",
-        &SMALL,
-        1,
-        style.deep,
-        FACE,
-    );
-    painter.separator(area.x + 12, area.y + 86, area.w.saturating_sub(24));
-    let version = Line::format(Tone::Text, format_args!("Syllaslop Desktop with slc {VERSION}"));
-    let lines: [&[u8]; 5] = [
-        version.bytes(),
-        b"A windowed desktop for SyllaslopOS, after",
-        b"Syllable, AtheOS and BeOS. Written in Rust,",
-        b"with no heap: every buffer has a fixed size.",
-        b"Glyphs derived from DejaVu Sans Mono.",
-    ];
-    for (number, text) in lines.iter().enumerate() {
-        painter.text(
-            Rect::new(area.x + 20, area.y + 98 + number as u32 * 20, area.w.saturating_sub(40), SMALL.h),
-            text,
-            &SMALL,
-            1,
-            if number == 0 { INK } else { MUTED_LIGHT },
-            FACE,
-        );
-    }
-    painter.button(ok_button(area), b"OK", FACE, INK, false);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +165,5 @@ mod tests {
             assert_eq!(scheme.intersect(scheme_group(content)), scheme);
             assert_eq!(wallpaper.intersect(wallpaper_group(content)), wallpaper);
         }
-        assert!(ok_button(content).right() <= content.right());
     }
 }

@@ -312,7 +312,8 @@ def desktop(guest, resolution):
     guest.key("down")
     start = len(guest.serial_log)
     guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open monitor", start)
+    # System Monitor is /bin/monitor: a program window opens.
+    guest.wait_for(b"SLC DESKTOP open program", start)
     guest.screen("monitor")
 
     # Alt+Tab brings the Terminal forward again.
@@ -330,34 +331,26 @@ def desktop(guest, resolution):
     guest.mouse(40, 156)
     start = len(guest.serial_log)
     guest.click()
-    guest.wait_for(b"SLC DESKTOP open about", start)
+    # About is /bin/about; its frame keeps the old 420 x 290 size.
+    guest.wait_for(b"SLC DESKTOP open program", start)
     about = guest.screen("about")
 
-    # Drag About by its title bar from (450, 270) to (570, 350), which
-    # moves its frame from (302, 256) to (422, 336).
-    guest.mouse(390, 100)
+    # About is the second program window (System Monitor holds the
+    # first), so it cascades 28 px from (302, 256) to (330, 284). Drag it
+    # by its title bar from (478, 298) to (598, 378), which moves its
+    # frame to (450, 364).
+    guest.mouse(418, 128)
     guest.button(True)
     guest.mouse(120, 80)
     guest.button(False)
     assert about != guest.screen("dragged"), "dragging did not move the window"
 
-    # The zoom button at the right end of the title bar fills the area
-    # below the Dock, and pressed again restores the frame.
-    guest.mouse(257, 0)
+    # About is a program window, and program windows do not resize, so
+    # there is no zoom step. Escape ends the focused program and its
+    # window closes.
     start = len(guest.serial_log)
-    guest.click()
-    guest.wait_for(b"SLC DESKTOP zoom about", start)
-    guest.screen("zoomed")
-    guest.mouse(182, -301)
-    start = len(guest.serial_log)
-    guest.click()
-    guest.wait_for(b"SLC DESKTOP zoom about", start)
-
-    # Its close box is at (429, 343, 16, 16).
-    guest.mouse(-573, 301)
-    start = len(guest.serial_log)
-    guest.click()
-    guest.wait_for(b"SLC DESKTOP close about", start)
+    guest.key("esc")
+    guest.wait_for(b"SLC DESKTOP close program", start)
     guest.screen("closed")
 
     # Open the accessories from the launcher and use the Calculator.

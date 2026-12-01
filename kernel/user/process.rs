@@ -1096,6 +1096,16 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             _ => -EINVAL,
         },
         nr::READDIR => readdir(p, a, b, c, false),
+        nr::SYSINFO => {
+            let mut out = [0u8; 2048];
+            // SAFETY: set by the desktop on CPU 0, read here on CPU 0.
+            let n = unsafe { super::REPORT }.map_or(0, |f| f(a as u8, &mut out)).min(out.len());
+            let k = n.min(c as usize);
+            if k > 0 && !p.space.write(b, &out[..k]) {
+                return -EFAULT;
+            }
+            n as i64
+        }
         nr::LIST => readdir(p, a, b, c, true),
         nr::OPEN_DOC => match user_path(p, a) {
             Ok(path) => {

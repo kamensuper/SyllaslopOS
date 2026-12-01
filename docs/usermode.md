@@ -84,6 +84,7 @@ kernel reads or writes through it.
 | 1014 | remove(path) | delete a file or an empty folder |
 | 1015 | list(path, buf, len) | as readdir, each line `name<TAB>size` |
 | 1016 | statfs(out) | the disk's free and total bytes, two u64 |
+| 1017 | sysinfo(which, buf, len) | a report as lines led by a tone byte (A, T, M): 0-3 the System Monitor tabs (sysinfo, cpu, memory, devices), 4 the version; the desktop remakes them once a second and the call copies them (a console command needs more stack than a system call has); its full length |
 
 ## Files
 
@@ -145,9 +146,10 @@ the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
 the hovered position in its bar) are built on them, and so is the
-desktop's Clock, Calculator, Image Viewer, Text Editor and Files: their
-launcher and Dock entries start `/bin/clock`, `/bin/calc`, `/bin/view`,
-`/bin/edit` and `/bin/files`, and a picture or text file opened in Files starts
+desktop's Clock, Calculator, Image Viewer, Text Editor, Files, System
+Monitor and About: their launcher and Dock entries start `/bin/clock`,
+`/bin/calc`, `/bin/view`, `/bin/edit`, `/bin/files`, `/bin/monitor` and
+`/bin/about`, and a picture or text file opened in Files starts
 `/bin/view PATH` or `/bin/edit PATH` (`kernel/desktop/server.rs`, via
 `user::launch`, quiet, output to the first Terminal), one process per
 launch. `/bin/calc` carries its own copy of the console's precedence

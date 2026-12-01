@@ -14,6 +14,10 @@ mod process;
 #[cfg(target_os = "none")]
 pub use process::{ap_run, eof, fault, hz, input, interrupt, is_async, kill, kill_owned, launch, list, pump, run, set_async, spawn, spawn_pipeline};
 
+/// The desktop's report writer for SYSINFO (set by the desktop each
+/// frame; reports need its services).
+pub static mut REPORT: Option<fn(u8, &mut [u8]) -> usize> = None;
+
 /// What `pump` reports to the Terminals.
 pub enum Event<'a> {
     /// Program `pid` of Terminal window `owner` wrote `bytes`.
@@ -92,6 +96,11 @@ pub mod nr {
     pub const LIST: u64 = 1015;
     /// STATFS(out): the disk's free and total bytes (two u64).
     pub const STATFS: u64 = 1016;
+    /// SYSINFO(which, buf, len): a report as text, one line each, the
+    /// first byte of a line its tone (A accent, T text, M muted). 0-3 are
+    /// the System Monitor's tabs (sysinfo, cpu, memory, devices), 4 the
+    /// version line. Returns the full length (copied up to len).
+    pub const SYSINFO: u64 = 1017;
 }
 
 /// Error numbers, returned negated.

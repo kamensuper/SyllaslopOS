@@ -228,23 +228,90 @@ const TABS: [(&str, &str); 4] = [
     ("Devices", "devices"),
 ];
 
-pub struct Monitor {
-    console: Console,
-    tab: usize,
+/// The console the reports run in (in the arena, made on first use).
+static mut REPORT_CONSOLE: Option<&'static mut Console> = None;
+/// The reports as SYSINFO hands them out, remade about once a second by
+/// the desktop loop: running console commands needs more stack than a
+/// system call has (64 KiB), so the call only copies from here.
+static mut REPORTS: ([[u8; 2048]; 5], [usize; 5], Option<u64>) = ([[0; 2048]; 5], [0; 5], None);
+
+/// From the desktop loop: refresh the reports and install the SYSINFO copier.
+pub fn serve_reports(services: &Services) {
+    // SAFETY: the desktop and system calls run on CPU 0, one at a time.
+    let cache = unsafe { &mut *core::ptr::addr_of_mut!(REPORTS) };
+    let now = crate::timer::now_ms().unwrap_or(0);
+    if cache.2.map_or(true, |at| now.saturating_sub(at) >= 1000) {
+        for which in 0..5 {
+            cache.1[which] = report(services, which as u8, &mut cache.0[which]);
+        }
+        cache.2 = Some(now);
+    }
+    // SAFETY: as above.
+    unsafe { crate::user::REPORT = Some(cached_report) };
 }
 
-impl Monitor {
-    /// Show one tab by running its console command into a private console.
-    fn select(&mut self, tab: usize, services: &Services) {
-        self.tab = tab;
-        self.console.clear();
-        console::execute(&mut self.console, services, TABS[tab].1);
+/// SYSINFO's side: copy report `which` from the cache.
+fn cached_report(which: u8, out: &mut [u8]) -> usize {
+    // SAFETY: as in `serve_reports`.
+    let cache = unsafe { &*core::ptr::addr_of!(REPORTS) };
+    let Some(text) = cache.0.get(usize::from(which)) else {
+        return 0;
+    };
+    let n = cache.1[usize::from(which)].min(out.len());
+    out[..n].copy_from_slice(&text[..n]);
+    n
+}
+
+/// Report `which` (0-3 the Monitor tabs, 4 the version) as lines of
+/// text, each led by its tone (A, T or M).
+pub fn report(services: &Services, which: u8, out: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut put = |bytes: &[u8], n: &mut usize| {
+        for &b in bytes {
+            if *n < out.len() {
+                out[*n] = b;
+                *n += 1;
+            }
+        }
+    };
+    if which == 4 {
+        let line = Line::format(Tone::Text, format_args!("Syllaslop Desktop with slc {}", crate::console::VERSION));
+        put(b"T", &mut n);
+        put(line.bytes(), &mut n);
+        put(b"\n", &mut n);
+        return n;
     }
+    let Some(tab) = TABS.get(usize::from(which)) else {
+        return 0;
+    };
+    // SAFETY: as in `serve_reports`.
+    let slot = unsafe { &mut *core::ptr::addr_of_mut!(REPORT_CONSOLE) };
+    if slot.is_none() {
+        *slot = place(Console::new());
+    }
+    let Some(console) = slot.as_deref_mut() else {
+        return 0;
+    };
+    console.clear();
+    console::execute(console, services, tab.1);
+    for i in 0..console.rows() {
+        let Some(row) = console.row(i) else { continue };
+        put(
+            match row.tone {
+                Tone::Accent => b"A",
+                Tone::Muted => b"M",
+                _ => b"T",
+            },
+            &mut n,
+        );
+        put(row.bytes(), &mut n);
+        put(b"\n", &mut n);
+    }
+    n
 }
 
 pub struct Apps {
     pub terminal: Console,
-    monitor: Monitor,
     pub wallpaper: Wallpaper,
     pub doom: Option<Game>,
     /// Why DOOM is unavailable, shown in its window.
@@ -269,10 +336,6 @@ impl Apps {
     pub fn new() -> Self {
         Self {
             terminal: Console::new(),
-            monitor: Monitor {
-                console: Console::new(),
-                tab: 0,
-            },
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
             doom: None,
             doom_problem: "No game data was loaded.",
@@ -534,9 +597,6 @@ impl Apps {
             self.scrollback(win.inst);
         }
         self.new_window_state(win);
-        if program == Program::Monitor {
-            self.monitor.select(self.monitor.tab, services);
-        }
         match program {
             Program::Browser => {
                 if let Some(b) = self.browser_at(win.inst) {
@@ -699,22 +759,7 @@ impl Apps {
                 }
                 Reply::Console(console.event(key, services))
             }
-            Program::Monitor => {
-                let count = TABS.len();
-                let tab = match key {
-                    Key::Left => (self.monitor.tab + count - 1) % count,
-                    Key::Right | Key::Tab => (self.monitor.tab + 1) % count,
-                    _ => return Reply::Ignored,
-                };
-                self.monitor.select(tab, services);
-                Reply::Redraw
-            }
-            // A ring-3 program now (/bin/calc); no kernel window opens.
-            Program::Calculator => Reply::Ignored,
-            Program::About => match key {
-                Key::Enter | Key::Escape => Reply::Close,
-                _ => Reply::Ignored,
-            },
+            Program::Monitor | Program::About | Program::Calculator => Reply::Ignored,
             Program::Doom => {
                 // The game redraws on its next frame; nothing to repaint now.
                 if let Some(game) = self.doom.as_mut() {
@@ -747,16 +792,9 @@ impl Apps {
                 window::push(usize::from(win.inst), window::Event { kind: window::EV_DOWN, a: dx, b: dy, c: 1 });
                 Reply::Ignored
             }
-            Program::Monitor => match (0..TABS.len()).find(|&tab| tab_rect(content, tab).contains(x, y)) {
-                Some(tab) => {
-                    self.monitor.select(tab, services);
-                    Reply::Redraw
-                }
-                None => Reply::Ignored,
-            },
+            Program::Monitor => Reply::Ignored,
             Program::Calculator => Reply::Ignored,
             Program::Appearance => self.appearance_click(content, x, y, services),
-            Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
             Program::Editor => Reply::Ignored,
             Program::Media => self.media.click(content, x, y),
@@ -869,7 +907,7 @@ impl Apps {
                     terminal(painter, content, console, style)
                 }
             }
-            Program::Monitor => monitor(painter, content, &self.monitor, style),
+            Program::Monitor => {}
             Program::Calculator => {}
             // A ring-3 program now (/bin/clock); no kernel window opens.
             Program::Clock => {}
@@ -884,7 +922,7 @@ impl Apps {
                     accessories::appearance(painter, body, self.terminal.theme, self.wallpaper, style);
                 }
             }
-            Program::About => accessories::about(painter, content, style),
+            Program::About => {}
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
             Program::Browser => {
                 if let Some(b) = self.browser_ref(win.inst) {
@@ -1530,55 +1568,6 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
     painter.fill(Rect::new(caret, y + 2, 1, glyph.saturating_sub(4)), style.accent);
 }
 
-fn monitor(painter: &mut Painter<'_>, area: Rect, monitor: &Monitor, style: &Style) {
-    painter.fill(area, FACE);
-    let panel = Rect::new(
-        area.x + 6,
-        area.y + 31,
-        area.w.saturating_sub(12),
-        area.h.saturating_sub(37),
-    );
-    painter.bevel(panel, true);
-    for (tab, (label, _)) in TABS.iter().enumerate() {
-        let base = tab_rect(area, tab);
-        let chosen = tab == monitor.tab;
-        // The chosen tab stands taller and runs into the panel below it.
-        let rect = if chosen {
-            Rect::new(base.x - 2, base.y - 3, base.w + 4, base.h + 5)
-        } else {
-            Rect::new(base.x, base.y, base.w, base.h - 1)
-        };
-        let face = if chosen { FACE } else { FACE_DARK };
-        painter.fill(rect, face);
-        painter.fill(Rect::new(rect.x + 1, rect.y, rect.w - 2, 1), HIGHLIGHT);
-        painter.fill(Rect::new(rect.x, rect.y + 1, 1, rect.h - 1), HIGHLIGHT);
-        painter.fill(Rect::new(rect.right() - 1, rect.y + 1, 1, rect.h - 1), DARK);
-        painter.fill(Rect::new(rect.right() - 2, rect.y + 1, 1, rect.h - 1), SHADOW);
-        let text = canvas::centred(Rect::new(rect.x, rect.y, rect.w, base.h), label.as_bytes(), &SMALL);
-        painter.label(text, label.as_bytes(), &SMALL, INK, None, chosen, &|_| face);
-    }
-    let list = panel.inset(8);
-    painter.fill(list, PAPER);
-    painter.bevel(list, false);
-    let inner = list.inset(6);
-    let line = BODY.h + 4;
-    let cols = (inner.w / BODY.w).max(1) as usize;
-    let mut rows = [(0u8, 0u8); 64];
-    let count = visual_rows(&monitor.console, cols, (inner.h / line) as usize, &mut rows);
-    for (number, &(index, offset)) in rows[..count].iter().enumerate() {
-        let Some(row) = monitor.console.row(usize::from(index)) else {
-            continue;
-        };
-        painter.text(
-            Rect::new(inner.x, inner.y + number as u32 * line, inner.w, line),
-            chunk(row.bytes(), usize::from(offset), cols),
-            &BODY,
-            1,
-            on_light(row.tone, style),
-            PAPER,
-        );
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1637,23 +1626,19 @@ mod tests {
     }
 
     #[test]
-    fn monitor_tabs_reuse_the_console_commands() {
+    fn reports_reuse_the_console_commands() {
         let services = Services::default();
-        let mut apps = Apps::new();
-        apps.opened(Program::Monitor.into(), &services);
-        assert_eq!(apps.monitor.console.view, View::System);
-        let reply = apps.key(Program::Monitor.into(), Key::Right, &services);
-        assert_eq!(reply, Reply::Redraw);
-        assert_eq!(apps.monitor.console.view, View::Cpu);
-        let content = Rect::new(0, 0, 480, 330);
-        let memory = tab_rect(content, 2);
-        let reply = apps.click(Program::Monitor.into(), content, memory.x + 1, memory.y + 1, &services);
-        assert_eq!(reply, Reply::Redraw);
-        assert_eq!(apps.monitor.tab, 2);
-        // Without a boot memory map the command explains what is missing.
-        assert!(apps.monitor.console.row(0).unwrap().text().contains("unavailable"));
-        assert_eq!(apps.key(Program::About.into(), Key::Enter, &services), Reply::Close);
-        assert_eq!(apps.key(Program::Clock.into(), Key::Enter, &services), Reply::Ignored);
+        let mut out = [0u8; 2048];
+        let n = report(&services, 0, &mut out);
+        assert!(core::str::from_utf8(&out[..n]).unwrap().starts_with("ASYSTEM OVERVIEW\n"));
+        let n = report(&services, 1, &mut out);
+        assert!(out[..n].windows(9).any(|w| w == b"PROCESSOR"));
+        let n = report(&services, 4, &mut out);
+        assert!(out[..n].starts_with(b"TSyllaslop Desktop with slc "));
+        assert_eq!(report(&services, 9, &mut out), 0);
+        serve_reports(&services);
+        let k = cached_report(0, &mut out);
+        assert!(out[..k].starts_with(b"ASYSTEM OVERVIEW"));
     }
 
     #[test]

@@ -59,11 +59,11 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | Program | Behavior |
 | --- | --- |
 | Terminal | The full SLC console: commands, completion, history, help, themes and zoom. Its output is mirrored on COM1 as in SLC |
-| System Monitor | Tabs that run `sysinfo`, `cpu`, `memory` and `devices` in a private console. Click a tab, or use Left, Right and Tab |
+| System Monitor | `/bin/monitor`, a ring-3 program: System, Processor, Memory and Devices tabs showing the console's sysinfo, cpu, memory and devices reports (the SYSINFO call), refreshed every 2 s; Left / Right / Tab or a click switch tabs. Each launch is its own process |
 | Calculator | `/bin/calc`, a ring-3 program: integer expressions with `+ - * / %` and parentheses, the expression above its result, keys or buttons. A digit after a result starts over; an operator carries it on. Each launch starts another one |
 | Clock | `/bin/clock`, a ring-3 program: an anti-aliased dial with a second hand, the digital time, the date and zone, three world clocks. Each launch starts another one |
 | Appearance | Window scheme (runs the Terminal's `theme` command) and desktop background |
-| About Syllaslop | Version and credits. Enter, Esc or OK closes it |
+| About Syllaslop | `/bin/about`, a ring-3 program: emblem, name, version (SYSINFO 4); OK, Enter or Escape closes it |
 | Files | `/bin/files`, a ring-3 program: Places, the folder as a list with smooth-drawn icons, sizes and kinds, Up / New Folder (or n) / New File / Delete, free space; Enter or clicking the selection opens it: folders in place, other files through the OPEN_DOC call (pictures in `/bin/view`, text in `/bin/edit`, pages in Wander, WAV in Media). Each launch is its own process |
 | Text Editor | `/bin/edit`, a ring-3 program: one file up to 128 KiB, line numbers, current line highlighted; Save (F2), Save As (Ctrl+S) and Open (Ctrl+O) through a folder list in the window; Ctrl+C / Ctrl+X copy or cut the cursor's line and Ctrl+V pastes through the desktop clipboard. Each launch, and each text file opened from Files, is its own process |
 | Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |

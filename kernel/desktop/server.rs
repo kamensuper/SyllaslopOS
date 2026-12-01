@@ -632,9 +632,9 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
-        // Clock, Calculator, Image Viewer, Text Editor and Files are
-        // ring-3 programs (/bin/clock, /bin/calc, /bin/view, /bin/edit,
-        // /bin/files):
+        // Clock, Calculator, Image Viewer, Text Editor, Files, System
+        // Monitor and About are ring-3 programs (/bin/clock, /bin/calc,
+        // /bin/view, /bin/edit, /bin/files, /bin/monitor, /bin/about):
         // each launch starts one, and its window arrives through the
         // program-window path.
         let program_file: Option<(&[u8], &[u8])> = match program {
@@ -643,6 +643,8 @@ impl Server {
             Program::Viewer => Some((b"/bin/view", b"view")),
             Program::Editor => Some((b"/bin/edit", b"edit")),
             Program::Files => Some((b"/bin/files", b"files")),
+            Program::Monitor => Some((b"/bin/monitor", b"monitor")),
+            Program::About => Some((b"/bin/about", b"about")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -886,6 +888,7 @@ impl Server {
     /// first Terminal (the one COM1 mirrors) changed.
     pub fn pump_programs(&mut self, services: &Services, fx: &mut Effects) -> bool {
         use crate::user::window;
+        super::apps::serve_reports(services);
         let changed = self.apps.pump_programs();
         for inst in 0..super::apps::TERMINALS as u8 {
             if changed & (1 << inst) != 0 {
@@ -1369,29 +1372,31 @@ mod tests {
         let mut desk = Server::new(SCREEN, true);
         let opened = desk.open(Program::Terminal, &services);
         assert_eq!(opened.notice, Some(Notice::Opened(Program::Terminal)));
-        desk.open(Program::Monitor, &services);
-        assert_eq!(desk.focused(), Some(Program::Monitor));
+        desk.open(Program::Media, &services);
+        assert_eq!(desk.focused(), Some(Program::Media));
         let again = desk.open(Program::Terminal, &services);
         assert_eq!(again.notice, Some(Notice::Focused(Program::Terminal)));
         // Raising the window that already has focus reports nothing.
         assert_eq!(desk.open(Program::Terminal, &services).notice, None);
         assert_eq!(desk.windows().len(), 2);
         let next = desk.key(Key::NextWindow, &services);
-        assert_eq!(next.notice, Some(Notice::Focused(Program::Monitor)));
+        assert_eq!(next.notice, Some(Notice::Focused(Program::Media)));
         let closed = desk.key(Key::CloseWindow, &services);
-        assert_eq!(closed.notice, Some(Notice::Closed(Program::Monitor)));
+        assert_eq!(closed.notice, Some(Notice::Closed(Program::Media)));
         assert_eq!(desk.focused(), Some(Program::Terminal));
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        // Clock, Calculator, Image Viewer, Text Editor and Files are
-        // ring-3 programs: no kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 5);
+        // Clock, Calculator, Image Viewer, Text Editor, Files, System
+        // Monitor and About are ring-3 programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 7);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
         assert!(desk.index(Program::Viewer).is_none());
         assert!(desk.index(Program::Editor).is_none());
         assert!(desk.index(Program::Files).is_none());
+        assert!(desk.index(Program::Monitor).is_none());
+        assert!(desk.index(Program::About).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }
@@ -1422,25 +1427,27 @@ mod tests {
         desk.open(Program::Terminal, &services);
         assert_eq!(desk.key(Key::Menu, &services).notice, Some(Notice::Menu(true)));
         assert_eq!(desk.key(Key::Down, &services).notice, None);
+        // System Monitor is /bin/monitor: Enter starts it, no kernel window.
         let launched = desk.key(Key::Enter, &services);
-        assert_eq!(launched.notice, Some(Notice::Opened(Program::Monitor)));
+        assert_eq!(launched.notice, Some(Notice::Menu(false)));
         assert_eq!(desk.menu(), None);
+        assert_eq!(desk.windows().len(), 1);
 
         let launcher = dock::launcher(SCREEN);
         point(&mut desk, &services, launcher.x + 16, launcher.y + 10);
         assert_eq!(click(&mut desk, &services).notice, Some(Notice::Menu(true)));
         let about = dock::menu_item(SCREEN, 5);
         point(&mut desk, &services, about.x + 28, about.y + 14);
-        assert_eq!(
-            click(&mut desk, &services).notice,
-            Some(Notice::Opened(Program::About))
-        );
-        assert_eq!(desk.focused(), Some(Program::About));
+        // About is /bin/about: the click starts it and closes the menu.
+        click(&mut desk, &services);
+        assert_eq!(desk.menu(), None);
+        assert_eq!(desk.windows().len(), 1);
         // The same pointer path the QEMU check takes.
         assert_eq!((launcher.x + 16, launcher.y + 10), (20, 14));
         assert_eq!((about.x + 28, about.y + 14), (60, 170));
-        let frame = desk.windows().last().unwrap().frame;
-        assert_eq!((frame.x, frame.y), (302, 256));
+        // A program window of About's old frame size lands where About did.
+        let area = desk.work_area();
+        assert_eq!(Program::User.place(area, 420, 290), (302, 256));
     }
 
     #[test]
@@ -1462,24 +1469,22 @@ mod tests {
         let frame = dock::context_frame(SCREEN, 600, 400);
         let about = dock::context_item(frame, 5);
         point(&mut desk, &services, about.x + 30, about.y + 10);
-        assert_eq!(
-            click(&mut desk, &services).notice,
-            Some(Notice::Opened(Program::About))
-        );
+        click(&mut desk, &services);
+        assert_eq!(desk.windows().len(), 0, "About is /bin/about");
         // A click away closes it without opening anything.
         point(&mut desk, &services, 600, 400);
         desk.motion(right(true), &services);
         desk.motion(right(false), &services);
         point(&mut desk, &services, 5, SCREEN.h - 5);
         assert_eq!(click(&mut desk, &services).notice, None);
-        assert_eq!(desk.windows().len(), 1);
+        assert_eq!(desk.windows().len(), 0);
     }
 
     #[test]
     fn the_corner_grip_resizes_within_limits() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::Monitor, &services);
+        desk.open(Program::Media, &services);
         let frame = desk.windows()[0].frame;
         point(&mut desk, &services, frame.right() - 5, frame.bottom() - 5);
         desk.motion(moved(0, 0, true), &services);
@@ -1502,7 +1507,7 @@ mod tests {
     fn title_buttons_zoom_minimise_and_close() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::About, &services);
+        desk.open(Program::Media, &services);
         let frame = desk.windows()[0].frame;
         point(&mut desk, &services, frame.x + 100, frame.y + 10);
         desk.motion(moved(0, 0, true), &services);
@@ -1514,26 +1519,26 @@ mod tests {
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 15, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
         let zoomed = desk.windows()[0].frame;
         assert_eq!(zoomed, desk.work_area());
         point(&mut desk, &services, zoomed.right() - 15, zoomed.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 34, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
         assert_eq!(desk.focused(), None);
         let task = dock::task(SCREEN, 0, 1);
         point(&mut desk, &services, task.x + 10, task.y + 10);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::About)));
-        assert_eq!(desk.focused(), Some(Program::About));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::Media)));
+        assert_eq!(desk.focused(), Some(Program::Media));
         // A second click on the focused task button hides it again.
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::About)));
-        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
+        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::Media)));
 
         point(&mut desk, &services, dragged.x + 12, dragged.y + 12);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::Media)));
         assert!(desk.windows().is_empty());
     }
 
@@ -1683,7 +1688,7 @@ mod tests {
         let services = Services::default();
         let mut desk = Server::new(screen, true);
         desk.open(Program::Media, &services);
-        desk.open(Program::Monitor, &services);
+        desk.open(Program::Terminal, &services);
         let tile = dock::task(screen, 1, 2);
         let (cx, cy) = desk.cursor;
         desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default(), wheel: 0 }, &services);
