@@ -168,6 +168,38 @@ const fn cmd(
 
 pub static REGISTRY: &[Command] = &[
     cmd(
+        "date",
+        "date",
+        "Show the local date, time and time zone",
+        Args::None,
+        Need::Base,
+        date,
+    ),
+    cmd(
+        "tz",
+        "tz [utc | +3 | -3:30]",
+        "Show or set the time zone (a fixed offset from UTC)",
+        Args::Text,
+        Need::Base,
+        tz,
+    ),
+    cmd(
+        "cal",
+        "cal [month [year]]",
+        "Show a month calendar (weeks start on Monday)",
+        Args::Text,
+        Need::Base,
+        cal,
+    ),
+    cmd(
+        "sync",
+        "sync",
+        "Set the clock from internet time (pool.ntp.org)",
+        Args::None,
+        Need::Base,
+        sync,
+    ),
+    cmd(
         "help",
         "help [filter]",
         "Search the command reference",
@@ -754,6 +786,143 @@ fn keys(console: &mut Console, _: &Services, _: &str) -> Change {
     Change::Report
 }
 
+/// "+3", "-3:30", "5:45", "utc", "0" -> minutes east of UTC, on a
+/// 15-minute step inside UTC-12..UTC+14.
+pub fn parse_offset(text: &str) -> Option<i32> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("utc") || text.eq_ignore_ascii_case("gmt") {
+        return Some(0);
+    }
+    let text = text.strip_prefix("UTC").or_else(|| text.strip_prefix("utc")).unwrap_or(text);
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'-' => (-1, &text[1..]),
+        b'+' => (1, &text[1..]),
+        _ => (1, text),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
+        None => (rest.parse::<i32>().ok()?, 0),
+    };
+    if !(0..=14).contains(&hours) || ![0, 15, 30, 45].contains(&minutes) {
+        return None;
+    }
+    let offset = sign * (hours * 60 + minutes);
+    (crate::time::MIN_OFFSET..=crate::time::MAX_OFFSET).contains(&offset).then_some(offset)
+}
+
+/// The lines of a month calendar: a title, the weekday header, then the
+/// weeks (Monday first). `today` (a day of this month) is marked with '*'.
+pub fn cal_lines(year: i32, month: u8, today: Option<u8>, mut emit: impl FnMut(&str)) {
+    let mut buf = [0u8; 32];
+    let mut title = crate::time::Out::new(&mut buf);
+    let _ = core::fmt::Write::write_fmt(&mut title, format_args!("{} {}", crate::time::MONTHS_LONG[(month as usize + 11) % 12], year));
+    let title = core::str::from_utf8(title.text()).unwrap_or("");
+    let mut head = [b' '; 32];
+    let pad = (20usize.saturating_sub(title.len())) / 2;
+    head[pad..pad + title.len()].copy_from_slice(title.as_bytes());
+    emit(core::str::from_utf8(&head[..pad + title.len()]).unwrap_or(""));
+    emit("Mo Tu We Th Fr Sa Su");
+    let first = crate::time::weekday(crate::time::days_from_civil(year, month, 1)) as usize;
+    let mut line = [b' '; 21];
+    let mut col = first;
+    for day in 1..=crate::time::month_len(year, month) {
+        let at = col * 3;
+        if day >= 10 {
+            line[at] = b'0' + day / 10;
+        }
+        line[at + 1] = b'0' + day % 10;
+        line[at + 2] = if today == Some(day) { b'*' } else { b' ' };
+        col += 1;
+        if col == 7 || day == crate::time::month_len(year, month) {
+            let end = line.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+            emit(core::str::from_utf8(&line[..end]).unwrap_or(""));
+            line = [b' '; 21];
+            col = 0;
+        }
+    }
+}
+
+fn text_of<'a>(out: &'a crate::time::Out<'_>) -> &'a str {
+    core::str::from_utf8(out.text()).unwrap_or("?")
+}
+
+fn date(console: &mut Console, _: &Services, _: &str) -> Change {
+    let p = crate::desktop::prefs::get();
+    let Some(t) = crate::time::local(p.offset()) else {
+        console.log(Tone::Error, format_args!("The clock cannot be read yet."));
+        return Change::Report;
+    };
+    let mut buf = [0u8; 96];
+    let mut out = crate::time::Out::new(&mut buf);
+    let _ = crate::time::write_long_date(&mut out, &t);
+    let _ = core::fmt::Write::write_str(&mut out, ", ");
+    let _ = crate::time::write_time(&mut out, &t, p.hour12, true);
+    let _ = core::fmt::Write::write_str(&mut out, "  ");
+    let _ = crate::time::write_zone(&mut out, t.offset);
+    console.log(Tone::Text, format_args!("{}", text_of(&out)));
+    match (crate::time::since_sync(), crate::time::sync_error()) {
+        (Some(ms), _) => console.log(Tone::Muted, format_args!("Synced {} min ago from pool.ntp.org.", ms / 60_000)),
+        (None, Some(problem)) => console.log(Tone::Muted, format_args!("Not synced: {problem}")),
+        (None, None) => console.log(Tone::Muted, format_args!("Not synced: using the PC clock. Try sync.")),
+    }
+    Change::Report
+}
+
+fn tz(console: &mut Console, _: &Services, args: &str) -> Change {
+    let mut p = crate::desktop::prefs::get();
+    if !args.is_empty() {
+        let Some(offset) = parse_offset(args) else {
+            console.log(Tone::Error, format_args!("Not a time zone: {args}"));
+            console.log(Tone::Muted, format_args!("Use utc, +3, -3:30 or +5:45 (UTC-12 to UTC+14, 15-minute steps)."));
+            return Change::Report;
+        };
+        p.set_offset(offset);
+        crate::desktop::prefs::save(p);
+    }
+    let mut buf = [0u8; 16];
+    let mut out = crate::time::Out::new(&mut buf);
+    let _ = crate::time::write_zone(&mut out, p.offset());
+    let verb = if args.is_empty() { "Time zone" } else { "Time zone set to" };
+    console.log(Tone::Text, format_args!("{verb} {} (a fixed offset; no summer time).", text_of(&out)));
+    Change::Report
+}
+
+fn cal(console: &mut Console, _: &Services, args: &str) -> Change {
+    let now = crate::time::local(crate::desktop::prefs::get().offset());
+    let mut words = args.split_ascii_whitespace();
+    let month = match words.next() {
+        Some(m) => m.parse::<u8>().ok().filter(|m| (1..=12).contains(m)),
+        None => now.map(|t| t.month),
+    };
+    let year = match words.next() {
+        Some(y) => y.parse::<i32>().ok().filter(|y| (1..=9999).contains(y)),
+        None => now.map(|t| t.year).or(Some(2026)),
+    };
+    let (Some(month), Some(year), None) = (month, year, words.next()) else {
+        console.log(Tone::Error, format_args!("Usage: cal [month [year]]"));
+        return Change::Report;
+    };
+    let today = now.filter(|t| (t.year, t.month) == (year, month)).map(|t| t.day);
+    cal_lines(year, month, today, |line| console.log(Tone::Text, format_args!("{line}")));
+    Change::Report
+}
+
+fn sync(console: &mut Console, _: &Services, _: &str) -> Change {
+    match crate::time::sync() {
+        Ok(unix) => {
+            let t = crate::time::at(unix, crate::desktop::prefs::get().offset());
+            let mut buf = [0u8; 64];
+            let mut out = crate::time::Out::new(&mut buf);
+            let _ = crate::time::write_long_date(&mut out, &t);
+            let _ = core::fmt::Write::write_str(&mut out, ", ");
+            let _ = crate::time::write_time(&mut out, &t, false, true);
+            console.log(Tone::Text, format_args!("Clock set from pool.ntp.org: {}", text_of(&out)));
+        }
+        Err(problem) => console.log(Tone::Error, format_args!("Could not sync: {problem}")),
+    }
+    Change::Report
+}
+
 fn uptime(console: &mut Console, _: &Services, _: &str) -> Change {
     console.log(
         Tone::Muted,
@@ -868,4 +1037,35 @@ mod tests {
         run(&mut console, &system, "echo two  spaces");
         assert_eq!(console.row(4).unwrap().text(), "two  spaces");
     }
+
+    #[test]
+    fn time_zone_offsets_parse() {
+        assert_eq!(parse_offset("utc"), Some(0));
+        assert_eq!(parse_offset("+3"), Some(180));
+        assert_eq!(parse_offset("3"), Some(180));
+        assert_eq!(parse_offset("-3:30"), Some(-210));
+        assert_eq!(parse_offset("UTC+5:45"), Some(345));
+        assert_eq!(parse_offset("+14"), Some(840));
+        assert_eq!(parse_offset("-12"), Some(-720));
+        assert_eq!(parse_offset("-13"), None);
+        assert_eq!(parse_offset("+3:20"), None, "only quarter hours");
+        assert_eq!(parse_offset("moscow"), None);
+        assert_eq!(parse_offset(""), None);
+    }
+
+    #[test]
+    fn cal_draws_a_month_from_monday() {
+        let mut lines = std::vec::Vec::new();
+        cal_lines(2026, 12, Some(1), |l| lines.push(std::string::String::from(l)));
+        assert_eq!(lines[0].trim(), "December 2026");
+        assert_eq!(lines[1], "Mo Tu We Th Fr Sa Su");
+        assert_eq!(lines[2], "    1* 2  3  4  5  6");
+        assert_eq!(lines[6], "28 29 30 31");
+        assert_eq!(lines.len(), 7);
+        let mut march = std::vec::Vec::new();
+        cal_lines(2026, 3, None, |l| march.push(std::string::String::from(l)));
+        assert_eq!(march[2], "                   1", "1 March 2026 is a Sunday");
+        assert_eq!(march.len(), 2 + 6, "six weeks");
+    }
+
 }
