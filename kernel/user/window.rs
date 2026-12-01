@@ -25,6 +25,12 @@ pub struct Event {
 pub const EV_KEY: u32 = 1;
 /// A mouse button went down at (a, b) in the window's content.
 pub const EV_DOWN: u32 = 2;
+/// The button went up at (a, b); after an EV_DOWN, wherever the pointer is
+/// (a, b may lie outside the content).
+pub const EV_UP: u32 = 3;
+/// The pointer moved to (a, b) with the button held (a drag), c = 1.
+/// Moves not yet read are merged: only the newest position is kept.
+pub const EV_MOVE: u32 = 4;
 
 /// A ring of events; when full the newest is dropped.
 #[derive(Clone, Copy)]
@@ -38,6 +44,13 @@ impl Queue {
     pub const EMPTY: Self = Self { ev: [Event { kind: 0, a: 0, b: 0, c: 0 }; QUEUE], head: 0, len: 0 };
 
     pub fn push(&mut self, e: Event) -> bool {
+        if e.kind == EV_MOVE && self.len > 0 {
+            let last = &mut self.ev[(self.head + self.len - 1) % QUEUE];
+            if last.kind == EV_MOVE {
+                *last = e;
+                return true;
+            }
+        }
         if self.len == QUEUE {
             return false;
         }
@@ -225,6 +238,20 @@ mod tests {
         assert!(q.is_empty());
         q.push(Event { kind: EV_DOWN, a: 5, b: 6, c: 1 });
         assert_eq!(q.pop(), Some(Event { kind: EV_DOWN, a: 5, b: 6, c: 1 }));
+    }
+
+    #[test]
+    fn moves_not_yet_read_merge() {
+        let mut q = Queue::EMPTY;
+        q.push(Event { kind: EV_DOWN, a: 1, b: 1, c: 1 });
+        for i in 0..100 {
+            assert!(q.push(Event { kind: EV_MOVE, a: i, b: i, c: 1 }));
+        }
+        q.push(Event { kind: EV_UP, a: 99, b: 99, c: 1 });
+        assert_eq!(q.pop().map(|e| e.kind), Some(EV_DOWN));
+        assert_eq!(q.pop(), Some(Event { kind: EV_MOVE, a: 99, b: 99, c: 1 }));
+        assert_eq!(q.pop().map(|e| e.kind), Some(EV_UP));
+        assert_eq!(q.pop(), None);
     }
 
     #[test]

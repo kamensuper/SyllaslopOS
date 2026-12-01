@@ -148,6 +148,9 @@ pub struct Server {
     drag: Option<Drag>,
     /// A text selection being dragged out in this program's window.
     selecting: Option<Win>,
+    /// A program window holding the pointer after a press in its content:
+    /// it gets moves while the button is held, then the release.
+    grab: Option<Win>,
     /// The cursor blink phase last drawn (see `blink`).
     blink_on: bool,
     /// The title bar control under the pointer, drawn lit.
@@ -187,6 +190,7 @@ impl Server {
             buttons: Buttons::default(),
             drag: None,
             selecting: None,
+            grab: None,
             blink_on: true,
             hot: None,
             dock_hover: None,
@@ -377,6 +381,26 @@ impl Server {
         }
         if motion.wheel != 0 {
             self.wheel(x, y, motion.wheel, services, &mut fx);
+        }
+        if let Some(win) = self.grab {
+            use crate::user::window;
+            match self.index_win(win) {
+                Some(index) => {
+                    let content = self.decorator.content(self.stack[index].frame);
+                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
+                    let slot = usize::from(win.inst);
+                    if !motion.buttons.left {
+                        window::push(slot, window::Event { kind: window::EV_UP, a, b, c: 1 });
+                        self.grab = None;
+                    } else if (x, y) != (old_x, old_y) {
+                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: 1 });
+                    }
+                    if motion.buttons.left {
+                        return fx;
+                    }
+                }
+                None => self.grab = None,
+            }
         }
         if let Some(program) = self.selecting {
             if motion.buttons.left {
@@ -1130,6 +1154,9 @@ impl Server {
                 }
                 let reply = self.apps.click(window.win(), content, x, y, services);
                 self.apply(window.win(), reply, services, fx);
+                if window.program == Program::User {
+                    self.grab = Some(window.win());
+                }
             }
             Hit::Border | Hit::Outside => {}
         }

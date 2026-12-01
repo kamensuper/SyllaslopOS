@@ -82,7 +82,7 @@ $(DISK): | $(BUILD)/mkdisk
 # x86-64 target and linked into the user window by user/link.ld.
 USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.rs))
 
-$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/link.ld rust-toolchain.toml
+$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml
 	mkdir -p "$(BUILD)/bin"
 	$(RUSTC) --edition=2021 --crate-name $* --target x86_64-unknown-none -C opt-level=2 \
 		-C panic=abort -C relocation-model=static -C strip=symbols \

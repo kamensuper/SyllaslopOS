@@ -108,14 +108,22 @@ and clicks in the queue:
     struct Event { kind: u32, a: i32, b: i32, c: u32 }   // 16 bytes
     kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete
     kind 2 click: (a, b) in content coordinates, c = button
+    kind 3 release: (a, b) where the button went up (may be outside)
+    kind 4 move:  (a, b) with the button held after a click, c = 1
 
 win_event parks the program until an event arrives (it uses no CPU
 meanwhile). A window goes when the program closes it or ends for any
-reason; closing the window ends the program. `user/syl.rs` has
-win_create, win_blit, win_event, win_close and fill; `/bin/calc` (a
-four-function integer calculator) is the first program built on them.
-Not yet: mouse up/move, resizing, more than one event kind per key
-(no key-up), text drawing in syl.rs (calc carries its own 5 x 7 font).
+reason; closing the window ends the program. A click in a program
+window holds the pointer for it: moves go to it while the button is
+held, then the release, wherever the pointer is. Moves the program has
+not read yet merge into the newest, so a slow program never falls
+behind a drag. `user/syl.rs` has win_create, win_blit, win_event,
+win_close and a `Canvas` (fill_rect, blend, line, and text from a baked
+7 x 14 DejaVu Sans Mono with 8-bit coverage, any integer scale;
+`user/font.bin`, rebuilt by tools/bake-user-font.py). `/bin/calc` and
+`/bin/paint` (drag to draw, 5 colours, c clears) are built on them.
+Not yet: moves without a button held (hover), right and middle buttons,
+resizing, key-up events.
 
 ## Programs starting programs
 

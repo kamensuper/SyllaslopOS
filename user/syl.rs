@@ -142,6 +142,118 @@ pub struct Event {
 pub const EV_KEY: u32 = 1;
 /// A mouse button went down at (a, b) in the window.
 pub const EV_DOWN: u32 = 2;
+/// The button went up at (a, b) (may be outside the window).
+pub const EV_UP: u32 = 3;
+/// The pointer moved to (a, b) with the button held; unread moves merge.
+pub const EV_MOVE: u32 = 4;
+
+/// Printable ASCII from DejaVu Sans Mono, 8-bit coverage, FONT_W x FONT_H
+/// per glyph (tools/bake-user-font.py).
+static FONT: &[u8] = include_bytes!("font.bin");
+pub const FONT_W: u32 = 7;
+pub const FONT_H: u32 = 14;
+
+/// Drawing on a window's pixels (0x00RRGGBB), clipped to its size.
+pub struct Canvas<'a> {
+    pub px: &'a mut [u32],
+    pub w: u32,
+    pub h: u32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(px: &'a mut [u32], w: u32, h: u32) -> Self {
+        Self { px, w, h }
+    }
+
+    pub fn clear(&mut self, color: u32) {
+        self.px.fill(color);
+    }
+
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
+        let x0 = x.max(0) as u32;
+        let y0 = y.max(0) as u32;
+        let x1 = ((x as i64 + w as i64).min(self.w as i64)).max(0) as u32;
+        let y1 = ((y as i64 + h as i64).min(self.h as i64)).max(0) as u32;
+        if x0 >= x1 {
+            return;
+        }
+        for row in y0..y1 {
+            let at = (row * self.w) as usize;
+            if let Some(line) = self.px.get_mut(at + x0 as usize..at + x1 as usize) {
+                line.fill(color);
+            }
+        }
+    }
+
+    /// Mix `color` over the pixel at (x, y) by `alpha` (0-255).
+    pub fn blend(&mut self, x: i32, y: i32, color: u32, alpha: u32) {
+        if x < 0 || y < 0 || x as u32 >= self.w || y as u32 >= self.h || alpha == 0 {
+            return;
+        }
+        let Some(p) = self.px.get_mut((y as u32 * self.w + x as u32) as usize) else {
+            return;
+        };
+        let mix = |s: u32| {
+            let (b, c) = ((*p >> s) & 0xff, (color >> s) & 0xff);
+            ((b * (255 - alpha) + c * alpha + 127) / 255) << s
+        };
+        *p = mix(16) | mix(8) | mix(0);
+    }
+
+    /// Draw `s` with its top-left at (x, y), each font pixel `scale` x
+    /// `scale`; returns the x after the last glyph. Bytes outside
+    /// printable ASCII draw as '?'.
+    pub fn text(&mut self, x: i32, y: i32, s: &[u8], color: u32, scale: u32) -> i32 {
+        let scale = scale.max(1);
+        let mut at = x;
+        for &c in s {
+            let c = if (32..127).contains(&c) { c } else { b'?' };
+            let g = (usize::from(c) - 32) * (FONT_W * FONT_H) as usize;
+            for gy in 0..FONT_H {
+                for gx in 0..FONT_W {
+                    let a = u32::from(FONT[g + (gy * FONT_W + gx) as usize]);
+                    if a == 0 {
+                        continue;
+                    }
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            self.blend(at + (gx * scale + sx) as i32, y + (gy * scale + sy) as i32, color, a);
+                        }
+                    }
+                }
+            }
+            at += (FONT_W * scale) as i32;
+        }
+        at
+    }
+
+    pub fn text_width(s: &[u8], scale: u32) -> u32 {
+        s.len() as u32 * FONT_W * scale.max(1)
+    }
+
+    /// A line from (x0, y0) to (x1, y1) drawn with a `size` x `size` square.
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, size: u32, color: u32) {
+        let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
+        let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
+        let (mut x, mut y, mut err) = (x0, y0, dx + dy);
+        let half = (size / 2) as i32;
+        loop {
+            self.fill_rect(x - half, y - half, size, size, color);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+}
 
 /// Open a desktop window with `w` x `h` pixels of content; a handle or a
 /// negative error. It closes when the program ends.

@@ -28,40 +28,6 @@ const BY: u32 = 68;
 const BW: u32 = 53;
 const GAP: u32 = 4;
 
-/// 5 x 7 glyphs, a row per byte, bit 4 on the left.
-fn glyph(c: u8) -> [u8; 7] {
-    match c {
-        b'0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
-        b'1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
-        b'2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
-        b'3' => [0x1f, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0e],
-        b'4' => [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
-        b'5' => [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
-        b'6' => [0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e],
-        b'7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        b'8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
-        b'9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
-        b'+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
-        b'-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
-        b'*' => [0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x00],
-        b'/' => [0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x00],
-        b'=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
-        b'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
-        b'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
-        _ => [0; 7],
-    }
-}
-
-fn text(px: &mut [u32], c: u8, x: u32, y: u32, scale: u32, ink: u32) {
-    for (row, bits) in glyph(c).iter().enumerate() {
-        for col in 0..5 {
-            if bits & (0x10 >> col) != 0 {
-                syl::fill(px, W, x + col * scale, y + row as u32 * scale, scale, scale, ink);
-            }
-        }
-    }
-}
-
 struct Calc {
     acc: i64,
     cur: i64,
@@ -152,13 +118,13 @@ fn draw(px: &mut [u32], c: &Calc) {
             n += 1;
         }
     }
-    // Right-aligned, 4x scale: 20 px glyphs, 24 px apart.
-    for i in 0..n {
-        let x = W - 8 - 24 * (i as u32 + 1) + 4;
-        text(px, digits[i], x, 18, 4, SCREEN_INK);
-    }
+    digits[..n].reverse();
+    let mut cv = syl::Canvas::new(px, W, H);
+    // Right-aligned at 3x: 21 x 42 px glyphs.
+    let x = (W - 10 - syl::Canvas::text_width(&digits[..n], 3)) as i32;
+    cv.text(x, 11, &digits[..n], SCREEN_INK, 3);
     if c.op != 0 && !c.error {
-        text(px, c.op, 12, 10, 2, SCREEN_INK);
+        cv.text(10, 8, &[c.op], SCREEN_INK, 1);
     }
     for (row, keys) in KEYS.iter().enumerate() {
         for (col, &k) in keys.iter().enumerate() {
@@ -168,9 +134,9 @@ fn draw(px: &mut [u32], c: &Calc) {
                 b'0'..=b'9' => (FACE, INK),
                 _ => (OP_FACE, INK),
             };
-            syl::fill(px, W, x, y, BW, BW, EDGE);
-            syl::fill(px, W, x + 1, y + 1, BW - 2, BW - 2, face);
-            text(px, k, x + (BW - 15) / 2, y + (BW - 21) / 2, 3, ink);
+            cv.fill_rect(x as i32, y as i32, BW, BW, EDGE);
+            cv.fill_rect(x as i32 + 1, y as i32 + 1, BW - 2, BW - 2, face);
+            cv.text((x + (BW - 14) / 2) as i32, (y + (BW - 28) / 2) as i32, &[k], ink, 2);
         }
     }
 }
