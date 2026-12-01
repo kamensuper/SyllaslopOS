@@ -139,7 +139,9 @@ pub struct Event {
 }
 
 /// A key: `a` is the character, or 8 Backspace, 13 Enter, 27 Escape,
-/// 127 Delete, 15 Ctrl+O, 0x11-0x14 the arrows Up, Down, Left, Right.
+/// 127 Delete, 9 Tab, 15 Ctrl+O, 0x11-0x14 the arrows Up, Down, Left,
+/// Right, 0x1c-0x1f Home, End, PageUp, PageDown, 0x0e F2, and Ctrl+C 3,
+/// Ctrl+S 0x0b, Ctrl+V 22, Ctrl+X 24.
 pub const EV_KEY: u32 = 1;
 /// A mouse button went down at (a, b) in the window.
 pub const EV_DOWN: u32 = 2;

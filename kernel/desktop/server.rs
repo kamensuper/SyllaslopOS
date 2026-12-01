@@ -632,14 +632,15 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
-        // Clock, Calculator and Image Viewer are ring-3 programs
-        // (/bin/clock, /bin/calc, /bin/view):
+        // Clock, Calculator, Image Viewer and Text Editor are ring-3
+        // programs (/bin/clock, /bin/calc, /bin/view, /bin/edit):
         // each launch starts one, and its window arrives through the
         // program-window path.
         let program_file: Option<(&[u8], &[u8])> = match program {
             Program::Clock => Some((b"/bin/clock", b"clock")),
             Program::Calculator => Some((b"/bin/calc", b"calc")),
             Program::Viewer => Some((b"/bin/view", b"view")),
+            Program::Editor => Some((b"/bin/edit", b"edit")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -1376,12 +1377,13 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        // Clock, Calculator and Image Viewer are ring-3 programs: no
-        // kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 3);
+        // Clock, Calculator, Image Viewer and Text Editor are ring-3
+        // programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 4);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
         assert!(desk.index(Program::Viewer).is_none());
+        assert!(desk.index(Program::Editor).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }

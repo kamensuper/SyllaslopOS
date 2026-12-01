@@ -5,7 +5,6 @@
 //! evaluator, and Appearance its `theme` command.
 use super::accessories;
 use super::browser::Browser;
-use super::editor::Editor;
 use super::media::Media;
 use super::files::{Files, Open};
 use super::canvas::{
@@ -253,13 +252,11 @@ pub struct Apps {
     pub doom_problem: &'static str,
     pub browser: Browser,
     pub files: Files,
-    pub editor: Editor,
     pub media: Media,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
-    /// Files, Text Editor and Wander windows after the first.
+    /// Files and Wander windows after the first.
     more_files: [Option<&'static mut Files>; EXTRA],
-    more_editors: [Option<&'static mut Editor>; EXTRA],
     more_browsers: [Option<&'static mut Browser>; EXTRA],
     /// Terminal windows after the first: each its own console, in the arena.
     more: [Option<&'static mut Console>; TERMINALS],
@@ -284,13 +281,11 @@ impl Apps {
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
             files: Files::new(),
-            editor: Editor::new(),
             media: Media::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
             more_browsers: [const { None }; EXTRA],
             more_files: [const { None }; EXTRA],
-            more_editors: [const { None }; EXTRA],
             sel: [None; TERMINALS],
             last_key_ms: [0; TERMINALS],
             cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
@@ -340,24 +335,10 @@ impl Apps {
         }
     }
 
-    fn editor_at(&mut self, inst: u8) -> Option<&mut Editor> {
-        match inst {
-            0 => Some(&mut self.editor),
-            i => self.more_editors.get_mut(usize::from(i))?.as_deref_mut(),
-        }
-    }
-
     fn files_ref(&self, inst: u8) -> Option<&Files> {
         match inst {
             0 => Some(&self.files),
             i => self.more_files.get(usize::from(i))?.as_deref(),
-        }
-    }
-
-    fn editor_ref(&self, inst: u8) -> Option<&Editor> {
-        match inst {
-            0 => Some(&self.editor),
-            i => self.more_editors.get(usize::from(i))?.as_deref(),
         }
     }
 
@@ -402,10 +383,6 @@ impl Apps {
             Program::Files => match self.more_files[i].as_deref_mut() {
                 Some(f) => *f = Files::new(),
                 None => self.more_files[i] = place(Files::new()),
-            },
-            Program::Editor => match self.more_editors[i].as_deref_mut() {
-                Some(e) => e.reset(),
-                None => self.more_editors[i] = place(Editor::new()),
             },
             // Each Wander window keeps its own page (about 1.6 MiB, taken
             // on first open); the download buffer is shared.
@@ -594,11 +571,6 @@ impl Apps {
                     f.refresh();
                 }
             }
-            Program::Editor => {
-                if let Some(e) = self.editor_at(win.inst) {
-                    e.opened();
-                }
-            }
             Program::Media => self.media.opened(),
             _ => {}
         }
@@ -632,7 +604,11 @@ impl Apps {
             Some(Open::Nothing) => Reply::Redraw,
             Some(Open::Program(program, path, n)) => {
                 match program {
-                    Program::Editor => self.editor.load(&path[..n]),
+                    // Each text file starts its own /bin/edit process.
+                    Program::Editor => {
+                        edit_file(&path[..n]);
+                        return Reply::Ignored;
+                    }
                     Program::Media => self.media.open_path(&path[..n]),
                     // Each picture starts its own /bin/view process.
                     Program::Viewer => {
@@ -665,11 +641,6 @@ impl Apps {
                     f.resized(content);
                 }
             }
-            Program::Editor => {
-                if let Some(e) = self.editor_at(win.inst) {
-                    e.resized(content);
-                }
-            }
             _ => {}
         }
     }
@@ -690,6 +661,16 @@ impl Apps {
                     Key::Left => 0x13,
                     Key::Right => 0x14,
                     Key::Open => 15,
+                    Key::Tab => 9,
+                    Key::Copy => 3,
+                    Key::Save => 0x0b,
+                    Key::Paste => 22,
+                    Key::Cut => 24,
+                    Key::Function(2) => 0x0e,
+                    Key::Home => 0x1c,
+                    Key::End => 0x1d,
+                    Key::PageUp => 0x1e,
+                    Key::PageDown => 0x1f,
                     _ => return Reply::Ignored,
                 };
                 window::push(usize::from(win.inst), window::Event { kind: window::EV_KEY, a: code, b: 0, c: 0 });
@@ -755,7 +736,7 @@ impl Apps {
                 Reply::Ignored
             }
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
-            Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.key(key)),
+            Program::Editor => Reply::Ignored,
             Program::Media => self.media.key(key),
             Program::Viewer => Reply::Ignored,
             Program::Files => {
@@ -796,7 +777,7 @@ impl Apps {
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
-            Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.click(content, x, y)),
+            Program::Editor => Reply::Ignored,
             Program::Media => self.media.click(content, x, y),
             Program::Viewer => Reply::Ignored,
             Program::Files => {
@@ -940,14 +921,18 @@ impl Apps {
                     f.draw(painter, content, style);
                 }
             }
-            Program::Editor => {
-                if let Some(e) = self.editor_ref(win.inst) {
-                    e.draw(painter, content, style);
-                }
-            }
+            Program::Editor => {}
             Program::Media => self.media.draw(painter, content, style),
             Program::Viewer => {}
         }
+    }
+}
+
+/// Start /bin/edit on `path` (a text file from Files).
+pub fn edit_file(path: &[u8]) {
+    use crate::console::unix::{resolve, Path};
+    if let Some(file) = resolve(&Path::ROOT, b"/bin/edit") {
+        let _ = crate::user::launch(&file, &[b"edit", path]);
     }
 }
 

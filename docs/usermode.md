@@ -77,6 +77,8 @@ kernel reads or writes through it.
 | 1007 | pipe(0) / pipe(1, id) | a new pipe (its id) whose ends stay with the caller until spawn hands them over / drop the ends still held |
 | 1008 | readdir(path, buf, len) | the folder's entries, one per line, folders ending in `/`; bytes written (whole lines, at most 96 entries) |
 | 1009 | wallpaper(path) | ask the desktop to make that picture the wallpaper (it decodes and saves the choice); 0 once queued |
+| 1010 | clip_get(buf, len) | the desktop clipboard's text (shared with the Terminal and Wander); its length, copied up to len |
+| 1011 | clip_set(buf, len) | replace the clipboard's text (at most 8 KiB) |
 
 ## Files
 
@@ -114,7 +116,9 @@ and clicks in the queue:
 
     struct Event { kind: u32, a: i32, b: i32, c: u32 }   // 16 bytes
     kind 1 key:   a = character, or 8 Backspace, 13 Enter, 27 Escape, 127 Delete,
-                  15 Ctrl+O, 0x11-0x14 Up, Down, Left, Right
+                  9 Tab, 15 Ctrl+O, 0x11-0x14 Up, Down, Left, Right,
+                  0x1c-0x1f Home, End, PageUp, PageDown, 0x0e F2,
+                  3 Ctrl+C, 0x0b Ctrl+S, 22 Ctrl+V, 24 Ctrl+X
     kind 2 click: (a, b) in content coordinates, c = button (1 left, 2 right)
     kind 3 release: (a, b) where the button went up (may be outside), c = button
     kind 4 move:  (a, b); c = 0 hovering over the content, or the button
@@ -136,9 +140,10 @@ the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
 the hovered position in its bar) are built on them, and so is the
-desktop's Clock, Calculator and Image Viewer: their launcher and Dock
-entries start `/bin/clock`, `/bin/calc` and `/bin/view`, and a picture
-opened in Files starts `/bin/view PATH` (`kernel/desktop/server.rs`, via
+desktop's Clock, Calculator, Image Viewer and Text Editor: their
+launcher and Dock entries start `/bin/clock`, `/bin/calc`, `/bin/view`
+and `/bin/edit`, and a picture or text file opened in Files starts
+`/bin/view PATH` or `/bin/edit PATH` (`kernel/desktop/server.rs`, via
 `user::launch`, quiet, output to the first Terminal), one process per
 launch. `/bin/calc` carries its own copy of the console's precedence
 parser (`+ - * / %`, parentheses, unary minus). It draws with `Canvas::disk`

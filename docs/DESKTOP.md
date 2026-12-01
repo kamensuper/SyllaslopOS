@@ -65,7 +65,7 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | Appearance | Window scheme (runs the Terminal's `theme` command) and desktop background |
 | About Syllaslop | Version and credits. Enter, Esc or OK closes it |
 | Files | Browse the FAT32 disk, create folders and files, delete; opens files in the program for their type |
-| Text Editor | Edit and save text files |
+| Text Editor | `/bin/edit`, a ring-3 program: one file up to 128 KiB, line numbers, current line highlighted; Save (F2), Save As (Ctrl+S) and Open (Ctrl+O) through a folder list in the window; Ctrl+C / Ctrl+X copy or cut the cursor's line and Ctrl+V pastes through the desktop clipboard. Each launch, and each text file opened from Files, is its own process |
 | Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |
 | Wander | The web browser: HTTP/1.0 and HTTPS (TLS 1.3, certificates checked against Mozilla's roots), a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |
 | Image Viewer | `/bin/view`, a ring-3 program (the kernel's codecs built in): PNG, baseline JPEG and binary PPM; Fit (box-filtered) or 1:1 with arrow keys or drag to pan; Open lists a folder's pictures (o); Set as Wallpaper (w) uses the WALLPAPER call. Each launch, and each picture opened from Files, is its own process |

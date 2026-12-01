@@ -76,6 +76,10 @@ pub mod nr {
     pub const READDIR: u64 = 1008;
     /// WALLPAPER(path): ask the desktop to make that picture the wallpaper.
     pub const WALLPAPER: u64 = 1009;
+    /// CLIP_GET(buf, len): the desktop clipboard's text; returns its length
+    /// (copied up to len). CLIP_SET(buf, len): replace it.
+    pub const CLIP_GET: u64 = 1010;
+    pub const CLIP_SET: u64 = 1011;
 }
 
 /// Error numbers, returned negated.

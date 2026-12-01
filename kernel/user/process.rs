@@ -1096,6 +1096,24 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             _ => -EINVAL,
         },
         nr::READDIR => readdir(p, a, b, c),
+        nr::CLIP_GET => {
+            let mut clip = [0u8; crate::clipboard::CAPACITY];
+            let n = crate::clipboard::get(&mut clip);
+            let k = n.min(b as usize);
+            if k > 0 && !p.space.write(a, &clip[..k]) {
+                return -EFAULT;
+            }
+            n as i64
+        }
+        nr::CLIP_SET => {
+            let mut clip = [0u8; crate::clipboard::CAPACITY];
+            let n = (b as usize).min(clip.len());
+            if !p.space.read(a, &mut clip[..n]) {
+                return -EFAULT;
+            }
+            crate::clipboard::set(&clip[..n]);
+            n as i64
+        }
         nr::WALLPAPER => match user_path(p, a) {
             Ok(path) => {
                 super::window::request_wallpaper(path.bytes());
