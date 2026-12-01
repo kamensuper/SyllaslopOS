@@ -261,16 +261,16 @@ fn scheme_group(content: Rect) -> Rect {
 }
 
 fn wallpaper_group(content: Rect) -> Rect {
-    Rect::new(content.x + 10, content.y + 128, content.w.saturating_sub(20), 232)
+    Rect::new(content.x + 10, content.y + 128, content.w.saturating_sub(20), 252)
 }
 
 /// A wallpaper thumbnail: three to a row, 4:3, with its name beneath.
 pub fn wallpaper_row(content: Rect, index: usize) -> Rect {
     let group = wallpaper_group(content);
-    let w = (group.w.saturating_sub(20 + 2 * 10)) / 3;
-    let h = w * 3 / 4;
+    let (w, h) = (96, 72);
+    let gap = group.w.saturating_sub(20 + 3 * w) / 2;
     let (col, line) = ((index % 3) as u32, (index / 3) as u32);
-    Rect::new(group.x + 10 + col * (w + 10), group.y + 20 + line * (h + 24), w, h)
+    Rect::new(group.x + 10 + col * (w + gap), group.y + 22 + line * (h + 26), w, h)
 }
 
 /// The scaling buttons under the thumbnails.
@@ -389,7 +389,7 @@ pub fn appearance(painter: &mut Painter<'_>, area: Rect, theme: Theme, wallpaper
     }
     let tip = b"Tip: Terminal's theme command works too.";
     painter.text(
-        Rect::new(area.x + 12, area.y + 368, area.w.saturating_sub(24), SMALL.h),
+        Rect::new(area.x + 12, area.y + 388, area.w.saturating_sub(24), SMALL.h),
         tip,
         &SMALL,
         1,
