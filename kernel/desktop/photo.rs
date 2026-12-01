@@ -4,13 +4,17 @@
 use super::canvas::Painter;
 use crate::graphics::{mix, Color, Rect};
 
+#[derive(Clone, Copy)]
 pub struct Photo {
     data: &'static [u8],
+    /// Plain RGB pixels of this size (a picture from the disk), instead
+    /// of a baked 256-colour wallpaper.
+    rgb: Option<(u32, u32)>,
 }
 
-pub static ORION: Photo = Photo { data: include_bytes!("assets/wall-orion.bin") };
-pub static TATRA: Photo = Photo { data: include_bytes!("assets/wall-tatra.bin") };
-pub static BOUNDARY: Photo = Photo { data: include_bytes!("assets/wall-boundary.bin") };
+pub static ORION: Photo = Photo { data: include_bytes!("assets/wall-orion.bin"), rgb: None };
+pub static TATRA: Photo = Photo { data: include_bytes!("assets/wall-tatra.bin"), rgb: None };
+pub static BOUNDARY: Photo = Photo { data: include_bytes!("assets/wall-boundary.bin"), rgb: None };
 
 /// How a photo meets a screen of another shape or size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,11 +65,21 @@ pub struct Mapping {
 }
 
 impl Photo {
+    pub fn rgb(data: &'static [u8], w: u32, h: u32) -> Self {
+        Self { data, rgb: Some((w, h)) }
+    }
+
     pub fn width(&self) -> u32 {
+        if let Some((w, _)) = self.rgb {
+            return w;
+        }
         u16::from_le_bytes([self.data[4], self.data[5]]) as u32
     }
 
     pub fn height(&self) -> u32 {
+        if let Some((_, h)) = self.rgb {
+            return h;
+        }
         u16::from_le_bytes([self.data[6], self.data[7]]) as u32
     }
 
@@ -78,6 +92,10 @@ impl Photo {
     pub fn pixel(&self, x: u32, y: u32) -> Color {
         let (w, h) = (self.width(), self.height());
         let (x, y) = (x.min(w - 1), y.min(h - 1));
+        if self.rgb.is_some() {
+            let i = ((y * w + x) * 3) as usize;
+            return Color(self.data[i], self.data[i + 1], self.data[i + 2]);
+        }
         self.entry(self.data[8 + 768 + (y * w + x) as usize])
     }
 

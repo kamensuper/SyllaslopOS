@@ -3,7 +3,7 @@
 
 use super::fat::{Disk, Fs};
 
-const README: &[u8] = b"Welcome to SyllaslopOS!\r\n\r\nThis disk is a FAT32 volume. Open the Files program to look around:\r\n\r\n  Documents  notes and a to-do list you can edit\r\n  Music      sound for the Media Player\r\n  Sites      web pages Wander can open from disk (file:///Sites/index.html)\r\n  Downloads  where Wander saves what you download\r\n\r\nEverything here can be edited, renamed by saving under a new name, or deleted.\r\n";
+const README: &[u8] = b"Welcome to SyllaslopOS!\r\n\r\nThis disk is a FAT32 volume. Open the Files program to look around:\r\n\r\n  Documents  notes and a to-do list you can edit\r\n  Music      sound for the Media Player\r\n  Sites      web pages Wander can open from disk (file:///Sites/index.html)\r\n  Pictures   photos for the Image Viewer (and your wallpaper)\r\n  Downloads  where Wander saves what you download\r\n\r\nEverything here can be edited, renamed by saving under a new name, or deleted.\r\n";
 
 const TODO: &[u8] = b"# To do\n\n- [x] Boot\n- [x] Draw a desktop\n- [x] Talk to the network\n- [x] Read and write FAT32\n- [ ] Write the next great hobby OS feature\n";
 
@@ -72,6 +72,10 @@ pub fn populate<D: Disk>(fs: &mut Fs<D>) {
     if let Ok(sites) = fs.mkdir(root, b"Sites") {
         let _ = fs.write_file(sites.cluster, b"index.html", SITE);
         let _ = fs.write_file(sites.cluster, b"second.html", SECOND);
+    }
+    if let Ok(pictures) = fs.mkdir(root, b"Pictures") {
+        let _ = fs.write_file(pictures.cluster, b"Orion Nebula.png", include_bytes!("../../assets/pictures/Orion Nebula.png"));
+        let _ = fs.write_file(pictures.cluster, b"High Tatras.png", include_bytes!("../../assets/pictures/High Tatras.png"));
     }
     let _ = fs.mkdir(root, b"Downloads");
     if let Ok(wander) = fs.mkdir(root, b"Wander") {

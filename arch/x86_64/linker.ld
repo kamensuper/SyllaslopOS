@@ -59,5 +59,5 @@ SECTIONS
 
 ASSERT((__stack_top - KERNEL_BASE) <= 0x200000,
        "the boot stack must end inside the first 2 MiB, which paging.rs splits into 4 KiB pages")
-ASSERT((__kernel_end - KERNEL_BASE) <= 0x1000000,
-       "the kernel image must end below 16 MiB, where DOOM's arena and GRUB modules go")
+ASSERT((__kernel_end - KERNEL_BASE) <= 0x2000000,
+       "the kernel image must end below 32 MiB, where DOOM's arena and GRUB modules go")

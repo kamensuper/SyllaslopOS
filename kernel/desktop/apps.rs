@@ -31,10 +31,14 @@ pub enum Program {
     Files,
     Editor,
     Media,
+    Viewer,
 }
 
+/// The preference value for "the Image Viewer's picture".
+pub const PICTURE: u8 = 6;
+
 impl Program {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
@@ -46,6 +50,7 @@ impl Program {
         Self::Files,
         Self::Editor,
         Self::Media,
+        Self::Viewer,
     ];
 
     pub fn title(self) -> &'static str {
@@ -61,6 +66,7 @@ impl Program {
             Self::Files => "Files",
             Self::Editor => "Text Editor",
             Self::Media => "Media Player",
+            Self::Viewer => "Image Viewer",
         }
     }
 
@@ -78,6 +84,7 @@ impl Program {
             Self::Files => "files",
             Self::Editor => "editor",
             Self::Media => "media",
+            Self::Viewer => "viewer",
         }
     }
 
@@ -96,6 +103,7 @@ impl Program {
             Self::Files => (720, 470),
             Self::Editor => (660, 480),
             Self::Media => (620, 530),
+            Self::Viewer => (680, 560),
         }
     }
 
@@ -110,7 +118,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media => (
+            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media | Self::Viewer => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -170,6 +178,7 @@ pub struct Apps {
     pub files: Files,
     pub editor: Editor,
     pub media: Media,
+    pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
 }
@@ -184,6 +193,7 @@ impl Apps {
             },
             calculator: Calculator::new(),
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
+            viewer: super::viewer::Viewer::new(),
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
@@ -211,6 +221,32 @@ impl Apps {
         }
     }
 
+    /// The Image Viewer's request: a repaint, or its picture as the wallpaper.
+    fn viewer_act(&mut self, act: super::viewer::Act) -> Reply {
+        match act {
+            super::viewer::Act::Ignored => Reply::Ignored,
+            super::viewer::Act::Redraw => Reply::Redraw,
+            super::viewer::Act::SetWallpaper => {
+                if !self.viewer.set_wallpaper() {
+                    return Reply::Ignored;
+                }
+                self.wallpaper = Wallpaper::Picture;
+                let mut p = super::prefs::get();
+                p.wallpaper = PICTURE;
+                p.custom_wall = false;
+                super::prefs::save(p);
+                Reply::Restyle
+            }
+        }
+    }
+
+    /// At boot: bring back a picture wallpaper chosen in an earlier session.
+    pub fn restore_wallpaper(&mut self) {
+        if super::prefs::get().wallpaper == PICTURE && self.viewer.restore_wallpaper() {
+            self.wallpaper = Wallpaper::Picture;
+        }
+    }
+
     /// Act on what Files asked for: hand the path to the right program.
     fn launch(&mut self, open: Option<Open>) -> Reply {
         match open {
@@ -220,6 +256,7 @@ impl Apps {
                 match program {
                     Program::Editor => self.editor.load(&path[..n]),
                     Program::Media => self.media.open_path(&path[..n]),
+                    Program::Viewer => self.viewer.open_path(&path[..n]),
                     Program::Browser => {
                         self.browser.opened();
                         let mut url = [0u8; 300];
@@ -271,6 +308,10 @@ impl Apps {
             Program::Browser => self.browser.key(key),
             Program::Editor => self.editor.key(key),
             Program::Media => self.media.key(key),
+            Program::Viewer => {
+                let act = self.viewer.key(key);
+                self.viewer_act(act)
+            }
             Program::Files => {
                 let open = self.files.key(key);
                 self.launch(open)
@@ -301,6 +342,10 @@ impl Apps {
             Program::Browser => self.browser.click(content, x, y),
             Program::Editor => self.editor.click(content, x, y),
             Program::Media => self.media.click(content, x, y),
+            Program::Viewer => {
+                let act = self.viewer.click(content, x, y);
+                self.viewer_act(act)
+            }
             Program::Files => {
                 let open = self.files.click(content, x, y);
                 self.launch(open)
@@ -398,6 +443,7 @@ impl Apps {
             Program::Files => self.files.draw(painter, content, style),
             Program::Editor => self.editor.draw(painter, content, style),
             Program::Media => self.media.draw(painter, content, style),
+            Program::Viewer => self.viewer.draw(painter, content, style),
         }
     }
 }

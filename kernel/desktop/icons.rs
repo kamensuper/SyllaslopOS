@@ -25,6 +25,8 @@ pub enum Icon {
     Files,
     Editor,
     Media,
+    ImageFile,
+    Viewer,
     Logo,
 }
 
@@ -42,6 +44,7 @@ impl Icon {
             Program::Files => Self::Files,
             Program::Editor => Self::Editor,
             Program::Media => Self::Media,
+            Program::Viewer => Self::Viewer,
         }
     }
 }
@@ -136,7 +139,7 @@ pub fn draw(
 }
 
 /// The programs on the desktop, top to bottom.
-pub const DESKTOP: [Program; 11] = [
+pub const DESKTOP: [Program; 12] = [
     Program::Monitor,
     Program::Terminal,
     Program::Calculator,
@@ -148,6 +151,7 @@ pub const DESKTOP: [Program; 11] = [
     Program::Files,
     Program::Editor,
     Program::Media,
+    Program::Viewer,
 ];
 
 const SLOT_W: u32 = 88;
@@ -166,6 +170,7 @@ pub fn caption(program: Program) -> &'static str {
         Program::Files => "Files",
         Program::Editor => "Editor",
         Program::Media => "Media",
+        Program::Viewer => "Pictures",
     }
 }
 

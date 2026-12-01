@@ -23,6 +23,7 @@ mod server;
 mod theme;
 mod photo;
 mod sans;
+pub mod viewer;
 
 use core::fmt::Write;
 

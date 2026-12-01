@@ -84,6 +84,8 @@ pub fn icon_for(e: &Entry) -> Icon {
         Icon::AudioFile
     } else if is(b"html") || is(b"htm") {
         Icon::HtmlFile
+    } else if is(b"png") || is(b"ppm") {
+        Icon::ImageFile
     } else {
         Icon::TextFile
     }
@@ -220,6 +222,7 @@ impl Files {
         let program = match icon_for(&e) {
             Icon::HtmlFile => Program::Browser,
             Icon::AudioFile => Program::Media,
+            Icon::ImageFile => Program::Viewer,
             _ => Program::Editor,
         };
         Open::Program(program, full, n)

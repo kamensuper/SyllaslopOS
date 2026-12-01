@@ -588,17 +588,20 @@ pub enum Wallpaper {
     Orion,
     Tatra,
     Boundary,
+    /// A picture chosen in the Image Viewer (not in ALL).
+    Picture,
 }
 
 impl Wallpaper {
     pub const ALL: [Self; 6] = [Self::Ocean, Self::Dusk, Self::Teal, Self::Orion, Self::Tatra, Self::Boundary];
 
     /// The photograph behind a photographic wallpaper.
-    pub fn photo(self) -> Option<&'static super::photo::Photo> {
+    pub fn photo(self) -> Option<super::photo::Photo> {
         match self {
-            Self::Orion => Some(&super::photo::ORION),
-            Self::Tatra => Some(&super::photo::TATRA),
-            Self::Boundary => Some(&super::photo::BOUNDARY),
+            Self::Orion => Some(super::photo::ORION),
+            Self::Tatra => Some(super::photo::TATRA),
+            Self::Boundary => Some(super::photo::BOUNDARY),
+            Self::Picture => super::viewer::wallpaper(),
             _ => None,
         }
     }
@@ -611,6 +614,7 @@ impl Wallpaper {
             Self::Orion => "Orion Nebula",
             Self::Tatra => "High Tatras",
             Self::Boundary => "Boundary Waters",
+            Self::Picture => "Your picture",
         }
     }
 
@@ -630,7 +634,7 @@ impl Wallpaper {
             Self::Dusk => (Color(30, 28, 82), Color(164, 82, 118), Color(250, 178, 104)),
             Self::Teal => return Color(0, 128, 128),
             _ => {
-                let photo = self.photo().unwrap();
+                let Some(photo) = self.photo() else { return Color(24, 24, 32) };
                 let y = level as u32 * (photo.height() - 1) / 255;
                 return mix(photo.pixel(photo.width() / 3, y), photo.pixel(photo.width() * 2 / 3, y), 128);
             }
