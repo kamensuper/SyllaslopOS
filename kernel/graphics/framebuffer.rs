@@ -53,6 +53,30 @@ unsafe impl Sync for CrashTarget {}
 
 static CRASH_TARGET: CrashTarget = CrashTarget(UnsafeCell::new(None));
 
+/// The device-window slot kept for other devices' registers (the
+/// framebuffer uses slots from 0, at most MAX_MAPPING / HUGE_PAGE of them).
+const DEVICE_SLOT: u64 = 511;
+
+/// Map the 2 MiB page holding device registers at `phys` uncached (PCD|PWT,
+/// PAT entry 3) into the device window and return their virtual address.
+/// One device at a time: a later call replaces the mapping.
+///
+/// # Safety
+/// `phys` must be a device's MMIO range below 4 GiB that is not RAM; call
+/// on the boot CPU.
+pub unsafe fn map_device(phys: u64) -> Option<*mut u8> {
+    if !(MIN_MMIO..MAX_MMIO).contains(&phys) {
+        return None;
+    }
+    let page = phys & !(HUGE_PAGE - 1);
+    let nx = if __cpuid(0x8000_0001).edx & (1 << 20) != 0 { 1 << 63 } else { 0 };
+    let entries = addr_of_mut!(mmio_page_directory).cast::<u64>();
+    write_volatile(entries.add(DEVICE_SLOT as usize), page | nx | (1 << 4) | (1 << 3) | 0x83);
+    let virtual_addr = WINDOW + DEVICE_SLOT * HUGE_PAGE;
+    asm!("invlpg [{}]", in(reg) virtual_addr, options(nostack, preserves_flags));
+    Some((virtual_addr + (phys - page)) as *mut u8)
+}
+
 impl Framebuffer {
     /// Call once, on the boot CPU with interrupts masked and the entry
     /// stub's page tables active. The GRUB framebuffer must still be owned.

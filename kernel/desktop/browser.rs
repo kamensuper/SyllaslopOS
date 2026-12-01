@@ -65,7 +65,7 @@ pub struct Browser {
     big: Option<&'static mut [u8]>,
     fetching: Option<Fetching>,
     /// One line about the last finished load, for the serial log.
-    report: [u8; 200],
+    report: [u8; 300],
     report_len: usize,
     /// The page width the last window size called for.
     width: u32,
@@ -127,7 +127,7 @@ impl Browser {
             download_next: false,
             big: None,
             fetching: None,
-            report: [0; 200],
+            report: [0; 300],
             report_len: 0,
             width: 720,
             view_h: 400,
@@ -240,7 +240,7 @@ impl Browser {
     }
 
     /// The line about the last finished load, once.
-    pub fn take_report(&mut self) -> Option<([u8; 200], usize)> {
+    pub fn take_report(&mut self) -> Option<([u8; 300], usize)> {
         let n = core::mem::take(&mut self.report_len);
         (n > 0).then_some((self.report, n))
     }
@@ -471,7 +471,7 @@ impl Browser {
         self.scroll = 0;
         self.editing = false;
         // "done <url> | <title>" or "failed <url> | <heading>: <detail>".
-        let mut r = [0u8; 200];
+        let mut r = [0u8; 300];
         let mut n = copy(&mut r, if problem.is_some() { b"failed " } else { b"done " });
         n += copy(&mut r[n..], &url_now[..len]);
         n += copy(&mut r[n..], b" | ");
@@ -482,6 +482,39 @@ impl Browser {
                 n += copy(&mut r[n..], detail);
             }
             None => n += copy(&mut r[n..], page.title()),
+        }
+        // On failure, add the network counters for the serial log.
+        if let (Some(_), Some((frames_in, frames_out, leased, ip, dns))) = (problem, net::stats()) {
+            let mut digits = [0u8; 24];
+            let mut put = |r: &mut [u8; 300], n: &mut usize, text: &[u8]| *n += copy(&mut r[*n..], text);
+            put(&mut r, &mut n, b" [net in=");
+            let k = web::format_number(frames_in as i64, &mut digits);
+            put(&mut r, &mut n, &digits[..k]);
+            put(&mut r, &mut n, b" out=");
+            let k = web::format_number(frames_out as i64, &mut digits);
+            put(&mut r, &mut n, &digits[..k]);
+            put(&mut r, &mut n, if leased { b" dhcp=yes ip=" } else { b" dhcp=no ip=" });
+            for (i, part) in ip.iter().chain(dns.iter()).enumerate() {
+                if i == 4 {
+                    put(&mut r, &mut n, b" dns=");
+                } else if i > 0 {
+                    put(&mut r, &mut n, b".");
+                }
+                let k = web::format_number(*part as i64, &mut digits);
+                put(&mut r, &mut n, &digits[..k]);
+            }
+            if let Some(regs) = net::registers() {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                put(&mut r, &mut n, b" regs");
+                for value in regs {
+                    let mut word = [b' ', 0, 0, 0, 0, 0, 0, 0, 0];
+                    for (i, slot) in word[1..].iter_mut().enumerate() {
+                        *slot = HEX[(value >> (28 - 4 * i) & 15) as usize];
+                    }
+                    put(&mut r, &mut n, &word);
+                }
+            }
+            put(&mut r, &mut n, b"]");
         }
         for b in &mut r[..n] {
             if !(32..=126).contains(b) {

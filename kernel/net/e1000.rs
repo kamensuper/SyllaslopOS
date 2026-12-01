@@ -82,7 +82,11 @@ struct Rings {
 }
 
 pub struct E1000 {
-    io: u16,
+    /// PCI device number on bus 0.
+    dev: u8,
+    /// The memory-mapped registers (BAR0). QEMU's e1000 leaves the I/O-port
+    /// window unimplemented (reads 0), so the driver uses MMIO only.
+    regs: *mut u8,
     mac: [u8; 6],
     rings: *mut Rings,
     rx_next: usize,
@@ -95,13 +99,11 @@ fn phys<T>(p: *const T) -> u64 {
 
 impl E1000 {
     unsafe fn write(&self, reg: u32, value: u32) {
-        outl(self.io, reg);
-        outl(self.io + 4, value);
+        write_volatile(self.regs.add(reg as usize).cast::<u32>(), value);
     }
 
     unsafe fn read(&self, reg: u32) -> u32 {
-        outl(self.io, reg);
-        inl(self.io + 4)
+        read_volatile(self.regs.add(reg as usize).cast::<u32>())
     }
 
     /// Find and start the first e1000 on PCI bus 0.
@@ -111,13 +113,18 @@ impl E1000 {
             if id & 0xffff != 0x8086 || !DEVICES.contains(&((id >> 16) as u16)) {
                 continue;
             }
-            // Find the I/O BAR.
-            let io = (0..6u8).map(|b| pci_read(0, dev, 0, 0x10 + b * 4)).find(|bar| bar & 1 == 1 && bar & !3 != 0)?;
-            // Enable I/O decoding and bus mastering.
+            // BAR0: the registers, memory-mapped (32- or 64-bit, below 4 GiB).
+            let bar = pci_read(0, dev, 0, 0x10);
+            if bar & 1 != 0 || (bar >> 1 & 3 == 2 && pci_read(0, dev, 0, 0x14) != 0) {
+                continue;
+            }
+            let regs = crate::graphics::map_device(u64::from(bar & !0xf))?;
+            // Enable memory decoding and bus mastering.
             let command = pci_read(0, dev, 0, 0x04);
-            pci_write(0, dev, 0, 0x04, command | 0x5);
+            pci_write(0, dev, 0, 0x04, (command & 0xffff) | 0x6);
             let mut card = Self {
-                io: (io & 0xfffc) as u16,
+                dev,
+                regs,
                 mac: [0; 6],
                 rings,
                 rx_next: 0,
@@ -237,6 +244,10 @@ impl Nic for E1000 {
     fn pause(&mut self) {
         unsafe { crate::io::inb(0x80) };
     }
+
+    fn millis(&mut self) -> Option<u64> {
+        crate::timer::now_ms()
+    }
 }
 
 struct Cell(UnsafeCell<(Option<Stack<E1000>>, Rings)>);
@@ -249,6 +260,26 @@ static NET: Cell = Cell(UnsafeCell::new((None, unsafe { core::mem::zeroed() })))
 static STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Run `f` on the network stack, probing the card on first use.
+/// Diagnostics: PCI command, STATUS, RCTL, TCTL, TDH, TDT, RDH, RDT.
+pub fn registers() -> Option<[u32; 8]> {
+    with_stack(|stack| {
+        let card = &stack.nic;
+        // SAFETY: register reads through the card's own I/O window.
+        unsafe {
+            [
+                pci_read(0, card.dev, 0, 0x04),
+                card.read(STATUS),
+                card.read(RCTL),
+                card.read(TCTL),
+                card.read(TDH),
+                card.read(TDT),
+                card.read(RDH),
+                card.read(RDT),
+            ]
+        }
+    })
+}
+
 pub fn with_stack<T>(f: impl FnOnce(&mut Stack<E1000>) -> T) -> Option<T> {
     match STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => unsafe {

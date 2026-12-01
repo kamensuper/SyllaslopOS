@@ -22,6 +22,11 @@ pub trait Nic {
     fn recv(&mut self, buf: &mut [u8]) -> Option<usize>;
     /// Wait a little (about a microsecond or more) between polls.
     fn pause(&mut self);
+    /// Milliseconds from a real clock, if the card's host has one. With
+    /// it, timeouts are real time; without it (tests), they count polls.
+    fn millis(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 type Ip = [u8; 4];
@@ -298,6 +303,10 @@ pub struct Stack<N: Nic> {
     gateway: Ip,
     dns: Ip,
     configured: bool,
+    /// Counters for diagnostics: frames received and sent, DHCP lease got.
+    frames_in: u32,
+    frames_out: u32,
+    leased: bool,
     arp: [(Ip, [u8; 6]); 8],
     arp_next: usize,
     frame: [u8; MTU_FRAME],
@@ -333,6 +342,9 @@ impl<N: Nic> Stack<N> {
             gateway: [0; 4],
             dns: [0; 4],
             configured: false,
+            frames_in: 0,
+            frames_out: 0,
+            leased: false,
             arp: [([0; 4], [0; 6]); 8],
             arp_next: 0,
             frame: [0; MTU_FRAME],
@@ -343,6 +355,11 @@ impl<N: Nic> Stack<N> {
         }
     }
 
+    /// (frames received, frames sent, DHCP lease, our address, DNS server).
+    pub fn stats(&self) -> (u32, u32, bool, Ip, Ip) {
+        (self.frames_in, self.frames_out, self.leased, self.ip, self.dns)
+    }
+
     pub fn address(&self) -> (Ip, Ip, Ip) {
         (self.ip, self.gateway, self.dns)
     }
@@ -350,6 +367,7 @@ impl<N: Nic> Stack<N> {
     /// Receive one frame into `self.frame`; answer ARP on the way.
     fn poll(&mut self) -> Option<usize> {
         let len = self.nic.recv(&mut self.frame)?;
+        self.frames_in = self.frames_in.wrapping_add(1);
         if len < 14 {
             return None;
         }
@@ -408,13 +426,20 @@ impl<N: Nic> Stack<N> {
             }
             let mut request = [0u8; 42];
             self.arp_frame(&mut request, 1, [0; 6], hop);
+            self.frames_out = self.frames_out.wrapping_add(1);
             self.nic.send(&request);
-            for _ in 0..PATIENCE / 4 {
+            let since = self.nic.millis();
+            let mut polls = 0;
+            loop {
                 self.poll();
                 if self.arp.iter().any(|e| e.0 == hop) {
                     break;
                 }
                 self.nic.pause();
+                polls += 1;
+                if self.expired(since, 500, polls, PATIENCE / 4) {
+                    break;
+                }
             }
         }
         self.arp.iter().find(|e| e.0 == hop).map(|e| e.1)
@@ -444,6 +469,7 @@ impl<N: Nic> Stack<N> {
             self.out[14 + total..60].fill(0);
         }
         let frame = self.out;
+        self.frames_out = self.frames_out.wrapping_add(1);
         self.nic.send(&frame[..frame_len])
     }
 
@@ -486,7 +512,9 @@ impl<N: Nic> Stack<N> {
             if !self.send_udp(dst, sport, dport, payload) {
                 return false;
             }
-            for _ in 0..PATIENCE {
+            let since = self.nic.millis();
+            let mut polls = 0;
+            loop {
                 if let Some(len) = self.poll() {
                     if let Some((17, _, at, plen)) = self.ip_payload(len) {
                         let u = &self.frame[at..at + plen];
@@ -497,9 +525,22 @@ impl<N: Nic> Stack<N> {
                 } else {
                     self.nic.pause();
                 }
+                polls += 1;
+                if self.expired(since, 2000, polls, PATIENCE) {
+                    break;
+                }
             }
         }
         false
+    }
+
+    /// Has `ms` passed since `since` (real clock), or `polls` reached
+    /// `limit` when there is no clock?
+    fn expired(&mut self, since: Option<u64>, ms: u64, polls: u32, limit: u32) -> bool {
+        match (since, self.nic.millis()) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= ms,
+            _ => polls >= limit,
+        }
     }
 
     /// Get an address by DHCP, or fall back to QEMU's user-network layout.
@@ -576,6 +617,7 @@ impl<N: Nic> Stack<N> {
             Some((ip, _, mask, router, dns)) => (ip, mask, router, if dns == [0; 4] { router } else { dns }),
             None => ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2], [10, 0, 2, 3]),
         };
+        self.leased = lease.is_some();
         self.ip = ip;
         self.mask = mask;
         self.gateway = router;
@@ -692,6 +734,7 @@ impl<N: Nic> Stack<N> {
             got: 0,
             wire: 0,
             idle: 0,
+            idle_since: None,
             tries: 1,
             retries: 0,
             closed: false,
@@ -712,6 +755,7 @@ impl<N: Nic> Stack<N> {
         self.seq = self.seq.wrapping_mul(1_103_515_245).wrapping_add(12345);
         f.iss = self.seq;
         self.send_tcp(ip, f.sport, f.port, f.iss, 0, SYN, &[]);
+        f.idle_since = self.nic.millis();
         Ok(f)
     }
 
@@ -738,12 +782,13 @@ impl<N: Nic> Stack<N> {
                     let Some(len) = self.poll() else {
                         self.nic.pause();
                         f.idle += 1;
-                        if f.idle > PATIENCE {
+                        if self.expired(f.idle_since, 3000, f.idle, PATIENCE) {
                             if f.tries >= 4 {
                                 return self.finish(f, out, Err("The server did not answer (connection timed out)."));
                             }
                             f.tries += 1;
                             f.idle = 0;
+                        f.idle_since = self.nic.millis();
                             self.send_tcp(f.ip, f.sport, f.port, f.iss, 0, SYN, &[]);
                         }
                         continue;
@@ -763,6 +808,7 @@ impl<N: Nic> Stack<N> {
                         self.send_data(f, &first[..f.first_len]);
                         f.request_end = f.snd_nxt;
                         f.idle = 0;
+                        f.idle_since = self.nic.millis();
                         f.phase = Phase::Talking;
                     }
                 }
@@ -770,11 +816,12 @@ impl<N: Nic> Stack<N> {
                     let Some(len) = self.poll() else {
                         self.nic.pause();
                         f.idle += 1;
-                        if f.idle > PATIENCE * 2 {
+                        if self.expired(f.idle_since, 20_000, f.idle, PATIENCE * 2) {
                             if f.acked != f.request_end && f.retries < 3 {
                                 // Nothing acknowledged: send the first message again.
                                 f.retries += 1;
                                 f.idle = 0;
+                        f.idle_since = self.nic.millis();
                                 let take = f.first_len.min(1400);
                                 let mut copy = [0u8; 1400];
                                 copy[..take].copy_from_slice(&f.first[..take]);
@@ -789,6 +836,7 @@ impl<N: Nic> Stack<N> {
                         continue;
                     };
                     f.idle = 0;
+                        f.idle_since = self.nic.millis();
                     if s.flags & RST != 0 {
                         f.closed = true;
                         if f.wire == 0 {
@@ -910,6 +958,8 @@ pub struct Fetch {
     /// Bytes heard from the server.
     wire: usize,
     idle: u32,
+    /// When the line last went quiet (real clock), if there is one.
+    idle_since: Option<u64>,
     tries: u32,
     retries: u32,
     closed: bool,
@@ -1102,6 +1152,28 @@ pub fn progress() -> (usize, bool) {
 
 #[cfg(not(target_os = "none"))]
 pub fn abandon() {}
+
+/// The card's counters, if there is a card: see `Stack::stats`.
+#[cfg(target_os = "none")]
+pub fn stats() -> Option<(u32, u32, bool, [u8; 4], [u8; 4])> {
+    e1000::with_stack(|stack| stack.stats())
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn stats() -> Option<(u32, u32, bool, [u8; 4], [u8; 4])> {
+    None
+}
+
+/// The card's registers, for diagnostics: see `e1000::registers`.
+#[cfg(target_os = "none")]
+pub fn registers() -> Option<[u32; 8]> {
+    e1000::registers()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn registers() -> Option<[u32; 8]> {
+    None
+}
 
 /// The address the stack is using, once configured: (ip, gateway, dns).
 #[cfg(target_os = "none")]

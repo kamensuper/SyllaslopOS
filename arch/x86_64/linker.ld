@@ -39,7 +39,10 @@ SECTIONS
         __stack_guard = .;
         . += PAGE_SIZE;
         __stack_bottom = .;
-        . += 0x40000;
+        /* 384 KiB, the most that fits below 2 MiB today: HTTPS certificate
+           checks under the desktop loop (whose own frame is ~160 KiB)
+           overflowed 256 KiB. */
+        . += 0x60000;
         __stack_top = .;
     } :stack
     .rodata ALIGN(PAGE_SIZE) : AT(ADDR(.rodata) - KERNEL_BASE) {

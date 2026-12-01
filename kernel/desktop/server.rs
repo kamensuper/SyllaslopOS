@@ -691,7 +691,7 @@ impl Server {
     }
 
     /// Wander's line about its last finished load, for the serial log.
-    pub fn take_wander_report(&mut self) -> Option<([u8; 200], usize)> {
+    pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
         self.apps.browser.take_report()
     }
 
