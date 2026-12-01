@@ -16,7 +16,7 @@ use screen::Screen;
 // Calculator.
 pub(crate) use commands::{run as execute, Services, VERSION};
 pub(crate) use numbers::evaluate;
-pub(crate) use state::{Change, Console, Line, Theme, Tone, View};
+pub(crate) use state::{Change, Console, Line, Tap, Theme, Tone, View, SCROLLBACK};
 
 pub fn run(
     mut serial: Com1,

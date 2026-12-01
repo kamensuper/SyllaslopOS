@@ -567,6 +567,7 @@ pub fn on_dark(tone: Tone, style: &Style) -> Color {
         Tone::Accent => style.accent,
         Tone::Success => Color(164, 202, 177),
         Tone::Error => Color(229, 163, 170),
+        Tone::Command => LIGHT,
     }
 }
 
@@ -577,6 +578,7 @@ pub fn on_light(tone: Tone, style: &Style) -> Color {
         Tone::Accent => style.deep,
         Tone::Success => Color(36, 112, 72),
         Tone::Error => Color(170, 48, 60),
+        Tone::Command => INK,
     }
 }
 

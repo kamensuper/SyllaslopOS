@@ -4,8 +4,11 @@ use super::commands::{self, Services};
 use crate::input::Key;
 
 const INPUT: usize = 96;
-/// A log line holds a full prompt behind its two-byte "> " echo marker.
-const LINE: usize = INPUT + 2;
+/// A log line holds a full prompt behind its echo: the working folder
+/// (up to 64 bytes shown) and "$ ".
+const LINE: usize = INPUT + 2 + 64;
+/// Lines the desktop Terminal keeps to scroll back through.
+pub const SCROLLBACK: usize = 4000;
 const LOG: usize = 48;
 /// Help lists every command, so its panel holds more than the log.
 const PANEL: usize = 96;
@@ -18,6 +21,8 @@ pub enum Tone {
     Accent,
     Success,
     Error,
+    /// An echoed command line: "<folder>$ <command>".
+    Command,
 }
 
 #[derive(Clone, Copy)]
@@ -55,7 +60,8 @@ impl Line {
 impl Write for Line {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes().take(LINE - self.len) {
-            self.buf[self.len] = if byte.is_ascii_graphic() || byte == b' ' {
+            // ESC is kept so the Terminal can colour text (SGR sequences).
+            self.buf[self.len] = if byte.is_ascii_graphic() || byte == b' ' || byte == 0x1b {
                 byte
             } else if byte == b'\t' {
                 b' '
@@ -72,6 +78,61 @@ pub struct Lines<const N: usize> {
     entries: [Line; N],
     start: usize,
     pub len: usize,
+}
+
+// SAFETY: zero bytes are an empty line with Tone::Text (the first variant).
+unsafe impl crate::arena::Zeroable for Line {}
+
+/// The desktop Terminal's scrollback: a ring of lines in the RAM arena,
+/// fed by `Console::log` alongside the short log.
+#[derive(Clone, Copy)]
+pub struct Tap {
+    at: usize,
+    cap: usize,
+    start: usize,
+    len: usize,
+}
+
+impl Tap {
+    pub fn new(lines: &'static mut [Line]) -> Self {
+        Self { at: lines.as_mut_ptr() as usize, cap: lines.len(), start: 0, len: 0 }
+    }
+
+    fn slot(&self, i: usize) -> *mut Line {
+        (self.at as *mut Line).wrapping_add((self.start + i) % self.cap)
+    }
+
+    fn push(&mut self, line: Line) {
+        if self.cap == 0 {
+            return;
+        }
+        // SAFETY: the slots belong to this ring alone (carved from the arena).
+        unsafe { *self.slot(self.len.min(self.cap - 1) + usize::from(self.len == self.cap)) = line };
+        if self.len == self.cap {
+            self.start = (self.start + 1) % self.cap;
+        } else {
+            self.len += 1;
+        }
+    }
+
+    pub fn get(&self, i: usize) -> Option<&Line> {
+        // SAFETY: as above; `i` is inside the ring.
+        (i < self.len).then(|| unsafe { &*self.slot(i) })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Add a line that is already in the short log.
+    pub fn seed(&mut self, line: Line) {
+        self.push(line);
+    }
+
+    fn clear(&mut self) {
+        self.start = 0;
+        self.len = 0;
+    }
 }
 
 impl<const N: usize> Lines<N> {
@@ -304,6 +365,16 @@ pub struct Console {
     pub stdin: Option<super::unix::Input>,
     /// Set when the last command reported an error (or `false`/`grep` failed).
     pub failed: bool,
+    /// Long scrollback, when the owner gave the console one.
+    pub tap: Option<Tap>,
+}
+
+/// The quote character that opens the word at `at`.
+fn text_quote(edit: &Edit, at: usize) -> u8 {
+    match edit.bytes().get(at) {
+        Some(&q @ (b'"' | b'\'')) => q,
+        _ => b'"',
+    }
 }
 
 impl Console {
@@ -327,12 +398,13 @@ impl Console {
             capture: None,
             stdin: None,
             failed: false,
+            tap: None,
         }
     }
 
     pub fn rows(&self) -> usize {
         if self.view == View::Activity {
-            self.log.len
+            self.tap.map_or(self.log.len, |t| t.len())
         } else {
             self.panel.len
         }
@@ -340,7 +412,10 @@ impl Console {
 
     pub fn row(&self, index: usize) -> Option<&Line> {
         if self.view == View::Activity {
-            self.log.get(index)
+            match &self.tap {
+                Some(tap) => tap.get(index),
+                None => self.log.get(index),
+            }
         } else {
             self.panel.get(index)
         }
@@ -356,7 +431,11 @@ impl Console {
                 return;
             }
         }
-        self.log.push(Line::format(tone, args));
+        let line = Line::format(tone, args);
+        if let Some(tap) = self.tap.as_mut() {
+            tap.push(line);
+        }
+        self.log.push(line);
         self.fresh += 1;
     }
 
@@ -375,6 +454,10 @@ impl Console {
     pub fn clear(&mut self) -> Change {
         self.open(View::Activity);
         self.log.clear();
+        if let Some(tap) = self.tap.as_mut() {
+            tap.clear();
+        }
+        self.scroll = 0;
         self.fresh = 0;
         Change::Report
     }
@@ -500,8 +583,131 @@ impl Console {
             self.history
                 .push(Line::format(Tone::Text, format_args!("{text}")));
         }
-        self.log(Tone::Accent, format_args!("> {text}"));
+        self.echo(text, "");
         commands::run(self, services, text)
+    }
+
+    /// The completion hint under the prompt, if any.
+    pub fn hint_line(&self) -> Option<&Line> {
+        (!self.hint.bytes().is_empty()).then_some(&self.hint)
+    }
+
+    /// Log a command line as the prompt showed it: "<folder>$ <text>".
+    fn echo(&mut self, text: &str, tail: &str) {
+        let cwd = self.cwd;
+        let folder = core::str::from_utf8(cwd.bytes()).unwrap_or("/");
+        // Long folders keep their end, which says the most.
+        let folder = &folder[folder.len().saturating_sub(64)..];
+        self.log(Tone::Command, format_args!("{folder}$ {text}{tail}"));
+    }
+
+    /// Complete a path in the last word: the folder part as typed, the
+    /// name part matched without regard to case.
+    fn complete_path(&mut self) -> bool {
+        let mut edit = self.prompt;
+        let text = edit.text();
+        // The last word starts after the last space outside quotes.
+        let mut word_start = 0;
+        let mut quote = 0u8;
+        for (i, b) in text.bytes().enumerate() {
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = b;
+            } else if b == b' ' {
+                word_start = i + 1;
+            }
+        }
+        let quoted = matches!(text.as_bytes().get(word_start), Some(b'"' | b'\''));
+        let body_start = word_start + usize::from(quoted);
+        let word = &text[body_start..];
+        let (dir_part, name_part) = match word.rfind('/') {
+            Some(i) => (&word[..=i], &word[i + 1..]),
+            None => ("", word),
+        };
+        let Some(dir) = super::unix::resolve(&self.cwd, if dir_part.is_empty() { b"." } else { dir_part.as_bytes() }) else {
+            return false;
+        };
+        let mut names = [[0u8; 64]; 24];
+        let mut lens = [0usize; 24];
+        let mut dirs = [false; 24];
+        let mut count = 0;
+        let mut total = 0;
+        let found = crate::storage::with_fs(|fs| {
+            let Ok((_, e)) = super::unix::canonical(fs, &dir) else {
+                return;
+            };
+            if !e.dir {
+                return;
+            }
+            let _ = fs.walk(e.cluster, &mut |item| {
+                let name = item.name();
+                if name.len() >= name_part.len() && name[..name_part.len()].eq_ignore_ascii_case(name_part.as_bytes()) {
+                    total += 1;
+                    if count < names.len() && name.len() <= 64 {
+                        names[count][..name.len()].copy_from_slice(name);
+                        lens[count] = name.len();
+                        dirs[count] = item.dir;
+                        count += 1;
+                    }
+                }
+                true
+            });
+        });
+        if found.is_none() || count == 0 {
+            return false;
+        }
+        let first = &names[0][..lens[0]];
+        let common = (1..count).fold(lens[0], |n, i| {
+            first.iter().zip(&names[i][..lens[i]]).take(n).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count()
+        });
+        // Replace the typed name with the shared (on-disk) spelling,
+        // opening a quote first when it has a space.
+        let mut begin = body_start + dir_part.len();
+        let need_quote = !quoted && first[..common].contains(&b' ');
+        if begin + common + 3 > INPUT {
+            return false;
+        }
+        if need_quote {
+            edit.bytes.copy_within(word_start..begin, word_start + 1);
+            edit.bytes[word_start] = b'"';
+            begin += 1;
+        }
+        edit.bytes[begin..begin + common].copy_from_slice(&first[..common]);
+        edit.len = begin + common;
+        edit.cursor = edit.len;
+        if count == 1 {
+            if dirs[0] {
+                edit.apply(Key::Char(b'/'));
+            } else {
+                if quoted || need_quote {
+                    let close = if quoted { text_quote(&edit, word_start) } else { b'"' };
+                    edit.apply(Key::Char(close));
+                }
+                edit.apply(Key::Char(b' '));
+            }
+        }
+        self.prompt = edit;
+        if count > 1 {
+            let mut hint = Line::EMPTY;
+            hint.tone = Tone::Accent;
+            for i in 0..count {
+                if i != 0 {
+                    let _ = hint.write_str("  ");
+                }
+                let _ = hint.write_str(core::str::from_utf8(&names[i][..lens[i]]).unwrap_or("?"));
+                if dirs[i] {
+                    let _ = hint.write_str("/");
+                }
+            }
+            if total > count {
+                let _ = hint.write_fmt(format_args!("  (+{})", total - count));
+            }
+            self.hint = hint;
+        }
+        true
     }
 
     fn complete(&mut self) {
@@ -521,6 +727,10 @@ impl Console {
             }
         });
         if count == 0 {
+            // Arguments (and names with a /) complete as paths.
+            if (rest.is_some() || first.contains('/')) && self.complete_path() {
+                return;
+            }
             self.hint = Line::format(Tone::Muted, format_args!("No completion."));
             return;
         }
@@ -574,6 +784,15 @@ impl Console {
         if key == Key::Clear {
             return self.clear();
         }
+        // Ctrl+C abandons the line, and shows that it did, as shells do.
+        if self.view == View::Activity && matches!(key, Key::Copy | Key::Erase) && self.prompt.len > 0 {
+            let edit = self.prompt;
+            self.echo(edit.text(), "^C");
+            self.prompt = Edit::EMPTY;
+            self.recalled = None;
+            self.scroll = 0;
+            return Change::Report;
+        }
         if self.view != View::Activity {
             return self.view_event(key);
         }
@@ -597,7 +816,7 @@ impl Console {
                 Change::Prompt
             }
             Key::PageUp | Key::PageDown => {
-                self.scroll = scroll(self.scroll, self.rows(), key == Key::PageUp, 5);
+                self.scroll = scroll(self.scroll, self.rows(), key == Key::PageUp, 12);
                 Change::Panel
             }
             Key::Escape => {
@@ -798,6 +1017,25 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_paths_and_quotes_names_with_spaces() {
+        let system = Services::default();
+        let mut model = Console::new();
+        model.prompt.replace(b"cat /doc");
+        model.event(Key::Tab, &system);
+        assert_eq!(model.prompt.bytes(), b"cat /Documents/");
+        model.prompt.replace(b"cat /Documents/w");
+        model.event(Key::Tab, &system);
+        assert_eq!(model.prompt.bytes(), b"cat \"/Documents/Welcome notes.txt\" ");
+        model.prompt.replace(b"ls /Music/zzz");
+        model.event(Key::Tab, &system);
+        assert_eq!(model.prompt.bytes(), b"ls /Music/zzz");
+        assert!(model.hint_line().is_some_and(|h| h.text().contains("No completion")));
+        model.prompt.replace(b"cat /Documents/");
+        model.event(Key::Tab, &system);
+        assert!(model.hint_line().is_some_and(|h| h.text().contains("To do.md")), "{:?}", model.hint_line().map(|h| h.text()));
+    }
+
+    #[test]
     fn a_full_prompt_is_echoed_without_truncation() {
         let system = Services::default();
         let mut model = Console::new();
@@ -805,7 +1043,9 @@ mod tests {
         input[..5].copy_from_slice(b"echo ");
         model.prompt.replace(&input);
         model.event(Key::Enter, &system);
-        assert_eq!(&model.row(0).unwrap().bytes()[2..], input);
+        assert_eq!(model.row(0).unwrap().tone, Tone::Command);
+        assert_eq!(&model.row(0).unwrap().bytes()[..3], b"/$ ");
+        assert_eq!(&model.row(0).unwrap().bytes()[3..], input);
         assert_eq!(model.row(1).unwrap().bytes(), &input[5..]);
     }
 

@@ -121,6 +121,7 @@ impl fmt::Display for Text<'_> {
         for &b in self.0 {
             f.write_char(match b {
                 b'\t' => '\t',
+                0x1b => '\x1b',
                 0x20..=0x7e => b as char,
                 _ => '?',
             })?;
@@ -465,32 +466,44 @@ fn human(bytes: u64, out: &mut impl fmt::Write) -> fmt::Result {
 }
 
 /// A line being packed with short `ls` names.
+/// Folders show in bold blue (SGR), as `ls --color` does.
+const FOLDER_ON: &[u8] = b"\x1b[1;34m";
+const FOLDER_OFF: &[u8] = b"\x1b[0m";
+
 struct Row {
-    buf: [u8; WIDTH],
+    buf: [u8; 4 * WIDTH],
     len: usize,
+    /// Characters that show (escapes excluded).
+    shown: usize,
 }
 
 impl Row {
     fn add(&mut self, c: &mut Console, name: &[u8], dir: bool) {
-        let need = name.len() + usize::from(dir) + if self.len > 0 { 2 } else { 0 };
-        if self.len > 0 && self.len + need > WIDTH {
+        let need = name.len() + usize::from(dir) + if self.shown > 0 { 2 } else { 0 };
+        if self.shown > 0 && self.shown + need > WIDTH {
             self.flush(c);
         }
-        if self.len > 0 {
-            self.put(b"  ");
+        if self.shown > 0 {
+            self.put(b"  ", true);
         }
-        self.put(name);
         if dir {
-            self.put(b"/");
+            self.put(FOLDER_ON, false);
+        }
+        self.put(name, true);
+        if dir {
+            self.put(b"/", true);
+            self.put(FOLDER_OFF, false);
         }
     }
 
-    fn put(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            if self.len < WIDTH {
-                self.buf[self.len] = b;
-                self.len += 1;
-            }
+    fn put(&mut self, bytes: &[u8], shows: bool) {
+        if self.len + bytes.len() > self.buf.len() {
+            return;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        if shows {
+            self.shown += bytes.len();
         }
     }
 
@@ -498,6 +511,7 @@ impl Row {
         if self.len > 0 {
             c.log(Tone::Text, format_args!("{}", Text(&self.buf[..self.len])));
             self.len = 0;
+            self.shown = 0;
         }
     }
 }
@@ -545,7 +559,7 @@ pub fn ls(c: &mut Console, _: &Services, args: &str) -> Change {
             })?;
             let mut items = [e; 64];
             let n = fs.list(e.cluster, &mut items)?;
-            let mut row = Row { buf: [0; WIDTH], len: 0 };
+            let mut row = Row { buf: [0; 4 * WIDTH], len: 0, shown: 0 };
             for item in &items[..n] {
                 if long {
                     long_entry(c, item);
@@ -2682,7 +2696,7 @@ mod tests {
         assert_eq!(out(&mut c, "cp poem.txt ./POEM.TXT"), ["poem.txt and ./POEM.TXT are the same file."]);
         assert!(out(&mut c, "mkdir -p sub/deeper").is_empty());
         assert!(out(&mut c, "mv copy.txt sub").is_empty());
-        assert_eq!(out(&mut c, "ls"), ["sub/  poem.txt"]);
+        assert_eq!(out(&mut c, "ls"), ["\x1b[1;34msub/\x1b[0m  poem.txt"]);
         assert_eq!(out(&mut c, "ls -l sub"), [std::format!("d {:>10}  deeper/", "-"), std::format!("- {:>10}  copy.txt", 38)]);
         assert!(out(&mut c, "cd sub").is_empty());
         assert_eq!(out(&mut c, "head -1 ../poem.txt"), ["one fish"]);

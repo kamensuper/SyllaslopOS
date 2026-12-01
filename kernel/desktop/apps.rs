@@ -12,7 +12,7 @@ use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
 };
-use crate::console::{self, Console, Line, Services, Tone, View};
+use crate::console::{self, Console, Line, Services, Tap, Tone, View, SCROLLBACK};
 use crate::doom::{self as game, Game};
 use crate::graphics::{Color, Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
@@ -208,7 +208,28 @@ impl Apps {
         &self.calculator
     }
 
+    /// Give the Terminal its long scrollback (once), starting with what
+    /// its short log already holds.
+    fn scrollback(&mut self) {
+        if self.terminal.tap.is_some() || self.terminal.view != View::Activity {
+            return;
+        }
+        let Some(lines) = crate::arena::ram().slice::<Line>(SCROLLBACK) else {
+            return;
+        };
+        let mut tap = Tap::new(lines);
+        for i in 0..self.terminal.rows() {
+            if let Some(line) = self.terminal.row(i) {
+                tap.seed(*line);
+            }
+        }
+        self.terminal.tap = Some(tap);
+    }
+
     pub fn opened(&mut self, program: Program, services: &Services) {
+        if program == Program::Terminal {
+            self.scrollback();
+        }
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
         }
@@ -282,7 +303,10 @@ impl Apps {
 
     pub fn key(&mut self, program: Program, key: Key, services: &Services) -> Reply {
         match program {
-            Program::Terminal => Reply::Console(self.terminal.event(key, services)),
+            Program::Terminal => {
+                self.scrollback();
+                Reply::Console(self.terminal.event(key, services))
+            }
             Program::Monitor => {
                 let count = TABS.len();
                 let tab = match key {
@@ -601,7 +625,235 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
     filled
 }
 
+/// Prompt colours: user@host in green, the folder in blue (Tango).
+const PROMPT_USER: Color = Color(138, 226, 52);
+const PROMPT_PATH: Color = Color(114, 159, 207);
+/// Characters one Terminal line can show (folder, prompt and text).
+const STYLED: usize = 256;
+
+/// A line's visible characters with a colour each.
+struct Styled {
+    chars: [u8; STYLED],
+    colors: [Color; STYLED],
+    len: usize,
+}
+
+impl Styled {
+    fn new() -> Self {
+        Self { chars: [b' '; STYLED], colors: [LIGHT; STYLED], len: 0 }
+    }
+
+    fn put(&mut self, bytes: &[u8], color: Color) {
+        for &b in bytes {
+            if self.len < STYLED {
+                self.chars[self.len] = b;
+                self.colors[self.len] = color;
+                self.len += 1;
+            }
+        }
+    }
+
+    /// "root@syllaslop:<folder>$ " in the prompt colours.
+    fn prompt(&mut self, folder: &[u8]) {
+        self.put(b"root@syllaslop", PROMPT_USER);
+        self.put(b":", LIGHT);
+        self.put(folder, PROMPT_PATH);
+        self.put(b"$ ", LIGHT);
+    }
+}
+
+/// The 16 ANSI colours (Tango palette), for SGR 30-37 and 90-97.
+fn ansi(index: usize, bright: bool) -> Color {
+    const NORMAL: [Color; 8] = [
+        Color(85, 87, 83),
+        Color(239, 41, 41),
+        Color(138, 226, 52),
+        Color(252, 233, 79),
+        Color(114, 159, 207),
+        Color(173, 127, 168),
+        Color(52, 226, 226),
+        Color(211, 215, 207),
+    ];
+    const BRIGHT: [Color; 8] = [
+        Color(136, 138, 133),
+        Color(255, 110, 110),
+        Color(170, 255, 100),
+        Color(255, 245, 140),
+        Color(150, 190, 240),
+        Color(210, 160, 205),
+        Color(120, 255, 255),
+        Color(255, 255, 255),
+    ];
+    if bright {
+        BRIGHT[index & 7]
+    } else {
+        NORMAL[index & 7]
+    }
+}
+
+/// A logged line as the Terminal shows it: echoed commands with their
+/// prompt, other text in its tone with SGR colour escapes applied.
+fn styled(line: &Line, style: &Style) -> Styled {
+    let mut out = Styled::new();
+    let bytes = line.bytes();
+    if line.tone == Tone::Command {
+        let split = bytes.windows(2).position(|w| w == b"$ ").unwrap_or(0);
+        out.prompt(&bytes[..split]);
+        out.put(&bytes[(split + 2).min(bytes.len())..], LIGHT);
+        return out;
+    }
+    let base = on_dark(line.tone, style);
+    let mut color = base;
+    let mut bold = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            // ESC [ params letter; only `m` (colour) changes anything.
+            let mut j = i + 1;
+            if bytes.get(j) == Some(&b'[') {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && !bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'm') {
+                let params = core::str::from_utf8(&bytes[start..j]).unwrap_or("");
+                for p in params.split(';') {
+                    match p.parse::<usize>().unwrap_or(0) {
+                        0 => {
+                            color = base;
+                            bold = false;
+                        }
+                        1 => bold = true,
+                        22 => bold = false,
+                        39 => color = base,
+                        n @ 30..=37 => color = ansi(n - 30, bold),
+                        n @ 90..=97 => color = ansi(n - 90, true),
+                        _ => {}
+                    }
+                }
+            }
+            i = j + 1;
+            continue;
+        }
+        out.put(&bytes[i..=i], color);
+        i += 1;
+    }
+    out
+}
+
+/// Draw `cols` characters of `s` from `from` as runs of one colour.
+fn draw_run(painter: &mut Painter<'_>, x: u32, y: u32, cell: u32, glyph: u32, scale: u32, s: &Styled, from: usize, cols: usize) {
+    let end = (from + cols).min(s.len);
+    let mut i = from;
+    while i < end {
+        let color = s.colors[i];
+        let mut j = i + 1;
+        while j < end && s.colors[j] == color {
+            j += 1;
+        }
+        let rx = x + (i - from) as u32 * cell;
+        painter.text(Rect::new(rx, y, (j - i) as u32 * cell, glyph), &s.chars[i..j], &BODY, scale, color, TERM_BACK);
+        i = j;
+    }
+}
+
+/// The Terminal's main view: scrollback with the prompt inline below
+/// the last line, like a real terminal.
+fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
+    painter.fill(frame, TERM_BACK);
+    let scale = console.zoom.clamp(1, MAX_SCALE);
+    let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
+    let line_h = glyph + 4 * scale;
+    let bar = 6;
+    let inner = Rect::new(frame.x + 10, frame.y + 8, frame.w.saturating_sub(20 + bar), frame.h.saturating_sub(16));
+    let cols = (inner.w / cell).max(8) as usize;
+    let capacity = ((inner.h / line_h) as usize).clamp(1, 96);
+    // The live prompt, with the suggestion in grey after the cursor.
+    let mut prompt = Styled::new();
+    prompt.prompt(console.cwd.bytes());
+    let typed_at = prompt.len;
+    prompt.put(console.prompt.bytes(), LIGHT);
+    let cursor = typed_at + console.prompt.cursor;
+    if let Some(suffix) = console.suggestion() {
+        prompt.put(suffix, GHOST);
+    }
+    let hint = console.hint_line();
+    // Rows from the bottom up: (line index or usize::MAX for the prompt
+    // and usize::MAX - 1 for the hint, start column).
+    let mut rows = [(0usize, 0usize); 96];
+    let mut n = 0;
+    let at_bottom = console.scroll == 0;
+    let mut push_rows = |rows: &mut [(usize, usize); 96], n: &mut usize, id: usize, len: usize| {
+        let pieces = len.max(1).div_ceil(cols);
+        for p in (0..pieces).rev() {
+            if *n < capacity {
+                rows[*n] = (id, p * cols);
+                *n += 1;
+            }
+        }
+    };
+    if at_bottom {
+        if let Some(h) = hint {
+            push_rows(&mut rows, &mut n, usize::MAX - 1, h.bytes().len());
+        }
+        push_rows(&mut rows, &mut n, usize::MAX, (prompt.len).max(cursor + 1));
+    }
+    let total = console.rows();
+    let end = total.saturating_sub(console.scroll);
+    let mut index = end;
+    while index > 0 && n < capacity {
+        index -= 1;
+        if let Some(line) = console.row(index) {
+            let s = styled(line, style);
+            push_rows(&mut rows, &mut n, index, s.len);
+        }
+    }
+    // Top-aligned: draw the collected rows oldest first.
+    for (k, &(id, from)) in rows[..n].iter().rev().enumerate() {
+        let y = inner.y + k as u32 * line_h;
+        match id {
+            usize::MAX => {
+                draw_run(painter, inner.x, y, cell, glyph, scale, &prompt, from, cols);
+                if (from..from + cols).contains(&cursor) {
+                    let cx = inner.x + (cursor - from) as u32 * cell;
+                    painter.fill(Rect::new(cx, y, cell, glyph), style.accent);
+                    let under = if cursor < prompt.len && cursor < typed_at + console.prompt.bytes().len() { prompt.chars[cursor] } else { b' ' };
+                    painter.text(Rect::new(cx, y, cell, glyph), &[under], &BODY, scale, TERM_BACK, style.accent);
+                }
+            }
+            id if id == usize::MAX - 1 => {
+                if let Some(h) = hint {
+                    let mut s = Styled::new();
+                    s.put(h.bytes(), on_dark(h.tone, style));
+                    draw_run(painter, inner.x, y, cell, glyph, scale, &s, from, cols);
+                }
+            }
+            index => {
+                if let Some(line) = console.row(index) {
+                    let s = styled(line, style);
+                    draw_run(painter, inner.x, y, cell, glyph, scale, &s, from, cols);
+                }
+            }
+        }
+    }
+    // Scrollbar: where the view sits in the scrollback.
+    let track = Rect::new(frame.right().saturating_sub(bar + 3), frame.y + 6, bar, frame.h.saturating_sub(12));
+    if total > capacity {
+        painter.fill(track, FIELD);
+        let shown = capacity.min(total) as u64;
+        let h = ((u64::from(track.h) * shown / total as u64) as u32).max(12).min(track.h);
+        let top_line = end.saturating_sub(capacity) as u64;
+        let y = track.y + ((u64::from(track.h - h) * top_line) / (total.saturating_sub(capacity).max(1)) as u64) as u32;
+        painter.fill(Rect::new(track.x, y.min(track.bottom().saturating_sub(h)), bar, h), if at_bottom { GHOST } else { style.accent });
+    }
+}
+
 fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
+    if console.view == View::Activity {
+        return shell_view(painter, frame, console, style);
+    }
     painter.border(frame, 2, FACE);
     painter.bevel(frame.inset(2), false);
     let area = frame.inset(4);
