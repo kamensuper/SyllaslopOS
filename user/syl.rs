@@ -332,8 +332,23 @@ pub fn drop_pipe(id: i64) -> i64 {
     syscall(nr::PIPE, 1, id as u64, 0)
 }
 
-/// `spawn`, with pipe `stdin` as the child's fd 0 and pipe `stdout` as
-/// its fd 1 (-1: the Terminal, as for this program).
+/// Pass to `spawn_io` to give the child open file `fd` (it moves to the
+/// child; this program no longer has it).
+pub fn file_io(fd: i64) -> i64 {
+    FILE_IO | fd
+}
+const FILE_IO: i64 = 0x100;
+
+fn io_byte(v: i64) -> u64 {
+    match v {
+        v if v >= FILE_IO => 0x80 | (v - FILE_IO) as u64 & 0x7f,
+        v if v >= 0 => v as u64 + 1,
+        _ => 0,
+    }
+}
+
+/// `spawn`, with `stdin` as the child's fd 0 and `stdout` as its fd 1:
+/// a pipe id from `pipe`, `file_io(fd)`, or -1 for the Terminal.
 pub fn spawn_io(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64) -> i64 {
     const MOST: usize = 12;
     if args.is_empty() || args.len() > MOST {
@@ -346,7 +361,7 @@ pub fn spawn_io(path: &[u8], args: &[&[u8]], stdin: i64, stdout: i64) -> i64 {
         store[i][..n].copy_from_slice(&a[..n]);
         ptrs[i] = store[i].as_ptr() as u64;
     }
-    let io = (if stdin >= 0 { stdin as u64 + 1 } else { 0 }) | (if stdout >= 0 { stdout as u64 + 1 } else { 0 }) << 8;
+    let io = io_byte(stdin) | io_byte(stdout) << 8;
     with_c_path(path, |p| syscall4(nr::SPAWN, p, ptrs.as_ptr() as u64, args.len() as u64, io), -36)
 }
 

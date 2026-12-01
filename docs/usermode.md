@@ -66,7 +66,7 @@ kernel reads or writes through it.
 | 1001 | win_blit(win, pixels) | copy w * h 0x00RRGGBB pixels to the window |
 | 1002 | win_event(win, *event) | 1 and the next event, waiting for one; 0 once the window is gone |
 | 1003 | win_close(win) | close the window |
-| 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: pipe id + 1 for its fd 0 (low byte) and fd 1 (next byte), 0 for the Terminal |
+| 1004 | spawn(path, argv, argc, io) | start a child program; returns its pid. io: low byte for its fd 0, next byte for its fd 1: 0 the Terminal, pipe id + 1, or 0x80 \| fd for one of the caller's open files (it moves to the child) |
 | 1005 | wait(pid, *status) | wait for that child to end; its exit code (-1 if it faulted) |
 | 1006 | kill(pid) | stop a child of this program |
 | 1007 | pipe(0) / pipe(1, id) | a new pipe (its id) whose ends stay with the caller until spawn hands them over / drop the ends still held |
@@ -137,8 +137,15 @@ program), with stdout and stderr on the Terminal. Its end goes to the
 parent's `wait`, not to the Terminal; a fault message is still printed.
 If the parent ends first, the child is reported like any job. `/bin/sh`
 is a tiny shell built on spawn/wait: `name args...` runs /bin/name (or a
-path), `a | b | c` (up to 4) joins children with pipes, `cd DIR`,
-`exit [N]`.
+path), `a | b | c` (up to 4) joins children with pipes, `< in` on the
+first program, `> out` or `>> out` on the last, `cd DIR`, `exit [N]`.
+
+Files for children: spawn's io byte 0x80 | fd moves one of the
+caller's open files to the child as its fd 0 or fd 1 (the caller's fd
+closes). The child's reads and writes on that fd go to the file; a file
+opened for writing reaches the disk when the child ends, as with any
+write buffer. sh opens `<`, `>` (create, truncate) and `>>` (append)
+files before it starts the pipeline and hands each to its program.
 
 Pipes for children: pipe(0) makes a kernel pipe (the same 4 KiB rings as
 Terminal pipelines, 8 in all) and gives the caller both ends; spawn's io
@@ -154,7 +161,7 @@ running stops them (and their children) and gives the parent exit code
 130 for each; the parent keeps running. Without children, Ctrl+C stops
 the program, its pipeline and anything it started; so does `kill PID`.
 
-Not yet: redirection (`<`, `>`) in sh, environment variables, Ctrl+Z.
+Not yet: `2>`, here-documents, environment variables, Ctrl+Z.
 
 ## Control flow
 

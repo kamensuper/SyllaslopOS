@@ -1,6 +1,7 @@
 //! sh: a tiny shell program. Reads lines, runs /bin/<word> (or a path)
 //! with the rest as arguments and waits for it; `a | b | c` joins
-//! programs with pipes; `cd DIR`, `exit [N]`.
+//! programs with pipes; `< in` on the first, `> out` or `>> out` on the
+//! last; `cd DIR`, `exit [N]`.
 #![no_std]
 #![no_main]
 
@@ -38,21 +39,60 @@ fn main(_: syl::Args) -> i32 {
         let mut counts = [0usize; STAGES];
         let mut count = 0;
         let mut bad = false;
+        let mut redir = Redir { input: None, output: None, append: false };
+        let parts = line[..n].split(|&c| c == b'|').count();
         for part in line[..n].split(|&c| c == b'|') {
             if count == STAGES {
                 eprintln!("sh: at most {} programs in a pipeline", STAGES);
                 bad = true;
                 break;
             }
+            // `<` / `>` / `>>`, alone or stuck to the file name.
+            let mut want: Option<u8> = None;
             for w in part.split(|&c| c == b' ').filter(|w| !w.is_empty()) {
-                if counts[count] < WORDS {
-                    stages[count][counts[count]] = w;
-                    counts[count] += 1;
+                let (op, rest): (Option<u8>, &[u8]) = if let Some(r) = w.strip_prefix(b">>") {
+                    (Some(b'A'), r)
+                } else if let Some(r) = w.strip_prefix(b">") {
+                    (Some(b'>'), r)
+                } else if let Some(r) = w.strip_prefix(b"<") {
+                    (Some(b'<'), r)
+                } else {
+                    (None, w)
+                };
+                let op = match (op, want.take()) {
+                    (Some(_), Some(_)) => {
+                        bad = true;
+                        break;
+                    }
+                    (Some(o), None) if rest.is_empty() => {
+                        want = Some(o);
+                        continue;
+                    }
+                    (Some(o), None) => Some(o),
+                    (None, pending) => pending,
+                };
+                match op {
+                    Some(b'<') if count == 0 => redir.input = Some(rest),
+                    Some(b'<') => bad = true,
+                    Some(o) if count + 1 == parts => {
+                        redir.output = Some(rest);
+                        redir.append = o == b'A';
+                    }
+                    Some(_) => bad = true,
+                    None if counts[count] < WORDS => {
+                        stages[count][counts[count]] = rest;
+                        counts[count] += 1;
+                    }
+                    None => {}
                 }
+            }
+            if want.is_some() {
+                bad = true;
             }
             count += 1;
         }
         if bad {
+            eprintln!("sh: syntax error: `<` goes on the first program, `>`/`>>` on the last, each with a file");
             continue;
         }
         if count > 1 && counts[..count].iter().any(|&c| c == 0) {
@@ -81,14 +121,40 @@ fn main(_: syl::Args) -> i32 {
                 _ => {}
             }
         }
-        run(&stages, &counts, count);
+        run(&stages, &counts, count, &redir);
     }
 }
 
+struct Redir<'a> {
+    input: Option<&'a [u8]>,
+    output: Option<&'a [u8]>,
+    append: bool,
+}
+
 /// Start every stage at once, joined by pipes, then wait for all of them.
-fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize) {
+fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize, redir: &Redir) {
     let mut pids = [-1i64; STAGES];
-    let mut prev = -1i64; // read end for the next stage
+    // Files open before anything starts; each moves to its program.
+    let mut fin = -1i64;
+    let mut fout = -1i64;
+    if let Some(name) = redir.input {
+        fin = syl::open(name);
+        if fin < 0 {
+            eprintln!("sh: {}: {}", syl::text(name), syl::error(fin));
+            return;
+        }
+    }
+    if let Some(name) = redir.output {
+        fout = if redir.append { syl::append(name) } else { syl::create(name) };
+        if fout < 0 {
+            eprintln!("sh: {}: {}", syl::text(name), syl::error(fout));
+            if fin >= 0 {
+                syl::close(fin as u64);
+            }
+            return;
+        }
+    }
+    let mut prev = if fin >= 0 { syl::file_io(fin) } else { -1i64 }; // fd 0 for the next stage
     for k in 0..count {
         let words = &stages[k][..counts[k]];
         let out = if k + 1 < count {
@@ -98,6 +164,8 @@ fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize
                 break;
             }
             id
+        } else if fout >= 0 {
+            syl::file_io(fout)
         } else {
             -1
         };
@@ -127,6 +195,14 @@ fn run(stages: &[[&[u8]; WORDS]; STAGES], counts: &[usize; STAGES], count: usize
     }
     if prev >= 0 && pids[count - 1] < 0 {
         syl::drop_pipe(prev);
+    }
+    // A file a program took is gone from here (EBADF); one left over
+    // because a start failed is closed now.
+    if fin >= 0 {
+        syl::close(fin as u64);
+    }
+    if fout >= 0 {
+        syl::close(fout as u64);
     }
     for k in 0..count {
         if pids[k] < 0 {

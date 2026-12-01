@@ -579,6 +579,9 @@ struct Process {
     /// Pipe ends made by PIPE and not yet handed to a child: bit i is
     /// pipe i's write end, bit 8 + i its read end.
     held: u16,
+    /// fd 0 / fd 1 redirected to an open file (its fd, 3 and up), or 0.
+    fd0: u8,
+    fd1: u8,
 }
 
 impl Process {
@@ -610,6 +613,8 @@ impl Process {
         quiet: false,
         parent: 0,
         held: 0,
+        fd0: 0,
+        fd1: 0,
     };
 }
 
@@ -830,7 +835,7 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
         }
         // Terminal output goes to the slot's buffer; the BSP drains it
         // when the slot comes back. A full buffer is the BSP's to handle.
-        nr::WRITE if a == 2 || (a == 1 && p.pout == NO_PIPE) => {
+        nr::WRITE if a == 2 || (a == 1 && p.pout == NO_PIPE && p.fd1 == 0) => {
             if !p.space.check(b, c, false) {
                 return Some(-EFAULT);
             }
@@ -850,6 +855,12 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
 
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
+    // fd 0 / fd 1 redirected to a file act as that file's descriptor.
+    let a = match f.rax {
+        nr::READ if a == 0 && p.fd0 != 0 => u64::from(p.fd0),
+        nr::WRITE if a == 1 && p.fd1 != 0 => u64::from(p.fd1),
+        _ => a,
+    };
     match f.rax {
         nr::READ => {
             let r = read(p, a, b, c);
@@ -1374,6 +1385,8 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     p.group = p.pid;
     p.parent = 0;
     p.held = 0;
+    p.fd0 = 0;
+    p.fd1 = 0;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
@@ -1557,15 +1570,28 @@ fn drop_held(p: &mut Process, mask: u16) {
 }
 
 /// SPAWN(path, argv, argc, io): start a child of `p` in its cwd and
-/// Terminal. `io` low byte: pipe id + 1 for the child's fd 0 (read end),
-/// next byte: pipe id + 1 for its fd 1 (write end); 0 keeps the Terminal.
-/// The ends must come from the caller's PIPE and pass to the child.
+/// Terminal. `io` low byte is the child's fd 0, the next byte its fd 1:
+/// 0 keeps the Terminal, 1-8 is pipe id + 1 (an end from the caller's
+/// PIPE), 0x80 | fd is one of the caller's open files. Pipe ends and
+/// files move to the child: the caller no longer has them.
 fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64 {
     const MOST: usize = 12;
     if argc == 0 || argc as usize > MOST || io > 0xffff {
         return -EINVAL;
     }
-    let (pin, pout) = ((io & 0xff) as u8, (io >> 8) as u8);
+    let (in_b, out_b) = ((io & 0xff) as u8, (io >> 8) as u8);
+    let file_of = |b: u8| (b & 0x80 != 0).then(|| usize::from(b & 0x7f).wrapping_sub(3));
+    let (fin, fout) = (file_of(in_b), file_of(out_b));
+    for f in [fin, fout].into_iter().flatten() {
+        if f >= FILES || p.files[f].is_none() {
+            return -EBADF;
+        }
+    }
+    if fin.is_some() && fin == fout {
+        return -EINVAL;
+    }
+    let pin = if fin.is_some() { 0 } else { in_b };
+    let pout = if fout.is_some() { 0 } else { out_b };
     if pin != 0 && (usize::from(pin) > PIPES || p.held & (1 << (8 + pin - 1)) == 0) {
         return -EBADF;
     }
@@ -1604,6 +1630,15 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64
             if pout != 0 {
                 c.pout = pout - 1;
                 p.held &= !(1 << (pout - 1));
+            }
+            // A fresh child has no files: they land in slots 0 and 1.
+            let mut next = 0;
+            for (from, fd) in [(fin, &mut c.fd0), (fout, &mut c.fd1)] {
+                if let Some(i) = from {
+                    c.files[next] = p.files[i].take();
+                    *fd = 3 + next as u8;
+                    next += 1;
+                }
             }
             i64::from(c.pid)
         }
