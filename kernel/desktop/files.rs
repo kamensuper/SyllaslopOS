@@ -84,7 +84,7 @@ pub fn icon_for(e: &Entry) -> Icon {
         Icon::AudioFile
     } else if is(b"html") || is(b"htm") {
         Icon::HtmlFile
-    } else if is(b"png") || is(b"ppm") {
+    } else if is(b"png") || is(b"ppm") || is(b"jpg") || is(b"jpeg") {
         Icon::ImageFile
     } else {
         Icon::TextFile

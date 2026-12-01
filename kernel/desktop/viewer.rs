@@ -4,7 +4,7 @@
 use super::canvas::{Painter, Style};
 use super::photo::Photo;
 use super::theme::{FACE_BOTTOM, FACE_TOP, INK, LINE, SHEEN};
-use crate::codec::png;
+use crate::codec::{jpeg, png};
 use crate::graphics::{mix, Color, Rect, SMALL};
 use crate::input::Key;
 use crate::storage;
@@ -67,6 +67,7 @@ pub enum Act {
 pub enum Kind {
     Png,
     Ppm,
+    Jpeg,
 }
 
 pub struct Viewer {
@@ -106,6 +107,23 @@ pub fn decode(data: &[u8], scratch: &mut [u8], image: &mut [u8]) -> Result<((u32
             _ => "This PNG is damaged and could not be decoded.",
         })?;
         return Ok(((w, h), (info.width, info.height), Kind::Png));
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let info = jpeg::info(data).map_err(|e| match e {
+            jpeg::Error::Progressive => "Progressive JPEGs are not supported yet.",
+            jpeg::Error::Unsupported => "This kind of JPEG (CMYK, 12-bit, lossless or arithmetic) is not supported.",
+            _ => "This JPEG's header is damaged.",
+        })?;
+        let k = info.width.div_ceil(MAX_W).max(info.height.div_ceil(MAX_H)).max(1);
+        let (w, h) = (info.width.div_ceil(k), info.height.div_ceil(k));
+        jpeg::decode(data, |x, y, p| {
+            if x % k == 0 && y % k == 0 {
+                let i = (((y / k) * w + x / k) * 3) as usize;
+                image[i..i + 3].copy_from_slice(&p[..3]);
+            }
+        })
+        .map_err(|_| "This JPEG is damaged and could not be decoded.")?;
+        return Ok(((w, h), (info.width, info.height), Kind::Jpeg));
     }
     if data.starts_with(b"P6") {
         // Header: P6, width, height, maxval, separated by whitespace or comments.
@@ -380,7 +398,11 @@ impl Viewer {
         if self.loaded() {
             let name = self.path().rsplit(|&b| b == b'/').next().unwrap_or(b"");
             let name = core::str::from_utf8(name).unwrap_or("picture");
-            let kind = if self.kind == Some(Kind::Png) { "PNG" } else { "PPM" };
+            let kind = match self.kind {
+                Some(Kind::Png) => "PNG",
+                Some(Kind::Jpeg) => "JPEG",
+                _ => "PPM",
+            };
             let percent = place.2 as u64 * 100 / self.original.0.max(1) as u64;
             line = crate::console::Line::format(
                 crate::console::Tone::Text,
@@ -417,13 +439,24 @@ mod tests {
         let (size, original, kind) = decode(&ppm, &mut scratch, &mut image).unwrap();
         assert_eq!((size, original, kind), ((684, 2), (2050, 4), Kind::Ppm));
         assert_eq!(&image[(684 + 2) * 3..][..3], &[6, 3, 7]);
+        let jpg = include_bytes!("../codec/testdata/q420.jpg");
+        let (size, original, kind) = decode(jpg, &mut scratch, &mut image).unwrap();
+        assert_eq!((size, original, kind), ((37, 29), (37, 29), Kind::Jpeg));
+        let progressive = include_bytes!("../codec/testdata/progressive.jpg");
+        assert_eq!(decode(progressive, &mut scratch, &mut image).err(), Some("Progressive JPEGs are not supported yet."));
         assert!(decode(b"GIF89a", &mut scratch, &mut image).is_err());
         assert!(decode(&ppm[..40], &mut scratch, &mut image).is_err());
     }
 
     #[test]
     fn opens_a_sample_picture_from_the_disk_and_sets_it_as_wallpaper() {
+        // One test, not two: the Viewer's picture buffers are shared statics,
+        // so parallel test threads opening files would trample each other.
         let mut viewer = Viewer::new();
+        viewer.open_path(b"/Pictures/High Tatras (JPEG).jpg");
+        assert!(viewer.loaded(), "{}", viewer.message);
+        assert_eq!(viewer.size(), (640, 480));
+        assert_eq!(viewer.kind, Some(Kind::Jpeg));
         viewer.open_path(b"/Pictures/High Tatras.png");
         assert!(viewer.loaded(), "{}", viewer.message);
         assert_eq!(viewer.size(), (800, 600));

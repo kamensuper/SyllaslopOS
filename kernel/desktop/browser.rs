@@ -7,7 +7,7 @@ use super::canvas::{Painter, Style, FACE};
 use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, SHEEN, SOFT_LINE, WELL};
 use crate::graphics::{mix, Color, Rect, SMALL};
 use crate::input::Key;
-use crate::codec::png;
+use crate::codec::{jpeg, png};
 use crate::net;
 use crate::storage;
 use crate::web::{self, pages, Page};
@@ -566,10 +566,15 @@ fn load_images(page: &mut web::Page) -> bool {
             None
         };
         let data = &file[..len.unwrap_or(0)];
-        let size = png::info(data).ok().map(|i| (i.width, i.height));
+        let is_jpeg = data.starts_with(&[0xFF, 0xD8]);
+        let size = if is_jpeg {
+            jpeg::info(data).ok().map(|i| (i.width, i.height))
+        } else {
+            png::info(data).ok().map(|i| (i.width, i.height))
+        };
         added |= page.images.add(src, size, |pixels, k| {
             let w = size.map_or(1, |s| s.0.div_ceil(k));
-            png::decode(data, scratch, |x, y, p| {
+            let mut put = |x: u32, y: u32, p: [u8; 4]| {
                 if x % k == 0 && y % k == 0 {
                     let at = (((y / k) * w + x / k) * 3) as usize;
                     let a = p[3] as u16;
@@ -577,8 +582,8 @@ fn load_images(page: &mut web::Page) -> bool {
                         pixels[at + c] = ((p[c] as u16 * a + 255 * (255 - a)) / 255) as u8;
                     }
                 }
-            })
-            .is_ok()
+            };
+            if is_jpeg { jpeg::decode(data, &mut put).is_ok() } else { png::decode(data, scratch, &mut put).is_ok() }
         });
     }
     added
@@ -652,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_pages_show_png_images_inline() {
+    fn disk_pages_show_png_and_jpeg_images_inline() {
         let mut b = Browser::new();
         b.opened();
         b.resized(Rect::new(0, 0, 700, 480));
@@ -661,8 +666,8 @@ mod tests {
         assert_eq!(page.title(), b"Gallery");
         // Two pictures decode and are placed; the missing one is remembered
         // as failed and falls back to its alt text.
-        assert_eq!(page.images.count, 3);
-        assert_eq!(page.out.npics, 2, "pictures placed");
+        assert_eq!(page.images.count, 4);
+        assert_eq!(page.out.npics, 3, "pictures placed");
         let tatras = page.out.pics[0];
         assert_eq!((tatras.rect.w, tatras.rect.h), (320, 240));
         let orion = page.out.pics[1];
@@ -671,6 +676,10 @@ mod tests {
         assert!(orion.rect.x >= tatras.rect.right());
         let picture = page.images.get(orion.slot as usize);
         assert!(picture.ok && picture.w == 200);
+        // The 640 x 480 JPEG, scaled to its width="200" attribute.
+        let jpeg = page.out.pics[2];
+        assert_eq!((jpeg.rect.w, jpeg.rect.h), (200, 150));
+        assert!(page.images.get(jpeg.slot as usize).ok, "the JPEG decoded");
         let text: std::string::String = page.out.runs[..page.out.nruns].iter().map(|r| std::string::String::from_utf8_lossy(page.text(r)).into_owned()).collect();
         assert!(text.contains("[a missing picture]"), "{text}");
         // Painting with images never writes outside the clip.
