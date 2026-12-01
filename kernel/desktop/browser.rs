@@ -642,4 +642,24 @@ mod tests {
         let mut fb = std::vec![0u32; 700 * 480];
         let _ = &mut fb;
     }
+
+    #[test]
+    fn the_address_bar_copies_cuts_and_pastes() {
+        let mut b = Browser::new();
+        b.opened();
+        b.resized(Rect::new(0, 0, 700, 480));
+        b.key(Key::Tab);
+        for &ch in b"example.org/x" {
+            b.key(Key::Char(ch));
+        }
+        b.key(Key::Copy);
+        let mut clip = [0u8; 64];
+        let n = crate::clipboard::get(&mut clip);
+        assert_eq!(&clip[..n], b"example.org/x");
+        b.key(Key::Cut);
+        assert_eq!(b.address_len, 0);
+        crate::clipboard::set(b"  wander.test/a b\n");
+        b.key(Key::Paste);
+        assert_eq!(&b.address[..b.address_len], b"wander.test/ab", "spaces and control bytes are dropped");
+    }
 }

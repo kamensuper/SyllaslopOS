@@ -389,4 +389,27 @@ mod tests {
         e2.load(b"/Documents/Test note.txt");
         assert_eq!(e2.text(), b"hello?\nworld");
     }
+
+    #[test]
+    fn copy_cut_and_paste_work_on_whole_lines() {
+        let mut e = Editor::new();
+        e.load(b"/Documents/Clipboard test.txt");
+        for &c in b"one\ntwo\nthree" {
+            e.key(if c == b'\n' { Key::Enter } else { Key::Char(c) });
+        }
+        e.key(Key::Up); // on "two"
+        e.key(Key::Copy);
+        let mut clip = [0u8; 16];
+        let n = crate::clipboard::get(&mut clip);
+        assert_eq!(&clip[..n], b"two\n");
+        e.key(Key::Cut);
+        assert_eq!(e.text(), b"one\nthree");
+        e.key(Key::Home);
+        e.key(Key::Paste);
+        e.key(Key::Paste);
+        assert_eq!(e.text(), b"one\ntwo\ntwo\nthree");
+        crate::clipboard::set(b"a\tb\x07");
+        e.key(Key::Paste);
+        assert!(e.text().starts_with(b"one\ntwo\ntwo\na    b"), "tabs become spaces, bells are dropped");
+    }
 }
