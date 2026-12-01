@@ -632,12 +632,18 @@ impl Server {
     }
 
     fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
-        // Clock is a ring-3 program (/bin/clock): each launch starts one,
-        // and its window arrives through the program-window path.
-        if program == Program::Clock {
+        // Clock and Calculator are ring-3 programs (/bin/clock, /bin/calc):
+        // each launch starts one, and its window arrives through the
+        // program-window path.
+        let program_file: Option<(&[u8], &[u8])> = match program {
+            Program::Clock => Some((b"/bin/clock", b"clock")),
+            Program::Calculator => Some((b"/bin/calc", b"calc")),
+            _ => None,
+        };
+        if let Some((file, name)) = program_file {
             use crate::console::unix::{resolve, Path};
-            if let Some(path) = resolve(&Path::ROOT, b"/bin/clock") {
-                let _ = crate::user::launch(&path, &[b"clock"]);
+            if let Some(path) = resolve(&Path::ROOT, file) {
+                let _ = crate::user::launch(&path, &[name]);
             }
             return;
         }
@@ -1367,9 +1373,10 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        // Clock is a ring-3 program (/bin/clock): it opens no kernel window.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 1);
+        // Clock and Calculator are ring-3 programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 2);
         assert!(desk.index(Program::Clock).is_none());
+        assert!(desk.index(Program::Calculator).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }
@@ -1523,10 +1530,9 @@ mod tests {
         point(&mut desk, &services, icon.x + 16, icon.y + 16);
         assert_eq!(click(&mut desk, &services).notice, None);
         assert_eq!(desk.selected_icon(), Some(2));
-        assert_eq!(
-            click(&mut desk, &services).notice,
-            Some(Notice::Opened(Program::Calculator))
-        );
+        // Calculator is /bin/calc: the click starts it, no kernel window.
+        assert_eq!(click(&mut desk, &services).notice, None);
+        assert!(desk.index(Program::Calculator).is_none());
         point(&mut desk, &services, 600, 700);
         click(&mut desk, &services);
         assert_eq!(desk.selected_icon(), None);
@@ -1536,12 +1542,6 @@ mod tests {
     fn calculator_and_appearance_work_through_the_server() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::Calculator, &services);
-        for key in [Key::Char(b'6'), Key::Char(b'*'), Key::Char(b'7'), Key::Enter] {
-            desk.key(key, &services);
-        }
-        assert_eq!(desk.apps.calculator().result(), Some(Ok(42)));
-
         desk.open(Program::Appearance, &services);
         let frame = desk.windows().last().unwrap().frame;
         let content = MERIDIAN.content(frame);

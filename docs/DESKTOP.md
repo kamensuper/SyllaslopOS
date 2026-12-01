@@ -60,7 +60,7 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | --- | --- |
 | Terminal | The full SLC console: commands, completion, history, help, themes and zoom. Its output is mirrored on COM1 as in SLC |
 | System Monitor | Tabs that run `sysinfo`, `cpu`, `memory` and `devices` in a private console. Click a tab, or use Left, Right and Tab |
-| Calculator | Integer arithmetic over the console's evaluator: `+ - * / %`, parentheses, keys or buttons. A digit after a result starts over; an operator carries it on |
+| Calculator | `/bin/calc`, a ring-3 program: integer expressions with `+ - * / %` and parentheses, the expression above its result, keys or buttons. A digit after a result starts over; an operator carries it on. Each launch starts another one |
 | Clock | `/bin/clock`, a ring-3 program: an anti-aliased dial with a second hand, the digital time, the date and zone, three world clocks. Each launch starts another one |
 | Appearance | Window scheme (runs the Terminal's `theme` command) and desktop background |
 | About Syllaslop | Version and credits. Enter, Esc or OK closes it |
@@ -99,7 +99,7 @@ Window events are logged on COM1 as `SLC DESKTOP open terminal`,
 | `kernel/desktop/decorator.rs` | `Decorator` trait and the `Meridian` decorator, with its resize grip |
 | `kernel/desktop/dock.rs` | Dock layout, launcher menu entries and drawing |
 | `kernel/desktop/apps.rs` | Program list and placement, Terminal and System Monitor |
-| `kernel/desktop/accessories.rs` | Calculator, Appearance and About |
+| `kernel/desktop/accessories.rs` | Appearance and About |
 | `kernel/desktop/icons.rs` | Baked bitmap icons, the drawn emblem, and the desktop icon column |
 | `kernel/desktop/canvas.rs` | `Surface`, the clipping `Painter`, the widget kit, schemes, wallpapers, emblem and pointer |
 | `kernel/desktop/photo.rs` | Baked 256-colour photos and RGB pictures, mapped onto any screen with five scale modes |

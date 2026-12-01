@@ -128,9 +128,11 @@ the 3x glyphs bilinearly; `user/font.bin`, rebuilt by
 tools/bake-user-font.py). `/bin/calc` and
 `/bin/paint` (drag to draw, right-drag to erase, 5 colours, c clears,
 the hovered position in its bar) are built on them, and so is the
-desktop's Clock: the launcher and Dock entry start `/bin/clock`
-(`kernel/desktop/server.rs`, via `user::launch`, quiet, output to the
-first Terminal), one process per launch. It draws with `Canvas::disk`
+desktop's Clock and Calculator: their launcher and Dock entries start
+`/bin/clock` and `/bin/calc` (`kernel/desktop/server.rs`, via
+`user::launch`, quiet, output to the first Terminal), one process per
+launch. `/bin/calc` carries its own copy of the console's precedence
+parser (`+ - * / %`, parentheses, unary minus). It draws with `Canvas::disk`
 and `Canvas::segment` (anti-aliased, SSE) and wakes with a 200 ms
 win_event timeout to redraw when the second changes.
 Not yet: the middle button, resizing, key-up events.

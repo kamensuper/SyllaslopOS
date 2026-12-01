@@ -3,7 +3,7 @@
 //! They reuse the console: Terminal is the SLC state machine itself,
 //! System Monitor runs the console's inspection commands, Calculator its
 //! evaluator, and Appearance its `theme` command.
-use super::accessories::{self, Calculator};
+use super::accessories;
 use super::browser::Browser;
 use super::editor::Editor;
 use super::media::Media;
@@ -247,7 +247,6 @@ impl Monitor {
 pub struct Apps {
     pub terminal: Console,
     monitor: Monitor,
-    calculator: Calculator,
     pub wallpaper: Wallpaper,
     pub doom: Option<Game>,
     /// Why DOOM is unavailable, shown in its window.
@@ -259,10 +258,9 @@ pub struct Apps {
     pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
-    /// Files, Text Editor and Calculator windows after the first.
+    /// Files, Text Editor and Viewer windows after the first.
     more_files: [Option<&'static mut Files>; EXTRA],
     more_editors: [Option<&'static mut Editor>; EXTRA],
-    more_calcs: [Option<&'static mut Calculator>; EXTRA],
     more_viewers: [Option<&'static mut super::viewer::Viewer>; EXTRA],
     more_browsers: [Option<&'static mut Browser>; EXTRA],
     /// A picture from Files waiting for the Viewer window opened for it.
@@ -285,7 +283,6 @@ impl Apps {
                 console: Console::new(),
                 tab: 0,
             },
-            calculator: Calculator::new(),
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
             viewer: super::viewer::Viewer::new(),
             doom: None,
@@ -301,15 +298,10 @@ impl Apps {
             more_viewers: [const { None }; EXTRA],
             more_files: [const { None }; EXTRA],
             more_editors: [const { None }; EXTRA],
-            more_calcs: [const { None }; EXTRA],
             sel: [None; TERMINALS],
             last_key_ms: [0; TERMINALS],
             cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
         }
-    }
-
-    pub fn calculator(&self) -> &Calculator {
-        &self.calculator
     }
 
     /// Give the Terminal its long scrollback (once), starting with what
@@ -359,13 +351,6 @@ impl Apps {
         match inst {
             0 => Some(&mut self.editor),
             i => self.more_editors.get_mut(usize::from(i))?.as_deref_mut(),
-        }
-    }
-
-    fn calc_at(&mut self, inst: u8) -> Option<&mut Calculator> {
-        match inst {
-            0 => Some(&mut self.calculator),
-            i => self.more_calcs.get_mut(usize::from(i))?.as_deref_mut(),
         }
     }
 
@@ -427,13 +412,6 @@ impl Apps {
         }
     }
 
-    fn calc_ref(&self, inst: u8) -> Option<&Calculator> {
-        match inst {
-            0 => Some(&self.calculator),
-            i => self.more_calcs.get(usize::from(i))?.as_deref(),
-        }
-    }
-
     /// A fresh state for window `inst` (after the first) of a program that
     /// allows several; a slot used before is reset, keeping its memory.
     fn new_window_state(&mut self, win: Win) {
@@ -449,10 +427,6 @@ impl Apps {
             Program::Editor => match self.more_editors[i].as_deref_mut() {
                 Some(e) => e.reset(),
                 None => self.more_editors[i] = place(Editor::new()),
-            },
-            Program::Calculator => match self.more_calcs[i].as_deref_mut() {
-                Some(c) => *c = Calculator::new(),
-                None => self.more_calcs[i] = place(Calculator::new()),
             },
             // Each Wander window keeps its own page (about 1.6 MiB, taken
             // on first open); the download buffer is shared.
@@ -819,7 +793,8 @@ impl Apps {
                 self.monitor.select(tab, services);
                 Reply::Redraw
             }
-            Program::Calculator => self.calc_at(win.inst).map_or(Reply::Ignored, |c| c.key(key)),
+            // A ring-3 program now (/bin/calc); no kernel window opens.
+            Program::Calculator => Reply::Ignored,
             Program::About => match key {
                 Key::Enter | Key::Escape => Reply::Close,
                 _ => Reply::Ignored,
@@ -875,10 +850,7 @@ impl Apps {
                 }
                 None => Reply::Ignored,
             },
-            Program::Calculator => match self.calc_at(win.inst) {
-                Some(c) => accessories::calculator_click(c, content, x, y),
-                None => Reply::Ignored,
-            },
+            Program::Calculator => Reply::Ignored,
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
@@ -1006,11 +978,7 @@ impl Apps {
                 }
             }
             Program::Monitor => monitor(painter, content, &self.monitor, style),
-            Program::Calculator => {
-                if let Some(c) = self.calc_ref(win.inst) {
-                    accessories::calculator(painter, content, c, style);
-                }
-            }
+            Program::Calculator => {}
             // A ring-3 program now (/bin/clock); no kernel window opens.
             Program::Clock => {}
             Program::Appearance => {
