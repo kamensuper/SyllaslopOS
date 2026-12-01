@@ -66,17 +66,21 @@ fn be32(b: &[u8]) -> u32 {
 
 // --------------------------------------------------------------------- URLs
 
-/// The parts of an `http://host[:port]/path` URL.
+/// The parts of an `http[s]://host[:port]/path` URL.
 pub struct Url<'a> {
     pub host: &'a [u8],
     pub port: u16,
     pub path: &'a [u8],
+    /// https: TLS 1.3 with certificate verification.
+    pub secure: bool,
 }
 
 pub fn parse_url(url: &[u8]) -> Option<Url<'_>> {
-    let rest = url.strip_prefix(b"http://").or_else(|| {
-        (url.len() > 7 && url[..7].eq_ignore_ascii_case(b"http://")).then(|| &url[7..])
-    })?;
+    let scheme = |s: &[u8]| (url.len() > s.len() && url[..s.len()].eq_ignore_ascii_case(s)).then(|| &url[s.len()..]);
+    let (rest, secure) = match scheme(b"https://") {
+        Some(r) => (r, true),
+        None => (scheme(b"http://")?, false),
+    };
     let path_at = rest.iter().position(|&b| b == b'/' || b == b'?').unwrap_or(rest.len());
     let authority = &rest[..path_at];
     let path: &[u8] = if path_at == rest.len() { b"/" } else { &rest[path_at..] };
@@ -93,12 +97,12 @@ pub fn parse_url(url: &[u8]) -> Option<Url<'_>> {
             }
             (&authority[..c], u16::try_from(port).ok().filter(|&p| p != 0)?)
         }
-        None => (authority, 80),
+        None => (authority, if secure { 443 } else { 80 }),
     };
     if host.is_empty() {
         return None;
     }
-    Some(Url { host, port, path })
+    Some(Url { host, port, path, secure })
 }
 
 fn dotted(host: &[u8]) -> Option<Ip> {
@@ -645,7 +649,21 @@ impl<N: Nic> Stack<N> {
 
     /// Open a TCP connection, send `request`, and read until the server
     /// closes or `out` is full. Returns the bytes read.
+    /// Send `request` and collect the reply into `out` (plain HTTP).
     pub fn exchange(&mut self, ip: Ip, port: u16, request: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+        let mut collect = Collect { out, got: 0 };
+        self.talk(ip, port, request, &mut collect)?;
+        if collect.got == 0 {
+            return Err("The server sent nothing back.");
+        }
+        Ok(collect.got)
+    }
+
+    /// A TCP conversation: open, send `first`, then hand every in-order
+    /// chunk of the reply to `talker`, sending whatever it answers, until
+    /// it is done or the server closes.
+    pub fn talk(&mut self, ip: Ip, port: u16, first: &[u8], talker: &mut dyn Talker) -> Result<(), &'static str> {
+        let request = first;
         let sport = self.next_port();
         self.seq = self.seq.wrapping_mul(1_103_515_245).wrapping_add(12345);
         let iss = self.seq;
@@ -724,15 +742,34 @@ impl<N: Nic> Stack<N> {
                 acked = s.ack;
             }
             if s.data_len > 0 {
+                let mut reply = [0u8; 4096];
+                let mut answer = Heard::default();
                 if s.seq == rcv_nxt {
-                    let take = s.data_len.min(out.len() - got);
-                    out[got..got + take].copy_from_slice(&self.frame[s.data_at..s.data_at + take]);
-                    got += take;
+                    let mut data = [0u8; MTU_FRAME];
+                    data[..s.data_len].copy_from_slice(&self.frame[s.data_at..s.data_at + s.data_len]);
+                    got += s.data_len;
                     rcv_nxt = rcv_nxt.wrapping_add(s.data_len as u32);
+                    answer = match talker.heard(&data[..s.data_len], &mut reply) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, RST | ACK, &[]);
+                            return Err(e);
+                        }
+                    };
                 }
                 // In order or not, say what we expect next.
                 self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, ACK, &[]);
-                if got == out.len() {
+                // Anything the talker wants to say goes out in segments.
+                let mut at = 0;
+                while at < answer.reply {
+                    let take = (answer.reply - at).min(1400);
+                    let mut copy = [0u8; 1400];
+                    copy[..take].copy_from_slice(&reply[at..at + take]);
+                    self.send_tcp(ip, sport, port, snd_nxt, rcv_nxt, PSH | ACK, &copy[..take]);
+                    snd_nxt = snd_nxt.wrapping_add(take as u32);
+                    at += take;
+                }
+                if answer.done {
                     break;
                 }
             }
@@ -750,12 +787,12 @@ impl<N: Nic> Stack<N> {
         if got == 0 {
             return Err("The server sent nothing back.");
         }
-        Ok(got)
+        Ok(())
     }
 
     /// GET `url` over HTTP/1.0 into `out`; the body ends up at the front.
     pub fn get(&mut self, url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
-        let parsed = parse_url(url).ok_or("Only http:// addresses can be fetched.")?;
+        let parsed = parse_url(url).ok_or("Only http:// and https:// addresses can be fetched.")?;
         self.configure();
         let ip = self.lookup(parsed.host)?;
         let mut request = [0u8; 1024];
@@ -771,9 +808,106 @@ impl<N: Nic> Stack<N> {
             request[n..n + take].copy_from_slice(&part[..take]);
             n += take;
         }
-        let got = self.exchange(ip, parsed.port, &request[..n], out)?;
+        let got = if parsed.secure {
+            self.get_secure(ip, &parsed, &request[..n], out)?
+        } else {
+            self.exchange(ip, parsed.port, &request[..n], out)?
+        };
         parse_response(out, got).ok_or("The server's reply was not HTTP.")
     }
+
+    /// The same request inside TLS 1.3, with the certificate checked
+    /// against Mozilla's roots, its dates and the host name.
+    fn get_secure(&mut self, ip: Ip, url: &Url, request: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
+        let now = clock().ok_or("The clock could not be read, so the site's certificate cannot be checked.")?;
+        let mut seed = [0u8; 64];
+        crate::crypto::rng::fill(&mut seed);
+        let client = tls_client();
+        client.restart(url.host, seed[..32].try_into().unwrap(), seed[32..].try_into().unwrap());
+        let mut hello = [0u8; 600];
+        let n = client.hello(&mut hello);
+        let mut talker = Secure { client, verifier: x509::WebVerifier { now }, request, out, got: 0, asked: false };
+        self.talk(ip, url.port, &hello[..n], &mut talker)?;
+        if !talker.asked {
+            return Err("The secure connection was not completed.");
+        }
+        if talker.got == 0 {
+            return Err("The server sent nothing back over the secure connection.");
+        }
+        Ok(talker.got)
+    }
+}
+
+/// What a `Talker` wants after hearing a chunk: bytes to send back (at
+/// the front of the reply buffer) and whether the conversation is over.
+#[derive(Default)]
+pub struct Heard {
+    pub reply: usize,
+    pub done: bool,
+}
+
+pub trait Talker {
+    fn heard(&mut self, data: &[u8], reply: &mut [u8]) -> Result<Heard, &'static str>;
+}
+
+/// Plain HTTP: keep everything the server says.
+struct Collect<'a> {
+    out: &'a mut [u8],
+    got: usize,
+}
+
+impl Talker for Collect<'_> {
+    fn heard(&mut self, data: &[u8], _reply: &mut [u8]) -> Result<Heard, &'static str> {
+        let take = data.len().min(self.out.len() - self.got);
+        self.out[self.got..self.got + take].copy_from_slice(&data[..take]);
+        self.got += take;
+        Ok(Heard { reply: 0, done: self.got == self.out.len() })
+    }
+}
+
+/// HTTPS: feed the TLS client, answer its handshake, send the request
+/// once the handshake (and certificate check) is complete, and keep the
+/// decrypted reply.
+struct Secure<'a> {
+    client: &'a mut tls::Client,
+    verifier: x509::WebVerifier,
+    request: &'a [u8],
+    out: &'a mut [u8],
+    got: usize,
+    asked: bool,
+}
+
+impl Talker for Secure<'_> {
+    fn heard(&mut self, data: &[u8], reply: &mut [u8]) -> Result<Heard, &'static str> {
+        let p = self.client.feed(data, &mut self.verifier, reply, &mut self.out[self.got..])?;
+        self.got += p.data;
+        let mut send = p.send;
+        if self.client.state == tls::State::Connected && !self.asked {
+            send += self.client.seal(self.request, &mut reply[send..])?;
+            self.asked = true;
+        }
+        let done = self.client.state == tls::State::Closed || self.got == self.out.len();
+        Ok(Heard { reply: send, done })
+    }
+}
+
+/// One TLS client, reused for every HTTPS fetch (it is about 75 KiB).
+static mut TLS_CLIENT: tls::Client = tls::Client::EMPTY;
+
+fn tls_client() -> &'static mut tls::Client {
+    // SAFETY: fetches run one at a time on the desktop's single thread.
+    unsafe { &mut *core::ptr::addr_of_mut!(TLS_CLIENT) }
+}
+
+/// UNIX seconds from the CMOS clock, for certificate validity.
+#[cfg(target_os = "none")]
+fn clock() -> Option<i64> {
+    crate::rtc::unix_now()
+}
+
+#[cfg(not(target_os = "none"))]
+fn clock() -> Option<i64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64)
 }
 
 /// Fetch `url` with the machine's network card. On the host there is none.
@@ -814,7 +948,10 @@ mod tests {
         assert_eq!((u.host, u.port, u.path), (&b"example.com"[..], 80, &b"/"[..]));
         let u = parse_url(b"HTTP://10.0.2.2:8080/a/b?c=1#frag").unwrap();
         assert_eq!((u.host, u.port, u.path), (&b"10.0.2.2"[..], 8080, &b"/a/b?c=1"[..]));
-        assert!(parse_url(b"https://example.com").is_none());
+        let s = parse_url(b"HTTPS://en.wikipedia.org/wiki/Rust").unwrap();
+        assert_eq!((s.host, s.port, s.path, s.secure), (&b"en.wikipedia.org"[..], 443, &b"/wiki/Rust"[..], true));
+        assert!(!parse_url(b"http://example.com").unwrap().secure);
+        assert!(parse_url(b"ftp://example.com").is_none());
         assert_eq!(dotted(b"10.0.2.15"), Some([10, 0, 2, 15]));
         assert_eq!(dotted(b"example.com"), None);
     }

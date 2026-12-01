@@ -182,13 +182,6 @@ impl Browser {
                 }
                 break;
             }
-            if starts(url, b"https://") {
-                problem = Some((
-                    b"Secure sites are not supported yet",
-                    b"This page needs HTTPS (TLS), which Wander does not speak yet. Try the http:// address, or open it through FrogFind, which fetches modern sites and simplifies them.",
-                ));
-                break;
-            }
             match net::get(url, &mut page.source) {
                 Ok(response) if (300..400).contains(&response.status) && response.location_len > 0 => {
                     let mut next = [0u8; 256];
@@ -603,7 +596,8 @@ mod tests {
             let page = b.page.as_deref().unwrap();
             page.out.runs[..page.out.nruns].iter().map(|r| std::string::String::from_utf8_lossy(page.text(r)).into_owned()).collect()
         };
-        assert!(text.contains("HTTPS"), "{text}");
+        // https:// now goes to the network like http:// (none on the host).
+        assert!(text.contains("network card"), "{text}");
     }
 
     #[test]

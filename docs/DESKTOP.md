@@ -67,7 +67,7 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | Files | Browse the FAT32 disk, create folders and files, delete; opens files in the program for their type |
 | Text Editor | Edit and save text files |
 | Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |
-| Wander | The web browser: HTTP/1.0, a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |
+| Wander | The web browser: HTTP/1.0 and HTTPS (TLS 1.3, certificates checked against Mozilla's roots), a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |
 | Image Viewer | PNG and binary PPM pictures, Fit or 1:1 with arrow-key panning, Set as Wallpaper (F, 1, W) |
 
 ## Controls
@@ -146,3 +146,12 @@ as well.
 On pull requests, CI uploads the screenshots named in
 `tools/ci-screens.txt` to a temporary image host and lists the links as
 check-run notices (`tools/screens.py`). Empty that file to turn this off.
+
+HTTPS limits: TLS 1.3 only (no TLS 1.2 fallback), X25519 key exchange
+only, no HelloRetryRequest, no OCSP/CRL revocation checks, host names
+from the certificate's SAN only (no IP-address sites). AES-GCM uses a
+table-based AES that is not hardened against cache timing, so
+ChaCha20-Poly1305 is preferred. Keys come from RDSEED/RDRAND when the CPU
+exposes them, otherwise from timing jitter only (QEMU's default CPU model
+hides RDRAND). Certificate dates are checked against the CMOS clock, so a
+wrong clock makes valid sites fail.

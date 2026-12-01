@@ -67,17 +67,22 @@ impl Sha256 {
     }
 }
 
+impl Sha256 {
+    /// A fresh hash, usable in constants.
+    pub const INIT: Sha256 = Sha256 {
+        state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+        buf: [0; 64],
+        fill: 0,
+        total: 0,
+    };
+}
+
 impl Hash for Sha256 {
     const LEN: usize = 32;
     const BLOCK: usize = 64;
 
     fn new() -> Self {
-        Self {
-            state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
-            buf: [0; 64],
-            fill: 0,
-            total: 0,
-        }
+        Self::INIT
     }
 
     fn update(&mut self, mut data: &[u8]) {

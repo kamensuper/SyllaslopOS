@@ -9,6 +9,7 @@ pub mod aes;
 pub mod bignum;
 pub mod rsa;
 pub mod ecdsa;
+pub mod rng;
 #[cfg(test)]
 mod aead_tests;
 

@@ -116,35 +116,59 @@ fn empty_hash() -> [u8; 32] {
 }
 
 impl Client {
+    /// An idle client, for static storage (it is about 75 KiB).
+    pub const EMPTY: Client = Client {
+        host: [0; 255],
+        host_len: 0,
+        random: [0; 32],
+        secret: [0; 32],
+        suite: 0,
+        state: State::Start,
+        transcript: Sha256::INIT,
+        hs: [0; 32],
+        c_hs: [0; 32],
+        s_hs: [0; 32],
+        c_ap: [0; 32],
+        s_ap: [0; 32],
+        read: None,
+        write: None,
+        rbuf: [0; RECORD_MAX],
+        rlen: 0,
+        hbuf: [0; HANDSHAKE_MAX],
+        hlen: 0,
+        leaf: [0; LEAF_MAX],
+        leaf_len: 0,
+        certified: false,
+        proven: false,
+    };
+
     /// `random` and `secret` must come from a good random source.
     pub fn new(host: &[u8], random: [u8; 32], secret: [u8; 32]) -> Self {
-        let mut h = [0u8; 255];
+        let mut c = Self::EMPTY;
+        c.restart(host, random, secret);
+        c
+    }
+
+    /// Reset in place for a new connection to `host`.
+    pub fn restart(&mut self, host: &[u8], random: [u8; 32], secret: [u8; 32]) {
         let n = host.len().min(255);
-        h[..n].copy_from_slice(&host[..n]);
-        Self {
-            host: h,
-            host_len: n,
-            random,
-            secret,
-            suite: 0,
-            state: State::Start,
-            transcript: Sha256::new(),
-            hs: [0; 32],
-            c_hs: [0; 32],
-            s_hs: [0; 32],
-            c_ap: [0; 32],
-            s_ap: [0; 32],
-            read: None,
-            write: None,
-            rbuf: [0; RECORD_MAX],
-            rlen: 0,
-            hbuf: [0; HANDSHAKE_MAX],
-            hlen: 0,
-            leaf: [0; LEAF_MAX],
-            leaf_len: 0,
-            certified: false,
-            proven: false,
+        self.host[..n].copy_from_slice(&host[..n]);
+        self.host_len = n;
+        self.random = random;
+        self.secret = secret;
+        self.suite = 0;
+        self.state = State::Start;
+        self.transcript = Sha256::INIT;
+        for k in [&mut self.hs, &mut self.c_hs, &mut self.s_hs, &mut self.c_ap, &mut self.s_ap] {
+            *k = [0; 32];
         }
+        self.read = None;
+        self.write = None;
+        self.rlen = 0;
+        self.hlen = 0;
+        self.leaf_len = 0;
+        self.certified = false;
+        self.proven = false;
     }
 
     pub fn host(&self) -> &[u8] {
