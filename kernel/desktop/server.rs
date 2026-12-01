@@ -837,14 +837,18 @@ impl Server {
     /// Run Wander's deferred page load (after its "Loading" status has been
     /// drawn), then repaint it.
     pub fn pump_browser(&mut self) {
-        if self.apps.browser.pump() && self.is_open(Program::Browser) {
-            self.damage_content(Program::Browser);
+        let changed = self.apps.pump_browsers();
+        for inst in 0..super::apps::EXTRA as u8 {
+            let win = Win { program: Program::Browser, inst };
+            if changed & (1 << inst) != 0 && self.index_win(win).is_some() {
+                self.damage_content(win);
+            }
         }
     }
 
     /// Wander's line about its last finished load, for the serial log.
     pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
-        self.apps.browser.take_report()
+        self.apps.take_wander_report()
     }
 
     /// A right click on bare desktop opens the context menu there.

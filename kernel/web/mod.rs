@@ -299,6 +299,22 @@ pub fn page() -> Option<&'static mut Page> {
     Some(unsafe { &mut *PAGE.0.get() })
 }
 
+/// A page for a second (third, ...) Wander window, from the RAM arena.
+#[cfg(target_os = "none")]
+pub fn page_from_arena() -> Option<&'static mut Page> {
+    const { assert!(core::mem::align_of::<Page>() <= 8) };
+    let words = core::mem::size_of::<Page>().div_ceil(8);
+    let memory = crate::arena::ram().slice::<u64>(words)?;
+    // SAFETY: fresh, zeroed, aligned arena memory of the right size, never
+    // freed; every field of Page is valid when all zero.
+    Some(unsafe { &mut *memory.as_mut_ptr().cast::<Page>() })
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn page_from_arena() -> Option<&'static mut Page> {
+    page()
+}
+
 /// On the host each caller gets its own zeroed page.
 #[cfg(not(target_os = "none"))]
 pub fn page() -> Option<&'static mut Page> {

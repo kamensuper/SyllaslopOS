@@ -111,7 +111,7 @@ impl Program {
     /// Viewer and Wander share large decode and network buffers, so they
     /// stay single for now.
     pub fn multi(self) -> bool {
-        matches!(self, Self::Terminal | Self::Files | Self::Editor | Self::Calculator | Self::Clock | Self::Viewer)
+        matches!(self, Self::Terminal | Self::Files | Self::Editor | Self::Calculator | Self::Clock | Self::Viewer | Self::Browser)
     }
 
     /// How many windows of the program may be open at once.
@@ -258,6 +258,7 @@ pub struct Apps {
     more_editors: [Option<&'static mut Editor>; EXTRA],
     more_calcs: [Option<&'static mut Calculator>; EXTRA],
     more_viewers: [Option<&'static mut super::viewer::Viewer>; EXTRA],
+    more_browsers: [Option<&'static mut Browser>; EXTRA],
     /// A picture from Files waiting for the Viewer window opened for it.
     pending_view: Option<([u8; 256], usize)>,
     /// Terminal windows after the first: each its own console, in the arena.
@@ -290,6 +291,7 @@ impl Apps {
             appearance_page: 0,
             more: [const { None }; TERMINALS],
             pending_view: None,
+            more_browsers: [const { None }; EXTRA],
             more_viewers: [const { None }; EXTRA],
             more_files: [const { None }; EXTRA],
             more_editors: [const { None }; EXTRA],
@@ -382,6 +384,36 @@ impl Apps {
         }
     }
 
+    fn browser_at(&mut self, inst: u8) -> Option<&mut Browser> {
+        match inst {
+            0 => Some(&mut self.browser),
+            i => self.more_browsers.get_mut(usize::from(i))?.as_deref_mut(),
+        }
+    }
+
+    fn browser_ref(&self, inst: u8) -> Option<&Browser> {
+        match inst {
+            0 => Some(&self.browser),
+            i => self.more_browsers.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    /// Advance every Wander window's load; a bit per window that changed.
+    pub fn pump_browsers(&mut self) -> u32 {
+        let mut changed = 0;
+        for inst in 0..EXTRA as u8 {
+            if self.browser_at(inst).is_some_and(|b| b.pump()) {
+                changed |= 1 << inst;
+            }
+        }
+        changed
+    }
+
+    /// The next Wander window's line about a finished load, if any.
+    pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
+        (0..EXTRA as u8).find_map(|inst| self.browser_at(inst).and_then(|b| b.take_report()))
+    }
+
     fn viewer_ref(&self, inst: u8) -> Option<&super::viewer::Viewer> {
         match inst {
             0 => Some(&self.viewer),
@@ -415,6 +447,12 @@ impl Apps {
             Program::Calculator => match self.more_calcs[i].as_deref_mut() {
                 Some(c) => *c = Calculator::new(),
                 None => self.more_calcs[i] = place(Calculator::new()),
+            },
+            // Each Wander window keeps its own page (about 1.6 MiB, taken
+            // on first open); the download buffer is shared.
+            Program::Browser => match self.more_browsers[i].as_deref_mut() {
+                Some(b) => b.reset(),
+                None => self.more_browsers[i] = place(Browser::window(win.inst)),
             },
             // Each Viewer window decodes into its own 2.25 MiB picture.
             Program::Viewer => match self.more_viewers[i].as_deref_mut() {
@@ -572,6 +610,11 @@ impl Apps {
                 c.fg = None;
             }
         }
+        if win.program == Program::Browser {
+            if let Some(b) = self.browser_at(win.inst) {
+                b.closed();
+            }
+        }
     }
 
     pub fn opened(&mut self, win: Win, services: &Services) {
@@ -592,7 +635,11 @@ impl Apps {
             self.monitor.select(self.monitor.tab, services);
         }
         match program {
-            Program::Browser => self.browser.opened(),
+            Program::Browser => {
+                if let Some(b) = self.browser_at(win.inst) {
+                    b.opened();
+                }
+            }
             Program::Files => {
                 if let Some(f) = self.files_at(win.inst) {
                     f.refresh();
@@ -679,7 +726,11 @@ impl Apps {
     /// The window of `program` now has `content` to draw in.
     pub fn resized(&mut self, win: Win, content: Rect) {
         match win.program {
-            Program::Browser => self.browser.resized(content),
+            Program::Browser => {
+                if let Some(b) = self.browser_at(win.inst) {
+                    b.resized(content);
+                }
+            }
             Program::Files => {
                 if let Some(f) = self.files_at(win.inst) {
                     f.resized(content);
@@ -755,7 +806,7 @@ impl Apps {
                 }
                 Reply::Ignored
             }
-            Program::Browser => self.browser.key(key),
+            Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
             Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.key(key)),
             Program::Media => self.media.key(key),
             Program::Viewer => {
@@ -799,7 +850,7 @@ impl Apps {
             },
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
-            Program::Browser => self.browser.click(content, x, y),
+            Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
             Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.click(content, x, y)),
             Program::Media => self.media.click(content, x, y),
             Program::Viewer => {
@@ -927,7 +978,11 @@ impl Apps {
             }
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
-            Program::Browser => self.browser.draw(painter, content, style),
+            Program::Browser => {
+                if let Some(b) = self.browser_ref(win.inst) {
+                    b.draw(painter, content, style);
+                }
+            }
             Program::Files => {
                 if let Some(f) = self.files_ref(win.inst) {
                     f.draw(painter, content, style);

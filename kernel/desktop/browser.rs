@@ -71,6 +71,35 @@ pub struct Browser {
     width: u32,
     /// The viewport height, for paging and clamping the scroll.
     view_h: u32,
+    /// Which window this is (0 the first).
+    id: u8,
+}
+
+/// The network card serves one fetch at a time: the window running it.
+static mut NET_OWNER: u8 = NO_OWNER;
+const NO_OWNER: u8 = 255;
+
+fn net_owner() -> u8 {
+    // SAFETY: one desktop thread.
+    unsafe { NET_OWNER }
+}
+
+fn set_net_owner(id: u8) {
+    // SAFETY: one desktop thread.
+    unsafe { NET_OWNER = id };
+}
+
+/// The reply/download buffer, shared by every window: one fetch runs at a
+/// time, and a finished page is copied out of it.
+fn shared_big() -> Option<&'static mut [u8]> {
+    static mut BIG: usize = 0;
+    // SAFETY: one desktop thread; carved once, never freed.
+    unsafe {
+        if BIG == 0 {
+            BIG = crate::arena::ram().slice::<u8>(DOWNLOAD_MAX)?.as_mut_ptr() as usize;
+        }
+        Some(core::slice::from_raw_parts_mut(BIG as *mut u8, DOWNLOAD_MAX))
+    }
 }
 
 pub fn toolbar(c: Rect) -> Rect {
@@ -131,7 +160,38 @@ impl Browser {
             report_len: 0,
             width: 720,
             view_h: 400,
+            id: 0,
         }
+    }
+
+    /// The state for window `id` (after the first).
+    pub fn window(id: u8) -> Self {
+        let mut b = Self::new();
+        b.id = id;
+        b
+    }
+
+    /// Back to a fresh window, keeping its page memory.
+    pub fn reset(&mut self) {
+        if self.fetching.is_some() && net_owner() == self.id {
+            net::abandon();
+            set_net_owner(NO_OWNER);
+        }
+        let (page, id) = (self.page.take(), self.id);
+        *self = Self::window(id);
+        if let Some(p) = page {
+            p.source_len = 0;
+            self.page = Some(p);
+        }
+    }
+
+    /// A window closed: stop its fetch if it runs one.
+    pub fn closed(&mut self) {
+        if self.fetching.take().is_some() && net_owner() == self.id {
+            net::abandon();
+            set_net_owner(NO_OWNER);
+        }
+        self.pending = None;
     }
 
     fn set_status(&mut self, text: &[u8]) {
@@ -141,7 +201,9 @@ impl Browser {
     /// First open: claim the page storage and show the start page.
     pub fn opened(&mut self) {
         if self.page.is_none() {
-            self.page = web::page();
+            self.page = if self.id == 0 { web::page() } else { web::page_from_arena() };
+        }
+        if self.page.as_deref().is_some_and(|p| p.source_len == 0) {
             if self.page.is_some() {
                 self.go(b"about:home", false);
             } else {
@@ -172,8 +234,9 @@ impl Browser {
     /// Navigate: `about:` and `file://` pages at once; network addresses
     /// on the next frame, after the address bar and status show them.
     pub fn request(&mut self, url: &[u8], remember: bool) {
-        if self.fetching.take().is_some() {
+        if self.fetching.take().is_some() && net_owner() == self.id {
             net::abandon();
+            set_net_owner(NO_OWNER);
         }
         if starts(url, b"about:") || starts(url, b"file://") {
             return self.go(url, remember);
@@ -193,6 +256,12 @@ impl Browser {
     /// Called every desktop frame: advance a background fetch a slice, or
     /// start a deferred load. True when the window needs repainting.
     pub fn pump(&mut self) -> bool {
+        if self.fetching.is_some() && net_owner() != self.id {
+            // Another window started a load and took the network.
+            self.fetching = None;
+            self.set_status(b"Stopped: another Wander window is loading.");
+            return true;
+        }
         if let Some(f) = self.fetching {
             let in_big = self.big.is_some();
             let out: &mut [u8] = match (self.big.as_deref_mut(), self.page.as_deref_mut()) {
@@ -262,7 +331,7 @@ impl Browser {
         self.focus = None;
         let local = starts(trim(url), b"about:") || starts(trim(url), b"file://");
         if self.big.is_none() && (force_download || !local) {
-            self.big = crate::arena::ram().slice::<u8>(DOWNLOAD_MAX);
+            self.big = shared_big();
         }
         let big = &mut self.big;
         let mut target = [0u8; 256];
@@ -276,11 +345,12 @@ impl Browser {
                 n + copy(&mut target[n..], url)
             }
         };
-        if fetched.is_none() && self.fetching.take().is_some() {
+        if fetched.is_none() && self.fetching.take().is_some() && net_owner() == self.id {
             net::abandon();
         }
         let network = !(starts(&target[..len], b"about:") || starts(&target[..len], b"file://"));
         if network && fetched.is_none() {
+            set_net_owner(self.id);
             match net::begin(&target[..len]) {
                 Ok(()) => {
                     self.fetching = Some(Fetching { url: target, len, remember, download: force_download, redirects: 0, shown: usize::MAX });
@@ -359,6 +429,7 @@ impl Browser {
                         break;
                     }
                     // Follow it in the background too; history is already updated.
+                    set_net_owner(self.id);
                     match net::begin(&next[..n]) {
                         Ok(()) => {
                             self.fetching = Some(Fetching { url: next, len: n, remember: false, download: force_download, redirects: redirects + 1, shown: usize::MAX });
@@ -622,7 +693,10 @@ impl Browser {
 
     pub fn key(&mut self, key: Key) -> Reply {
         if key == Key::Escape && !self.editing && self.focus.is_none() && self.fetching.take().is_some() {
-            net::abandon();
+            if net_owner() == self.id {
+                net::abandon();
+                set_net_owner(NO_OWNER);
+            }
             let n = self.page.as_deref().map_or(0, |p| copy(&mut self.address, p.url()));
             self.address_len = n;
             self.set_status(b"Stopped.");
