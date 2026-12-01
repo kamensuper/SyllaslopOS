@@ -104,6 +104,19 @@ pub fn at(unix: i64, offset: i32) -> DateTime {
     }
 }
 
+/// The UNIX second a local DateTime stands for.
+pub fn unix_of(t: &DateTime) -> i64 {
+    days_from_civil(t.year, t.month, t.day) * 86_400
+        + i64::from(t.hour) * 3600
+        + i64::from(t.minute) * 60
+        + i64::from(t.second)
+        - i64::from(t.offset) * 60
+}
+
+/// World clocks shown by the Clock app: (name, fixed offset in minutes).
+/// London is shown at UTC+0 all year: no summer time.
+pub const WORLD: [(&str, i32); 3] = [("UTC", 0), ("London", 0), ("Tokyo", 9 * 60)];
+
 /// Keep an offset inside UTC-12..UTC+14 and on a 15-minute step.
 pub fn clamp_offset(offset: i32) -> i32 {
     (offset.clamp(MIN_OFFSET, MAX_OFFSET) / 15) * 15
@@ -361,6 +374,10 @@ mod tests {
         assert_eq!(clamp_offset(900), MAX_OFFSET);
         assert_eq!(clamp_offset(-800), MIN_OFFSET);
         assert_eq!(clamp_offset(187), 180);
+        assert_eq!(unix_of(&moscow), unix);
+        assert_eq!(unix_of(&kolkata), unix);
+        let tokyo = at(unix_of(&moscow), WORLD[2].1);
+        assert_eq!((tokyo.hour, tokyo.minute), (17, 58));
     }
 
     #[test]

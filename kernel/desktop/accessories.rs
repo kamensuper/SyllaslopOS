@@ -206,7 +206,8 @@ fn polar(cx: i32, cy: i32, step: u32, length: i32) -> (i32, i32) {
 
 pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<DateTime>) {
     painter.fill(area, FACE);
-    let r = (area.w.min(area.h.saturating_sub(64)) / 2).saturating_sub(8) as i32;
+    // Room under the dial: the readout, the date line and three world clocks.
+    let r = (area.w.min(area.h.saturating_sub(64 + 68)) / 2).saturating_sub(8) as i32;
     let cx = (area.x + area.w / 2) as i32;
     let cy = (area.y + 12) as i32 + r + 6;
     let top = (area.y + 12) as u32;
@@ -263,6 +264,26 @@ pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<DateTime>) {
     let note = note.text();
     let line = Rect::new(area.x, y + 30, area.w, SMALL.h);
     painter.text(canvas::centred(line, note, &SMALL), note, &SMALL, 1, MUTED_LIGHT, FACE);
+
+    // World clocks, at fixed offsets (no summer time).
+    let Some(t) = time else { return };
+    let unix = crate::time::unix_of(&t);
+    let top = y + 52;
+    painter.fill(Rect::new(area.x + 16, top - 4, area.w.saturating_sub(32), 1), SHADOW);
+    for (i, (name, offset)) in crate::time::WORLD.iter().enumerate() {
+        let there = crate::time::at(unix, *offset);
+        let row = Rect::new(area.x + 24, top + i as u32 * 18, area.w.saturating_sub(48), SMALL.h);
+        painter.text(row, name.as_bytes(), &SMALL, 1, DARK, FACE);
+        let mut buf = [0u8; 32];
+        let mut out = crate::time::Out::new(&mut buf);
+        let _ = crate::time::write_time(&mut out, &there, hour12, false);
+        if (there.year, there.month, there.day) != (t.year, t.month, t.day) {
+            let _ = core::fmt::Write::write_str(&mut out, if crate::time::unix_of(&there) >= 0 && (there.year, there.month, there.day) > (t.year, t.month, t.day) { " +1d" } else { " -1d" });
+        }
+        let text = out.text();
+        let w = canvas::text_width(text, &SMALL);
+        painter.text(Rect::new(row.right().saturating_sub(w), row.y, w, SMALL.h), text, &SMALL, 1, DARK, FACE);
+    }
 }
 
 fn scheme_group(content: Rect) -> Rect {

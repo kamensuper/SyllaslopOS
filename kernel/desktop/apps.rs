@@ -94,7 +94,7 @@ impl Program {
             Self::Terminal => (648, 430),
             Self::Monitor => (488, 360),
             Self::Calculator => (236, 316),
-            Self::Clock => (228, 268),
+            Self::Clock => (228, 336),
             Self::Appearance => (440, 476),
             Self::About => (420, 290),
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
