@@ -516,9 +516,36 @@ fn tab_rect(content: Rect, tab: usize) -> Rect {
     Rect::new(content.x + 8 + tab as u32 * 104, content.y + 8, 100, 24)
 }
 
+/// Where the display row starting at `start` ends: at the last space
+/// that fits in `cols`, or hard at `cols` for a word longer than a row.
+fn row_end(bytes: &[u8], start: usize, cols: usize) -> usize {
+    if bytes.len().saturating_sub(start) <= cols {
+        return bytes.len();
+    }
+    let window = &bytes[start..=start + cols];
+    match window.iter().rposition(|&b| b == b' ') {
+        Some(p) if p > 0 => start + p,
+        _ => start + cols,
+    }
+}
+
+/// The byte offsets where a line's display rows start, word-wrapped.
+fn row_starts(bytes: &[u8], cols: usize, out: &mut [usize; 32]) -> usize {
+    let (mut start, mut n) = (0, 0);
+    loop {
+        out[n] = start;
+        n += 1;
+        let end = row_end(bytes, start, cols.max(1));
+        if end >= bytes.len() || n == out.len() || start > 255 {
+            return n;
+        }
+        start = end + usize::from(bytes[end] == b' ');
+    }
+}
+
 fn chunk(bytes: &[u8], offset: usize, cols: usize) -> &[u8] {
     let start = offset.min(bytes.len());
-    &bytes[start..(start + cols).min(bytes.len())]
+    &bytes[start..row_end(bytes, start, cols.max(1))]
 }
 
 /// Wrap the console's current rows into display rows of `cols` bytes, as
@@ -531,19 +558,20 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
         return 0;
     }
     let pieces = |index: usize| {
-        console
-            .row(index)
-            .map_or(1, |line| line.bytes().len().max(1).div_ceil(cols))
+        let mut starts = [0usize; 32];
+        let n = console.row(index).map_or(1, |line| row_starts(line.bytes(), cols, &mut starts));
+        (starts, n)
     };
     let mut filled = 0;
     if console.view == View::Activity {
         let end = console.rows().saturating_sub(console.scroll);
         'lines: for index in (0..end).rev() {
-            for piece in (0..pieces(index)).rev() {
+            let (starts, n) = pieces(index);
+            for piece in (0..n).rev() {
                 if filled == capacity {
                     break 'lines;
                 }
-                out[filled] = (index as u8, (piece * cols) as u8);
+                out[filled] = (index as u8, starts[piece] as u8);
                 filled += 1;
             }
         }
@@ -555,11 +583,12 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
             console.scroll
         };
         'rows: for index in start..console.rows() {
-            for piece in 0..pieces(index) {
+            let (starts, n) = pieces(index);
+            for &start in &starts[..n] {
                 if filled == capacity {
                     break 'rows;
                 }
-                out[filled] = (index as u8, (piece * cols) as u8);
+                out[filled] = (index as u8, start as u8);
                 filled += 1;
             }
         }
@@ -740,8 +769,15 @@ mod tests {
         let count = visual_rows(&console, 20, 5, &mut rows);
         assert_eq!(
             &rows[..count],
-            &[(27, 20), (28, 0), (28, 20), (29, 0), (29, 20)]
+            &[(28, 8), (28, 28), (29, 0), (29, 8), (29, 28)]
         );
+        // Rows break after whole words; only a word longer than a row splits.
+        let line = b"CPU / IRQs masked / exceptions";
+        let mut starts = [0usize; 32];
+        let n = row_starts(line, 20, &mut starts);
+        assert_eq!(&starts[..n], &[0, 20]);
+        assert_eq!(chunk(line, 0, 20), b"CPU / IRQs masked /");
+        assert_eq!(chunk(line, 20, 20), b"exceptions");
         assert_eq!(visual_rows(&console, 20, 0, &mut rows), 0);
     }
 
