@@ -593,7 +593,7 @@ impl Server {
             return;
         }
         // The lowest free instance number for this program.
-        let Some(inst) = (0..super::apps::TERMINALS as u8)
+        let Some(inst) = (0..program.max_windows())
             .find(|&i| self.index_win(Win { program, inst: i }).is_none())
         else {
             return;

@@ -69,6 +69,22 @@ impl PartialEq<Program> for Win {
 
 /// Terminal windows open at once (each has its own shell).
 pub const TERMINALS: usize = 6;
+/// Windows open at once for the other programs that allow several.
+pub const EXTRA: usize = 4;
+
+/// Move `value` into the RAM arena for good (state for windows after the
+/// first, which would not fit on the boot stack many times over).
+fn place<T>(value: T) -> Option<&'static mut T> {
+    const { assert!(core::mem::align_of::<T>() <= 8) };
+    let words = core::mem::size_of::<T>().div_ceil(8).max(1);
+    let memory = crate::arena::ram().slice::<u64>(words)?;
+    let at = memory.as_mut_ptr().cast::<T>();
+    // SAFETY: fresh, aligned arena memory of the right size, never freed.
+    unsafe {
+        at.write(value);
+        Some(&mut *at)
+    }
+}
 
 /// The preference value for "the Image Viewer's picture".
 pub const PICTURE: u8 = 6;
@@ -89,9 +105,22 @@ impl Program {
         Self::Viewer,
     ];
 
-    /// Whether the program can have several windows open.
+    /// Whether the program can have several windows open. DOOM (one
+    /// game), the Media Player (one sound device), System Monitor,
+    /// Appearance and About stay single, as on other desktops; the Image
+    /// Viewer and Wander share large decode and network buffers, so they
+    /// stay single for now.
     pub fn multi(self) -> bool {
-        matches!(self, Self::Terminal)
+        matches!(self, Self::Terminal | Self::Files | Self::Editor | Self::Calculator | Self::Clock)
+    }
+
+    /// How many windows of the program may be open at once.
+    pub fn max_windows(self) -> u8 {
+        match self {
+            Self::Terminal => TERMINALS as u8,
+            p if p.multi() => EXTRA as u8,
+            _ => 1,
+        }
     }
 
     pub fn title(self) -> &'static str {
@@ -222,6 +251,10 @@ pub struct Apps {
     pub viewer: super::viewer::Viewer,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
+    /// Files, Text Editor and Calculator windows after the first.
+    more_files: [Option<&'static mut Files>; EXTRA],
+    more_editors: [Option<&'static mut Editor>; EXTRA],
+    more_calcs: [Option<&'static mut Calculator>; EXTRA],
     /// Terminal windows after the first: each its own console, in the arena.
     more: [Option<&'static mut Console>; TERMINALS],
     /// Each Terminal's mouse selection (anchor, end).
@@ -251,6 +284,9 @@ impl Apps {
             media: Media::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
+            more_files: [const { None }; EXTRA],
+            more_editors: [const { None }; EXTRA],
+            more_calcs: [const { None }; EXTRA],
             sel: [None; TERMINALS],
             last_key_ms: [0; TERMINALS],
             cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
@@ -294,6 +330,72 @@ impl Apps {
         match inst {
             0 => Some(&self.terminal),
             i => self.more.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    fn files_at(&mut self, inst: u8) -> Option<&mut Files> {
+        match inst {
+            0 => Some(&mut self.files),
+            i => self.more_files.get_mut(usize::from(i))?.as_deref_mut(),
+        }
+    }
+
+    fn editor_at(&mut self, inst: u8) -> Option<&mut Editor> {
+        match inst {
+            0 => Some(&mut self.editor),
+            i => self.more_editors.get_mut(usize::from(i))?.as_deref_mut(),
+        }
+    }
+
+    fn calc_at(&mut self, inst: u8) -> Option<&mut Calculator> {
+        match inst {
+            0 => Some(&mut self.calculator),
+            i => self.more_calcs.get_mut(usize::from(i))?.as_deref_mut(),
+        }
+    }
+
+    fn files_ref(&self, inst: u8) -> Option<&Files> {
+        match inst {
+            0 => Some(&self.files),
+            i => self.more_files.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    fn editor_ref(&self, inst: u8) -> Option<&Editor> {
+        match inst {
+            0 => Some(&self.editor),
+            i => self.more_editors.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    fn calc_ref(&self, inst: u8) -> Option<&Calculator> {
+        match inst {
+            0 => Some(&self.calculator),
+            i => self.more_calcs.get(usize::from(i))?.as_deref(),
+        }
+    }
+
+    /// A fresh state for window `inst` (after the first) of a program that
+    /// allows several; a slot used before is reset, keeping its memory.
+    fn new_window_state(&mut self, win: Win) {
+        let i = usize::from(win.inst);
+        if win.inst == 0 || i >= EXTRA {
+            return;
+        }
+        match win.program {
+            Program::Files => match self.more_files[i].as_deref_mut() {
+                Some(f) => *f = Files::new(),
+                None => self.more_files[i] = place(Files::new()),
+            },
+            Program::Editor => match self.more_editors[i].as_deref_mut() {
+                Some(e) => e.reset(),
+                None => self.more_editors[i] = place(Editor::new()),
+            },
+            Program::Calculator => match self.more_calcs[i].as_deref_mut() {
+                Some(c) => *c = Calculator::new(),
+                None => self.more_calcs[i] = place(Calculator::new()),
+            },
+            _ => {}
         }
     }
 
@@ -410,13 +512,22 @@ impl Apps {
             self.new_terminal(win.inst);
             self.scrollback(win.inst);
         }
+        self.new_window_state(win);
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
         }
         match program {
             Program::Browser => self.browser.opened(),
-            Program::Files => self.files.refresh(),
-            Program::Editor => self.editor.opened(),
+            Program::Files => {
+                if let Some(f) = self.files_at(win.inst) {
+                    f.refresh();
+                }
+            }
+            Program::Editor => {
+                if let Some(e) = self.editor_at(win.inst) {
+                    e.opened();
+                }
+            }
             Program::Media => self.media.opened(),
             _ => {}
         }
@@ -475,8 +586,16 @@ impl Apps {
     pub fn resized(&mut self, win: Win, content: Rect) {
         match win.program {
             Program::Browser => self.browser.resized(content),
-            Program::Files => self.files.resized(content),
-            Program::Editor => self.editor.resized(content),
+            Program::Files => {
+                if let Some(f) = self.files_at(win.inst) {
+                    f.resized(content);
+                }
+            }
+            Program::Editor => {
+                if let Some(e) = self.editor_at(win.inst) {
+                    e.resized(content);
+                }
+            }
             _ => {}
         }
     }
@@ -520,7 +639,7 @@ impl Apps {
                 self.monitor.select(tab, services);
                 Reply::Redraw
             }
-            Program::Calculator => self.calculator.key(key),
+            Program::Calculator => self.calc_at(win.inst).map_or(Reply::Ignored, |c| c.key(key)),
             Program::About => match key {
                 Key::Enter | Key::Escape => Reply::Close,
                 _ => Reply::Ignored,
@@ -533,14 +652,17 @@ impl Apps {
                 Reply::Ignored
             }
             Program::Browser => self.browser.key(key),
-            Program::Editor => self.editor.key(key),
+            Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.key(key)),
             Program::Media => self.media.key(key),
             Program::Viewer => {
                 let act = self.viewer.key(key);
                 self.viewer_act(act)
             }
             Program::Files => {
-                let open = self.files.key(key);
+                let Some(files) = self.files_at(win.inst) else {
+                    return Reply::Ignored;
+                };
+                let open = files.key(key);
                 self.launch(open)
             }
             Program::Clock | Program::Appearance => Reply::Ignored,
@@ -564,18 +686,24 @@ impl Apps {
                 }
                 None => Reply::Ignored,
             },
-            Program::Calculator => accessories::calculator_click(&mut self.calculator, content, x, y),
+            Program::Calculator => match self.calc_at(win.inst) {
+                Some(c) => accessories::calculator_click(c, content, x, y),
+                None => Reply::Ignored,
+            },
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
             Program::Browser => self.browser.click(content, x, y),
-            Program::Editor => self.editor.click(content, x, y),
+            Program::Editor => self.editor_at(win.inst).map_or(Reply::Ignored, |e| e.click(content, x, y)),
             Program::Media => self.media.click(content, x, y),
             Program::Viewer => {
                 let act = self.viewer.click(content, x, y);
                 self.viewer_act(act)
             }
             Program::Files => {
-                let open = self.files.click(content, x, y);
+                let Some(files) = self.files_at(win.inst) else {
+                    return Reply::Ignored;
+                };
+                let open = files.click(content, x, y);
                 self.launch(open)
             }
             _ => Reply::Ignored,
@@ -670,7 +798,11 @@ impl Apps {
                 }
             }
             Program::Monitor => monitor(painter, content, &self.monitor, style),
-            Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
+            Program::Calculator => {
+                if let Some(c) = self.calc_ref(win.inst) {
+                    accessories::calculator(painter, content, c, style);
+                }
+            }
             Program::Clock => accessories::clock(painter, content, clock),
             Program::Appearance => {
                 accessories::appearance_tabs(painter, content, self.appearance_page, style);
@@ -686,8 +818,16 @@ impl Apps {
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
             Program::Browser => self.browser.draw(painter, content, style),
-            Program::Files => self.files.draw(painter, content, style),
-            Program::Editor => self.editor.draw(painter, content, style),
+            Program::Files => {
+                if let Some(f) = self.files_ref(win.inst) {
+                    f.draw(painter, content, style);
+                }
+            }
+            Program::Editor => {
+                if let Some(e) = self.editor_ref(win.inst) {
+                    e.draw(painter, content, style);
+                }
+            }
             Program::Media => self.media.draw(painter, content, style),
             Program::Viewer => self.viewer.draw(painter, content, style),
         }

@@ -26,7 +26,8 @@ fn buffer() -> Option<&'static mut Buffer> {
     static BUF: Cell = Cell(UnsafeCell::new([0; TEXT]));
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::AcqRel) {
-        return None;
+        // Further Editor windows get their text from the RAM arena.
+        return crate::arena::ram().slice::<u8>(TEXT)?.try_into().ok();
     }
     Some(unsafe { &mut *BUF.0.get() })
 }
@@ -68,6 +69,13 @@ fn copy(dst: &mut [u8], src: &[u8]) -> usize {
 }
 
 impl Editor {
+    /// Start over as a new, empty document, keeping the text memory.
+    pub fn reset(&mut self) {
+        let text = self.text.take();
+        *self = Self::new();
+        self.text = text;
+    }
+
     pub fn new() -> Self {
         Self {
             text: None,
