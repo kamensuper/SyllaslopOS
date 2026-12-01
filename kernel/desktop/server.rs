@@ -428,6 +428,7 @@ impl Server {
             tasks: self.tasks(),
             focused: self.focused(),
             clock: self.clock,
+            wallpaper: self.apps.wallpaper,
         };
         dock::draw(&mut painter, self.screen, &style, &view);
         if let Some(context) = self.context {

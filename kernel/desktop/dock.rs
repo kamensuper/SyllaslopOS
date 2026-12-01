@@ -63,6 +63,49 @@ pub struct DockView {
     pub tasks: [Option<Program>; Program::ALL.len()],
     pub focused: Option<Program>,
     pub clock: Option<Time>,
+    /// What shows through the glass.
+    pub wallpaper: canvas::Wallpaper,
+}
+
+/// The smoke the Dock's glass is tinted with, and how strongly.
+const SMOKE: Color = Color(16, 18, 28);
+const TINT: u8 = 178;
+/// Text and glyphs on the glass.
+const GLASS_INK: Color = Color(236, 236, 242);
+const GLASS_DIM: Color = Color(170, 172, 186);
+
+/// The glass at (x, y): the wallpaper behind it, smoked, with a sheen on
+/// the half facing the light. Windows never pass under the Dock, so the
+/// wallpaper is all that can be behind it.
+fn glass(screen: Rect, bar: Rect, wallpaper: canvas::Wallpaper, x: u32, y: u32) -> Color {
+    let prefs = super::prefs::get();
+    let behind = match (wallpaper.photo(), prefs.custom_wall) {
+        (Some(photo), false) => {
+            let map = photo.mapping(screen, super::photo::Scale::of(prefs.scale));
+            photo.at(&map, x, y).unwrap_or_else(|| photo.matte())
+        }
+        _ => wallpaper.at(screen, y),
+    };
+    let smoked = mix(behind, SMOKE, TINT);
+    let row = y.saturating_sub(bar.y);
+    let half = bar.h / 2;
+    if row < half {
+        mix(smoked, Color(255, 255, 255), (22 * (half - row) / half.max(1)) as u8)
+    } else {
+        smoked
+    }
+}
+
+/// The glass tone of row `y`, for anti-aliased edges drawn on it.
+fn glass_row(screen: Rect, bar: Rect, wallpaper: canvas::Wallpaper, y: u32) -> Color {
+    let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+    for i in 0..8 {
+        let c = glass(screen, bar, wallpaper, bar.w * (2 * i + 1) / 16, y);
+        r += c.0 as u32;
+        g += c.1 as u32;
+        b += c.2 as u32;
+    }
+    Color((r / 8) as u8, (g / 8) as u8, (b / 8) as u8)
 }
 
 pub fn bar(screen: Rect) -> Rect {
@@ -118,36 +161,47 @@ pub fn menu_item(screen: Rect, index: usize) -> Rect {
 pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockView) {
     let bar = bar(screen);
     if painter.visible(bar) {
-        painter.gradient(bar, FACE_TOP, FACE_BOTTOM);
-        if bar.y == 0 {
-            painter.fill(Rect::new(0, 0, bar.w, 1), SHEEN);
-            painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SOFT_LINE);
-            painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), LINE);
-        } else {
-            painter.fill(Rect::new(0, bar.y, bar.w, 1), LINE);
-            painter.fill(Rect::new(0, bar.y + 1, bar.w, 1), SHEEN);
+        let wall = view.wallpaper;
+        let clip = painter.clip.intersect(bar);
+        let mut line = [Color(0, 0, 0); 256];
+        for y in clip.y..clip.bottom() {
+            let mut x = clip.x;
+            while x < clip.right() {
+                let n = (clip.right() - x).min(256);
+                for i in 0..n {
+                    line[i as usize] = glass(screen, bar, wall, x + i, y);
+                }
+                painter.pixels(x, y, &line[..n as usize]);
+                x += n;
+            }
         }
+        // A bright rim on the edge facing the desktop, a dark one outside.
+        let (rim, outer) = if bar.y == 0 { (bar.bottom() - 1, bar.y) } else { (bar.y, bar.bottom() - 1) };
+        painter.fill(Rect::new(0, rim, bar.w, 1), Color(120, 124, 140));
+        painter.fill(Rect::new(0, outer, bar.w, 1), Color(4, 4, 8));
+        let back = |y: u32| glass_row(screen, bar, wall, y);
 
+        // The launcher: the Syllaslop planet and the wordmark, lit with
+        // the accent while its menu is open.
         let button = launcher(screen);
-        let open = view.menu.is_some();
-        let (top, bottom) = if open {
-            (mix(MENU_FACE, style.select, 50), mix(FACE_BOTTOM, style.select, 80))
-        } else {
-            (MENU_FACE, FACE_BOTTOM)
-        };
-        theme::rounded(painter, button, SOFT_LINE, top, bottom);
-        let back = theme::rounded_back(button, top, bottom);
-        icons::draw(painter, Icon::Logo, button.x + 6, button.y + 5, 16, &back);
+        if view.menu.is_some() {
+            theme::rounded(painter, button, mix(style.select, SMOKE, 60), mix(style.select, SHEEN, 50), style.select);
+        }
+        let lit = theme::rounded_back(button, mix(style.select, SHEEN, 50), style.select);
+        let back_l: &dyn Fn(u32) -> Color = if view.menu.is_some() { &lit } else { &back };
+        canvas::emblem(painter, (button.x + 14) as i32, (button.y + button.h / 2) as i32, 7, back_l);
         painter.label(
-            Rect::new(button.x + 28, button.y + 5, button.w - 32, SMALL.h),
+            Rect::new(button.x + 30, button.y + (button.h - SMALL.h) / 2 + 1, button.w - 32, SMALL.h),
             b"Syllaslop",
             &SMALL,
-            INK,
-            None,
-            false,
-            &back,
+            GLASS_INK,
+            Some(Color(0, 0, 0)),
+            true,
+            back_l,
         );
+        painter.fill(Rect::new(button.right() + 5, bar.y + 8, 1, bar.h - 16), Color(70, 72, 88));
 
+        // Tasks: every open window, lit when focused, with a running pip.
         let count = view.tasks.iter().flatten().count();
         for (slot, &program) in view.tasks.iter().flatten().enumerate() {
             let rect = task(screen, slot, count);
@@ -155,35 +209,35 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
                 continue;
             }
             let focused = view.focused == Some(program);
-            let (top, bottom, edge) = if focused {
-                (MENU_FACE, WELL, SOFT_LINE)
-            } else {
-                (FACE_TOP, FACE_BOTTOM, mix(SOFT_LINE, FACE_BOTTOM, 110))
-            };
-            theme::rounded(painter, rect, edge, top, bottom);
-            if focused {
-                // The focused window's task carries the scheme's accent.
-                painter.fill(
-                    Rect::new(rect.x + 4, rect.bottom() - 3, rect.w.saturating_sub(8), 2),
-                    style.select,
-                );
-            }
-            let back = theme::rounded_back(rect, top, bottom);
-            icons::draw(painter, Icon::of(program), rect.x + 5, rect.y + 5, 16, &back);
+            let tile_top = mix(back(rect.y), SHEEN, if focused { 70 } else { 24 });
+            let tile_bottom = mix(back(rect.bottom()), SHEEN, if focused { 30 } else { 6 });
+            theme::rounded(painter, rect, if focused { Color(150, 154, 172) } else { Color(64, 66, 80) }, tile_top, tile_bottom);
+            let inside = theme::rounded_back(rect, tile_top, tile_bottom);
+            icons::draw(painter, Icon::of(program), rect.x + 6, rect.y + (rect.h - 16) / 2, 16, &inside);
             painter.label(
-                Rect::new(rect.x + 26, rect.y + 5, rect.w.saturating_sub(30), SMALL.h),
+                Rect::new(rect.x + 28, rect.y + (rect.h - SMALL.h) / 2 + 1, rect.w.saturating_sub(34), SMALL.h),
                 program.title().as_bytes(),
                 &SMALL,
-                INK,
-                None,
-                false,
-                &back,
+                if focused { Color(255, 255, 255) } else { GLASS_DIM },
+                Some(Color(0, 0, 0)),
+                focused,
+                &inside,
             );
+            // The pip: accent and wide for the focused window, a dot for others.
+            let pip_y = if bar.y == 0 { rect.bottom() + 1 } else { rect.y - 3 };
+            if focused {
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 9, pip_y, 18, 2), style.select);
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 5, pip_y, 10, 2), mix(style.select, SHEEN, 120));
+            } else {
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 1, pip_y, 3, 2), GLASS_DIM);
+            }
         }
 
+        // The tray: a recessed well with the clock.
         let tray = clock(screen);
-        let (top, bottom) = (WELL, mix(WELL, SHEEN, 90));
-        theme::rounded(painter, tray, SOFT_LINE, top, bottom);
+        let (top, bottom) = (mix(SMOKE, Color(0, 0, 0), 120), mix(SMOKE, Color(40, 44, 60), 120));
+        theme::rounded(painter, tray, Color(2, 2, 6), top, bottom);
+        painter.fill(Rect::new(tray.x + 2, tray.bottom() - 1, tray.w - 4, 1), Color(96, 100, 118));
         let label = match view.clock {
             Some(time) => Line::format(
                 Tone::Text,
@@ -192,8 +246,9 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             None => Line::format(Tone::Text, format_args!("--:--")),
         };
         let text = label.bytes();
-        let back = theme::rounded_back(tray, top, bottom);
-        painter.label(canvas::centred(tray, text, &SMALL), text, &SMALL, INK, None, false, &back);
+        let back_t = theme::rounded_back(tray, top, bottom);
+        let at = canvas::centred(tray, text, &SMALL);
+        painter.label(Rect::new(at.x, at.y + 1, at.w + 2, at.h), text, &SMALL, Color(250, 226, 160), None, true, &back_t);
     }
 
     let Some(selected) = view.menu else {
