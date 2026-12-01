@@ -6,8 +6,47 @@ pub mod hmac;
 pub mod x25519;
 pub mod chacha;
 pub mod aes;
+pub mod bignum;
+pub mod rsa;
+pub mod ecdsa;
 #[cfg(test)]
 mod aead_tests;
+
+use sha2::{Hash as _, Sha256, Sha384, Sha512};
+
+/// The hashes certificate and handshake signatures use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HashAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashAlg {
+    pub fn len(self) -> usize {
+        match self {
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
+
+    /// Hash the concatenation of `parts` into `out[..len()]`.
+    pub fn digest(self, parts: &[&[u8]], out: &mut [u8]) {
+        fn run<H: sha2::Hash>(parts: &[&[u8]], out: &mut [u8]) {
+            let mut h = H::new();
+            for p in parts {
+                h.update(p);
+            }
+            h.finish(out);
+        }
+        match self {
+            Self::Sha256 => run::<Sha256>(parts, out),
+            Self::Sha384 => run::<Sha384>(parts, out),
+            Self::Sha512 => run::<Sha512>(parts, out),
+        }
+    }
+}
 
 /// Compare two byte strings without an early exit, so the time taken does
 /// not reveal where they first differ.
