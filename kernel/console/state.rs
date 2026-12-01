@@ -57,6 +57,8 @@ impl Write for Line {
         for byte in text.bytes().take(LINE - self.len) {
             self.buf[self.len] = if byte.is_ascii_graphic() || byte == b' ' {
                 byte
+            } else if byte == b'\t' {
+                b' '
             } else {
                 b'?'
             };
@@ -295,6 +297,13 @@ pub struct Console {
     pub fresh: usize,
     /// The working folder for the file commands.
     pub cwd: super::unix::Path,
+    /// While set (inside a pipeline or redirection), text lines go here
+    /// instead of the screen; Muted and Error lines still show.
+    pub capture: Option<super::unix::Capture>,
+    /// The previous pipeline stage's output, for commands that read input.
+    pub stdin: Option<super::unix::Input>,
+    /// Set when the last command reported an error (or `false`/`grep` failed).
+    pub failed: bool,
 }
 
 impl Console {
@@ -315,6 +324,9 @@ impl Console {
             draft: Edit::EMPTY,
             fresh: 0,
             cwd: super::unix::Path::ROOT,
+            capture: None,
+            stdin: None,
+            failed: false,
         }
     }
 
@@ -335,6 +347,15 @@ impl Console {
     }
 
     pub fn log(&mut self, tone: Tone, args: fmt::Arguments<'_>) {
+        if tone == Tone::Error {
+            self.failed = true;
+        }
+        if !matches!(tone, Tone::Error | Tone::Muted) {
+            if let Some(capture) = self.capture.as_mut() {
+                capture.line(args);
+                return;
+            }
+        }
         self.log.push(Line::format(tone, args));
         self.fresh += 1;
     }

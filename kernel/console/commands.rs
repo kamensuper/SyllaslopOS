@@ -402,7 +402,7 @@ pub static REGISTRY: &[Command] = &[
     ),
     cmd(
         "cat",
-        "cat [-n] file ...",
+        "cat [-n] [file ...]",
         "Print files; -n numbers the lines",
         Args::Text,
         Need::Base,
@@ -410,7 +410,7 @@ pub static REGISTRY: &[Command] = &[
     ),
     cmd(
         "head",
-        "head [-n lines] file ...",
+        "head [-n lines] [file ...]",
         "Print the first lines of files (10)",
         Args::Text,
         Need::Base,
@@ -418,7 +418,7 @@ pub static REGISTRY: &[Command] = &[
     ),
     cmd(
         "tail",
-        "tail [-n lines] file",
+        "tail [-n lines] [file]",
         "Print the last lines of a file (10)",
         Args::Text,
         Need::Base,
@@ -426,7 +426,7 @@ pub static REGISTRY: &[Command] = &[
     ),
     cmd(
         "wc",
-        "wc file ...",
+        "wc [-l] [-w] [-c] [file ...]",
         "Count lines, words and bytes",
         Args::Text,
         Need::Base,
@@ -434,7 +434,7 @@ pub static REGISTRY: &[Command] = &[
     ),
     cmd(
         "grep",
-        "grep [-i] [-v] [-n] [-c] text file ...",
+        "grep [-i] [-v] [-n] [-c] text [file ...]",
         "Print lines containing text",
         Args::Text,
         Need::Base,
@@ -552,9 +552,131 @@ pub static REGISTRY: &[Command] = &[
         Need::Base,
         unix::hostname,
     ),
+    cmd(
+        "sort",
+        "sort [-r] [-n] [-u] [file]",
+        "Sort lines; -r reverse, -n by number, -u drop repeats",
+        Args::Text,
+        Need::Base,
+        unix::sort,
+    ),
+    cmd(
+        "uniq",
+        "uniq [-c] [file]",
+        "Drop repeated neighbouring lines; -c counts them",
+        Args::Text,
+        Need::Base,
+        unix::uniq,
+    ),
+    cmd(
+        "tr",
+        "tr [-d] set1 [set2]",
+        "Swap or delete characters in piped text (a-z ranges)",
+        Args::Text,
+        Need::Base,
+        unix::tr,
+    ),
+    cmd(
+        "cut",
+        "cut -d char -f list [file]",
+        "Pick fields (or -c characters) from each line",
+        Args::Text,
+        Need::Base,
+        unix::cut,
+    ),
+    cmd(
+        "sed",
+        "sed [-n] script [file]",
+        "Edit lines: s/old/new/[g], Np, Nd, /text/p, /text/d",
+        Args::Text,
+        Need::Base,
+        unix::sed,
+    ),
+    cmd(
+        "rev",
+        "rev [file]",
+        "Reverse each line",
+        Args::Text,
+        Need::Base,
+        unix::rev,
+    ),
+    cmd(
+        "tee",
+        "tee [-a] file",
+        "Save piped text to a file and pass it on",
+        Args::Text,
+        Need::Base,
+        unix::tee,
+    ),
+    cmd(
+        "seq",
+        "seq [first [step]] last",
+        "Count from first to last",
+        Args::Text,
+        Need::Base,
+        unix::seq,
+    ),
+    cmd(
+        "yes",
+        "yes [text]",
+        "Repeat a line (1000 times here)",
+        Args::Text,
+        Need::Base,
+        unix::yes,
+    ),
+    cmd(
+        "basename",
+        "basename path [suffix]",
+        "Print the last part of a path",
+        Args::Text,
+        Need::Base,
+        unix::basename,
+    ),
+    cmd(
+        "dirname",
+        "dirname path",
+        "Print the folder part of a path",
+        Args::Text,
+        Need::Base,
+        unix::dirname,
+    ),
+    cmd(
+        "true",
+        "true",
+        "Do nothing, successfully (for && and ||)",
+        Args::Text,
+        Need::Base,
+        unix::r#true,
+    ),
+    cmd(
+        "false",
+        "false",
+        "Do nothing, and fail (for && and ||)",
+        Args::Text,
+        Need::Base,
+        unix::r#false,
+    ),
+    cmd(
+        "sleep",
+        "sleep seconds",
+        "Wait up to 10 seconds",
+        Args::Text,
+        Need::Base,
+        unix::sleep,
+    ),
 ];
 
+/// Run a command line: one command, or a shell line with pipes,
+/// redirection and `;` / `&&` / `||` (see `unix::shell`).
 pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {
+    if unix::is_shell(text) {
+        return unix::shell(console, services, text);
+    }
+    console.failed = false;
+    run_single(console, services, text)
+}
+
+pub(super) fn run_single(console: &mut Console, services: &Services, text: &str) -> Change {
     let end = text.find(' ').unwrap_or(text.len());
     let (name, rest) = text.split_at(end);
     let argument = rest.trim_ascii();
