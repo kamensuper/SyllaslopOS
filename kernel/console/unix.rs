@@ -244,8 +244,22 @@ fn no_disk(c: &mut Console) -> Change {
     Change::Report
 }
 
+/// What a file error says, in the words Unix tools use.
+fn unix_message(e: Error) -> &'static str {
+    match e {
+        Error::Io => "Input/output error",
+        Error::NotFound => "No such file or directory",
+        Error::Exists => "File exists",
+        Error::Full => "No space left on device",
+        Error::BadName => "Invalid file name",
+        Error::NotEmpty => "Directory not empty",
+        Error::NotADirectory => "Not a directory",
+    }
+}
+
 fn fail(c: &mut Console, what: &str, e: Error) {
-    c.log(Tone::Error, format_args!("{what}: {}", e.message()));
+    let cmd = c.current;
+    c.log(Tone::Error, format_args!("{cmd}: {what}: {}", unix_message(e)));
 }
 
 fn too_long(c: &mut Console, what: &str) {
@@ -405,7 +419,8 @@ fn with_file(
             false
         }
         Some(Err(Error::NotADirectory)) => {
-            c.log(Tone::Error, format_args!("{arg}: is a folder or not a file."));
+            let cmd = c.current;
+            c.log(Tone::Error, format_args!("{cmd}: {arg}: Is a directory"));
             true
         }
         Some(Err(e)) => {
@@ -444,7 +459,7 @@ pub fn cd(c: &mut Console, _: &Services, args: &str) -> Change {
             Change::Report
         }
         Some(Ok((_, e))) if !e.dir => {
-            c.log(Tone::Error, format_args!("{arg}: not a folder."));
+            c.log(Tone::Error, format_args!("cd: {arg}: Not a directory"));
             Change::Report
         }
         Some(Ok((path, _))) => {
@@ -516,6 +531,56 @@ impl Row {
     }
 }
 
+/// Names in columns that fit the window, filled top to bottom, as GNU
+/// `ls` lays them out; folders in bold blue.
+fn grid(c: &mut Console, items: &[Entry]) {
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    let width = c.width.get().clamp(20, 200);
+    let len = |i: usize| items[i].name().len();
+    let mut widths = [0usize; 64];
+    let mut cols = n.min(widths.len());
+    let rows = loop {
+        let rows = n.div_ceil(cols);
+        let used = n.div_ceil(rows);
+        let mut total = 0;
+        for col in 0..used {
+            widths[col] = (col * rows..((col + 1) * rows).min(n)).map(len).max().unwrap_or(0);
+            total += widths[col] + if col + 1 < used { 2 } else { 0 };
+        }
+        if total <= width || cols == 1 {
+            cols = used;
+            break rows;
+        }
+        cols -= 1;
+    };
+    for r in 0..rows {
+        let mut row = Row { buf: [0; 4 * WIDTH], len: 0, shown: 0 };
+        for col in 0..cols {
+            let i = col * rows + r;
+            if i >= n {
+                break;
+            }
+            let e = &items[i];
+            if e.dir {
+                row.put(FOLDER_ON, false);
+            }
+            row.put(e.name(), true);
+            if e.dir {
+                row.put(FOLDER_OFF, false);
+            }
+            if (col + 1) * rows + r < n {
+                for _ in 0..widths[col] - e.name().len() + 2 {
+                    row.put(b" ", true);
+                }
+            }
+        }
+        row.flush(c);
+    }
+}
+
 fn long_entry(c: &mut Console, e: &Entry) {
     if e.dir {
         c.log(Tone::Accent, format_args!("d {:>10}  {}/", "-", Text(e.name())));
@@ -565,13 +630,13 @@ pub fn ls(c: &mut Console, _: &Services, args: &str) -> Change {
                     long_entry(c, item);
                 } else if c.capture.is_some() {
                     c.log(Tone::Text, format_args!("{}", Text(item.name())));
-                } else {
-                    row.add(c, item.name(), item.dir);
                 }
+            }
+            if !long && c.capture.is_none() {
+                grid(c, &items[..n]);
             }
             row.flush(c);
             if n == 0 {
-                c.log(Tone::Muted, format_args!("(empty folder)"));
             } else if total > n {
                 c.log(Tone::Muted, format_args!("... and {} more", total - n));
             }
@@ -601,7 +666,7 @@ pub fn cat(c: &mut Console, _: &Services, args: &str) -> Change {
             let mut text = false;
             let ok = with_file(c, arg, &mut |c, fs, e| {
                 if binary(fs, e)? {
-                    c.log(Tone::Muted, format_args!("{arg}: a binary file ({} bytes); try hexdump.", e.size));
+                    c.log(Tone::Muted, format_args!("cat: {arg}: binary file ({} bytes), see hexdump", e.size));
                 } else {
                     text = true;
                 }
@@ -970,7 +1035,8 @@ fn copy_command(c: &mut Console, args: &str, remove: bool) -> Change {
         Some(Err(e)) => fail(c, a, e),
         Some(Ok(Moved::Done)) => {}
         Some(Ok(Moved::Folder)) => {
-            c.log(Tone::Error, format_args!("{a}: is a folder; only files can be copied or moved."));
+            let cmd = c.current;
+            c.log(Tone::Error, format_args!("{cmd}: {a}: Is a directory (folders cannot be copied yet)"));
         }
         Some(Ok(Moved::Same)) => c.log(Tone::Error, format_args!("{a} and {b} are the same file.")),
         Some(Ok(Moved::TooBig(size))) => c.log(
@@ -1016,9 +1082,15 @@ fn each_entry(
         });
         match done {
             None => return no_disk(c),
-            Some(Err(Error::BadName)) => c.log(Tone::Error, format_args!("{arg}: the top folder cannot be removed.")),
+            Some(Err(Error::BadName)) => {
+                let cmd = c.current;
+                c.log(Tone::Error, format_args!("{cmd}: {arg}: cannot remove the root folder"))
+            }
             Some(Err(e)) => fail(c, arg, e),
-            Some(Ok(false)) => c.log(Tone::Error, format_args!("{arg}: {folder_problem}")),
+            Some(Ok(false)) => {
+                let cmd = c.current;
+                c.log(Tone::Error, format_args!("{cmd}: {arg}: {folder_problem}"))
+            }
             Some(Ok(true)) => {}
         }
     }
@@ -1032,7 +1104,7 @@ pub fn rm(c: &mut Console, _: &Services, args: &str) -> Change {
     if p.len == 0 {
         return usage(c, "rm file ...");
     }
-    each_entry(c, &p, &mut |fs, _, e| fs.remove(&e), "is a folder; use rmdir.", false)
+    each_entry(c, &p, &mut |fs, _, e| fs.remove(&e), "Is a directory", false)
 }
 
 pub fn rmdir(c: &mut Console, _: &Services, args: &str) -> Change {
@@ -1042,7 +1114,7 @@ pub fn rmdir(c: &mut Console, _: &Services, args: &str) -> Change {
     if p.len == 0 {
         return usage(c, "rmdir folder ...");
     }
-    each_entry(c, &p, &mut |fs, _, e| fs.remove(&e), "is a file; use rm.", true)
+    each_entry(c, &p, &mut |fs, _, e| fs.remove(&e), "Not a directory", true)
 }
 
 pub fn mkdir(c: &mut Console, _: &Services, args: &str) -> Change {
@@ -1168,10 +1240,10 @@ pub fn cmp(c: &mut Console, _: &Services, args: &str) -> Change {
         None => return no_disk(c),
         Some(Err((which, Error::NotADirectory))) => {
             let name = if which == 0 { a } else { b };
-            c.log(Tone::Error, format_args!("{name}: is a folder."));
+            c.log(Tone::Error, format_args!("slc: {name}: Is a directory"));
         }
         Some(Err((which, e))) => fail(c, if which == 0 { a } else { b }, e),
-        Some(Ok(None)) => c.log(Tone::Muted, format_args!("The files are identical.")),
+        Some(Ok(None)) => {}
         Some(Ok(Some((byte, line, 2)))) => {
             c.log(Tone::Text, format_args!("{a} {b} differ: byte {byte}, line {line}"));
         }
@@ -1355,7 +1427,7 @@ pub fn find(c: &mut Console, _: &Services, args: &str) -> Change {
     });
     match done {
         None => return no_disk(c),
-        Some(Err(Error::NotADirectory)) => c.log(Tone::Error, format_args!("{start}: not a folder.")),
+        Some(Err(Error::NotADirectory)) => c.log(Tone::Error, format_args!("find: {start}: Not a directory")),
         Some(Err(e)) => fail(c, start, e),
         Some(Ok(())) => {}
     }
@@ -1431,7 +1503,6 @@ pub fn whoami(c: &mut Console, _: &Services, args: &str) -> Change {
         return usage(c, "whoami");
     }
     c.log(Tone::Text, format_args!("root"));
-    c.log(Tone::Muted, format_args!("SyllaslopOS has one user, with full access to everything."));
     Change::Report
 }
 
@@ -1821,7 +1892,7 @@ fn load(c: &mut Console, name: &str, at: usize) -> Option<usize> {
             None
         }
         Some(Err(Error::NotADirectory)) => {
-            c.log(Tone::Error, format_args!("{name}: is a folder."));
+            c.log(Tone::Error, format_args!("slc: {name}: Is a directory"));
             None
         }
         Some(Err(e)) => {
@@ -1876,7 +1947,7 @@ fn save(c: &mut Console, name: &str, data: &[u8], append: bool) -> bool {
             false
         }
         Some(Err(Error::Exists)) => {
-            c.log(Tone::Error, format_args!("{name}: is a folder."));
+            c.log(Tone::Error, format_args!("slc: {name}: Is a directory"));
             false
         }
         Some(Err(e)) => {
@@ -1919,7 +1990,10 @@ fn whole_file(c: &mut Console, arg: &str, run: &mut dyn FnMut(&mut Console, &[u8
             None => {
                 no_disk(c);
             }
-            Some(Err(Error::NotADirectory)) => c.log(Tone::Error, format_args!("{arg}: is a folder.")),
+            Some(Err(Error::NotADirectory)) => {
+                let cmd = c.current;
+                c.log(Tone::Error, format_args!("{cmd}: {arg}: Is a directory"))
+            }
             Some(Err(e)) => fail(c, arg, e),
             Some(Ok(None)) => c.log(Tone::Error, format_args!("{arg}: larger than {} MiB.", COPY_MAX >> 20)),
             Some(Ok(Some(n))) => run(c, &buf[..n]),
@@ -2457,9 +2531,7 @@ pub fn yes(c: &mut Console, _: &Services, args: &str) -> Change {
     for _ in 0..MAX {
         c.log(Tone::Text, format_args!("{text}"));
     }
-    if c.capture.is_none() {
-        c.log(Tone::Muted, format_args!("yes stops after {MAX} lines here."));
-    }
+
     Change::Report
 }
 
@@ -2607,16 +2679,13 @@ pub fn exec(c: &mut Console, words: &[&str]) -> Change {
         show(c, Tone::Text, &pending[..len]);
     }
     match result {
-        Err(e) => c.log(Tone::Error, format_args!("{name}: {e}")),
+        Err(e) => c.log(Tone::Error, format_args!("slc: {name}: {e}")),
         Ok(ran) => match ran.outcome {
             crate::user::Outcome::Exited(0) => {}
-            crate::user::Outcome::Exited(code) => {
-                c.failed = true;
-                c.log(Tone::Muted, format_args!("{name} exited with status {code}"));
-            }
+            // Like a shell: a non-zero status is silent but fails && chains.
+            crate::user::Outcome::Exited(_) => c.failed = true,
             crate::user::Outcome::Faulted => {
-                c.log(Tone::Error, format_args!("{name} (process {}): {}", ran.pid, Text(ran.message())));
-                c.log(Tone::Muted, format_args!("The program was stopped; the system is fine."));
+                c.log(Tone::Error, format_args!("{name}: {}", Text(ran.message())));
             }
         },
     }
@@ -2692,30 +2761,30 @@ mod tests {
         assert_eq!(out(&mut c, "grep -c fish poem.txt"), ["4"]);
         assert_eq!(out(&mut c, "grep -v o poem.txt"), ["red fish", "blue fish"]);
         assert!(out(&mut c, "cp poem.txt copy.txt").is_empty());
-        assert_eq!(out(&mut c, "cmp poem.txt copy.txt"), ["The files are identical."]);
+        assert!(out(&mut c, "cmp poem.txt copy.txt").is_empty());
         assert_eq!(out(&mut c, "cp poem.txt ./POEM.TXT"), ["poem.txt and ./POEM.TXT are the same file."]);
         assert!(out(&mut c, "mkdir -p sub/deeper").is_empty());
         assert!(out(&mut c, "mv copy.txt sub").is_empty());
-        assert_eq!(out(&mut c, "ls"), ["\x1b[1;34msub/\x1b[0m  poem.txt"]);
+        assert_eq!(out(&mut c, "ls"), ["\x1b[1;34msub\x1b[0m  poem.txt"]);
         assert_eq!(out(&mut c, "ls -l sub"), [std::format!("d {:>10}  deeper/", "-"), std::format!("- {:>10}  copy.txt", 38)]);
         assert!(out(&mut c, "cd sub").is_empty());
         assert_eq!(out(&mut c, "head -1 ../poem.txt"), ["one fish"]);
         assert!(out(&mut c, "touch \"new file.txt\"").is_empty());
         assert_eq!(out(&mut c, "find /unix-a -name *.TXT").len(), 3);
         assert_eq!(out(&mut c, "find").len(), 4);
-        assert_eq!(out(&mut c, "rmdir ..")[0], "..: The folder is not empty.");
-        assert_eq!(out(&mut c, "rm deeper"), ["deeper: is a folder; use rmdir."]);
+        assert_eq!(out(&mut c, "rmdir ..")[0], "rmdir: ..: Directory not empty");
+        assert_eq!(out(&mut c, "rm deeper"), ["rm: deeper: Is a directory"]);
         assert!(out(&mut c, "rm copy.txt \"new file.txt\"").is_empty());
         assert!(out(&mut c, "rmdir deeper").is_empty());
-        assert_eq!(out(&mut c, "ls"), ["(empty folder)"]);
-        assert_eq!(out(&mut c, "cat nope.txt"), ["nope.txt: No such file or folder."]);
-        assert_eq!(out(&mut c, "cd ../poem.txt"), ["../poem.txt: not a folder."]);
-        assert_eq!(out(&mut c, "cat ."), [".: is a folder or not a file."]);
+        assert!(out(&mut c, "ls").is_empty());
+        assert_eq!(out(&mut c, "cat nope.txt"), ["cat: nope.txt: No such file or directory"]);
+        assert_eq!(out(&mut c, "cd ../poem.txt"), ["cd: ../poem.txt: Not a directory"]);
+        assert_eq!(out(&mut c, "cat ."), ["cat: .: Is a directory"]);
         assert!(out(&mut c, "cd").is_empty());
         assert_eq!(out(&mut c, "pwd"), ["/"]);
         assert!(out(&mut c, "mv /unix-a/poem.txt /unix-a/sub/moved.txt").is_empty());
         assert_eq!(out(&mut c, "ls /unix-a/sub"), ["moved.txt"]);
-        assert_eq!(out(&mut c, "rm /"), ["/: the top folder cannot be removed."]);
+        assert_eq!(out(&mut c, "rm /"), ["rm: /: cannot remove the root folder"]);
         assert_eq!(out(&mut c, "grep x").len(), 1);
         assert_eq!(out(&mut c, "ls -z")[0], "Unknown option -z. Usage: ls [-l] [path ...]");
     }
@@ -2742,7 +2811,11 @@ mod tests {
         assert_eq!(out(&mut c, "hostname"), ["syllaslop"]);
         assert_eq!(out(&mut c, "whoami")[0], "root");
         let ls = out(&mut c, "ls /");
-        assert!(ls[0].contains("Documents/") && ls.iter().any(|l| l.contains("README.TXT")), "{ls:?}");
+        assert!(ls.iter().any(|l| l.contains("Documents")) && ls.iter().any(|l| l.contains("README.TXT")), "{ls:?}");
+        // Columns fit the width and fill top to bottom.
+        c.width.set(30);
+        let narrow = out(&mut c, "ls /");
+        assert!(narrow.len() > 1 && narrow.iter().all(|l| l.replace("\x1b[1;34m", "").replace("\x1b[0m", "").len() <= 30), "{narrow:?}");
         let wc = out(&mut c, "wc /README.TXT /Documents/../README.TXT");
         assert!(wc[2].ends_with("total"));
     }
@@ -2789,7 +2862,7 @@ mod tests {
         assert_eq!(out(&mut c, "true; echo a ; echo b"), ["a", "b"]);
         assert!(out(&mut c, "grep zzz fruit.txt && echo found").is_empty());
         assert_eq!(out(&mut c, "grep fig fruit.txt && echo found"), ["fig", "found"]);
-        assert_eq!(out(&mut c, "cat nope.txt || echo fallback"), ["nope.txt: No such file or folder.", "fallback"]);
+        assert_eq!(out(&mut c, "cat nope.txt || echo fallback"), ["cat: nope.txt: No such file or directory", "fallback"]);
         assert_eq!(out(&mut c, "echo \"a | b\""), ["\"a | b\""]);
         // Paths and the odds and ends.
         assert_eq!(out(&mut c, "basename /a/b/song.wav .wav"), ["song"]);

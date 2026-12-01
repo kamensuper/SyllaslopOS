@@ -367,6 +367,11 @@ pub struct Console {
     pub failed: bool,
     /// Long scrollback, when the owner gave the console one.
     pub tap: Option<Tap>,
+    /// The command running now, for error messages ("cat: x: ...").
+    pub current: &'static str,
+    /// Characters per line where the console is shown (the Terminal
+    /// updates it as it draws), so `ls` can lay out columns.
+    pub width: core::cell::Cell<usize>,
 }
 
 /// The quote character that opens the word at `at`.
@@ -399,6 +404,8 @@ impl Console {
             stdin: None,
             failed: false,
             tap: None,
+            current: "slc",
+            width: core::cell::Cell::new(96),
         }
     }
 
@@ -592,13 +599,14 @@ impl Console {
         (!self.hint.bytes().is_empty()).then_some(&self.hint)
     }
 
-    /// Log a command line as the prompt showed it: "<folder>$ <text>".
+    /// Log a command line as the prompt showed it: "<folder># <text>"
+    /// (root's prompt ends in #).
     fn echo(&mut self, text: &str, tail: &str) {
         let cwd = self.cwd;
         let folder = core::str::from_utf8(cwd.bytes()).unwrap_or("/");
         // Long folders keep their end, which says the most.
         let folder = &folder[folder.len().saturating_sub(64)..];
-        self.log(Tone::Command, format_args!("{folder}$ {text}{tail}"));
+        self.log(Tone::Command, format_args!("{folder}# {text}{tail}"));
     }
 
     /// Complete a path in the last word: the folder part as typed, the
@@ -731,7 +739,8 @@ impl Console {
             if (rest.is_some() || first.contains('/')) && self.complete_path() {
                 return;
             }
-            self.hint = Line::format(Tone::Muted, format_args!("No completion."));
+            // Like a shell: nothing to offer, nothing printed.
+            self.hint = Line::EMPTY;
             return;
         }
         let command_name = rest.is_none();
@@ -1029,7 +1038,7 @@ mod tests {
         model.prompt.replace(b"ls /Music/zzz");
         model.event(Key::Tab, &system);
         assert_eq!(model.prompt.bytes(), b"ls /Music/zzz");
-        assert!(model.hint_line().is_some_and(|h| h.text().contains("No completion")));
+        assert!(model.hint_line().is_none());
         model.prompt.replace(b"cat /Documents/");
         model.event(Key::Tab, &system);
         assert!(model.hint_line().is_some_and(|h| h.text().contains("To do.md")), "{:?}", model.hint_line().map(|h| h.text()));
@@ -1044,7 +1053,7 @@ mod tests {
         model.prompt.replace(&input);
         model.event(Key::Enter, &system);
         assert_eq!(model.row(0).unwrap().tone, Tone::Command);
-        assert_eq!(&model.row(0).unwrap().bytes()[..3], b"/$ ");
+        assert_eq!(&model.row(0).unwrap().bytes()[..3], b"/# ");
         assert_eq!(&model.row(0).unwrap().bytes()[3..], input);
         assert_eq!(model.row(1).unwrap().bytes(), &input[5..]);
     }

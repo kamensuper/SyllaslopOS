@@ -260,7 +260,7 @@ def recovery(guest):
     for command, marker in [
         (b"sysinfo\r", b"SYSTEM OVERVIEW"),
         (b"\x1dhelp cpu\r", b"Read processor information"),
-        (b"\x1dfoo\r", b"Unknown command: foo"),
+        (b"\x1dfoo\r", b"slc: foo: command not found"),
         (b"echo recovery\r", b"\r\nrecovery\r\n"),
         (b"base 0xff\r", b"bin  0b11111111"),
         (b"\x12recovery\r", b"slc> echo recovery"),

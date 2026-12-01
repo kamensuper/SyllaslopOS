@@ -625,9 +625,15 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
     filled
 }
 
-/// Prompt colours: user@host in green, the folder in blue (Tango).
+/// The Terminal's own colours: a neutral dark background and the Tango
+/// foreground, as GNOME Terminal's default dark profile uses. The prompt
+/// is Debian's default PS1: bold green user@host, bold blue folder.
+const TERM_BG: Color = Color(30, 30, 30);
+const TERM_FG: Color = Color(211, 215, 207);
 const PROMPT_USER: Color = Color(138, 226, 52);
 const PROMPT_PATH: Color = Color(114, 159, 207);
+const BAR_TRACK: Color = Color(42, 42, 42);
+const BAR_THUMB: Color = Color(96, 96, 96);
 /// Characters one Terminal line can show (folder, prompt and text).
 const STYLED: usize = 256;
 
@@ -640,7 +646,7 @@ struct Styled {
 
 impl Styled {
     fn new() -> Self {
-        Self { chars: [b' '; STYLED], colors: [LIGHT; STYLED], len: 0 }
+        Self { chars: [b' '; STYLED], colors: [TERM_FG; STYLED], len: 0 }
     }
 
     fn put(&mut self, bytes: &[u8], color: Color) {
@@ -653,12 +659,12 @@ impl Styled {
         }
     }
 
-    /// "root@syllaslop:<folder>$ " in the prompt colours.
+    /// "root@syllaslop:<folder># " in the prompt colours.
     fn prompt(&mut self, folder: &[u8]) {
         self.put(b"root@syllaslop", PROMPT_USER);
-        self.put(b":", LIGHT);
+        self.put(b":", TERM_FG);
         self.put(folder, PROMPT_PATH);
-        self.put(b"$ ", LIGHT);
+        self.put(b"# ", TERM_FG);
     }
 }
 
@@ -697,12 +703,15 @@ fn styled(line: &Line, style: &Style) -> Styled {
     let mut out = Styled::new();
     let bytes = line.bytes();
     if line.tone == Tone::Command {
-        let split = bytes.windows(2).position(|w| w == b"$ ").unwrap_or(0);
+        let split = bytes.windows(2).position(|w| w == b"# ").unwrap_or(0);
         out.prompt(&bytes[..split]);
-        out.put(&bytes[(split + 2).min(bytes.len())..], LIGHT);
+        out.put(&bytes[(split + 2).min(bytes.len())..], TERM_FG);
         return out;
     }
-    let base = on_dark(line.tone, style);
+    // Everything else is plain text, as a terminal shows it; only real
+    // colour escapes (from ls or a program) change the colour.
+    let _ = style;
+    let base = TERM_FG;
     let mut color = base;
     let mut bold = false;
     let mut i = 0;
@@ -754,7 +763,7 @@ fn draw_run(painter: &mut Painter<'_>, x: u32, y: u32, cell: u32, glyph: u32, sc
             j += 1;
         }
         let rx = x + (i - from) as u32 * cell;
-        painter.text(Rect::new(rx, y, (j - i) as u32 * cell, glyph), &s.chars[i..j], &BODY, scale, color, TERM_BACK);
+        painter.text_fixed(Rect::new(rx, y, (j - i) as u32 * cell, glyph), &s.chars[i..j], &BODY, scale, color, TERM_BG);
         i = j;
     }
 }
@@ -762,19 +771,21 @@ fn draw_run(painter: &mut Painter<'_>, x: u32, y: u32, cell: u32, glyph: u32, sc
 /// The Terminal's main view: scrollback with the prompt inline below
 /// the last line, like a real terminal.
 fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
-    painter.fill(frame, TERM_BACK);
+    painter.fill(frame, TERM_BG);
     let scale = console.zoom.clamp(1, MAX_SCALE);
     let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
-    let line_h = glyph + 4 * scale;
-    let bar = 6;
-    let inner = Rect::new(frame.x + 10, frame.y + 8, frame.w.saturating_sub(20 + bar), frame.h.saturating_sub(16));
+    // A plain character grid: the font's own height plus one pixel.
+    let line_h = glyph + scale;
+    let bar = 8;
+    let inner = Rect::new(frame.x + 6, frame.y + 4, frame.w.saturating_sub(12 + bar), frame.h.saturating_sub(8));
     let cols = (inner.w / cell).max(8) as usize;
+    console.width.set(cols);
     let capacity = ((inner.h / line_h) as usize).clamp(1, 96);
     // The live prompt, with the suggestion in grey after the cursor.
     let mut prompt = Styled::new();
     prompt.prompt(console.cwd.bytes());
     let typed_at = prompt.len;
-    prompt.put(console.prompt.bytes(), LIGHT);
+    prompt.put(console.prompt.bytes(), TERM_FG);
     let cursor = typed_at + console.prompt.cursor;
     if let Some(suffix) = console.suggestion() {
         prompt.put(suffix, GHOST);
@@ -818,15 +829,16 @@ fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: 
                 draw_run(painter, inner.x, y, cell, glyph, scale, &prompt, from, cols);
                 if (from..from + cols).contains(&cursor) {
                     let cx = inner.x + (cursor - from) as u32 * cell;
-                    painter.fill(Rect::new(cx, y, cell, glyph), style.accent);
+                    // A block cursor in the text colour, the character inverted.
+                    painter.fill(Rect::new(cx, y, cell, glyph), TERM_FG);
                     let under = if cursor < prompt.len && cursor < typed_at + console.prompt.bytes().len() { prompt.chars[cursor] } else { b' ' };
-                    painter.text(Rect::new(cx, y, cell, glyph), &[under], &BODY, scale, TERM_BACK, style.accent);
+                    painter.text_fixed(Rect::new(cx, y, cell, glyph), &[under], &BODY, scale, TERM_BG, TERM_FG);
                 }
             }
             id if id == usize::MAX - 1 => {
                 if let Some(h) = hint {
                     let mut s = Styled::new();
-                    s.put(h.bytes(), on_dark(h.tone, style));
+                    s.put(h.bytes(), TERM_FG);
                     draw_run(painter, inner.x, y, cell, glyph, scale, &s, from, cols);
                 }
             }
@@ -839,14 +851,14 @@ fn shell_view(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: 
         }
     }
     // Scrollbar: where the view sits in the scrollback.
-    let track = Rect::new(frame.right().saturating_sub(bar + 3), frame.y + 6, bar, frame.h.saturating_sub(12));
+    let track = Rect::new(frame.right().saturating_sub(bar), frame.y, bar, frame.h);
     if total > capacity {
-        painter.fill(track, FIELD);
+        painter.fill(track, BAR_TRACK);
         let shown = capacity.min(total) as u64;
         let h = ((u64::from(track.h) * shown / total as u64) as u32).max(12).min(track.h);
         let top_line = end.saturating_sub(capacity) as u64;
         let y = track.y + ((u64::from(track.h - h) * top_line) / (total.saturating_sub(capacity).max(1)) as u64) as u32;
-        painter.fill(Rect::new(track.x, y.min(track.bottom().saturating_sub(h)), bar, h), if at_bottom { GHOST } else { style.accent });
+        painter.fill(Rect::new(track.x + 2, y.min(track.bottom().saturating_sub(h)), bar - 4, h), BAR_THUMB);
     }
 }
 

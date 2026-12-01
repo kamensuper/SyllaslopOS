@@ -72,12 +72,8 @@ pub fn run(
     desk.open(Program::Terminal, &services);
     let terminal = desk.terminal_mut();
     terminal.log(
-        Tone::Accent,
-        format_args!("Syllaslop Desktop with slc {}", console::VERSION),
-    );
-    terminal.log(
-        Tone::Muted,
-        format_args!("Type help for commands. Ctrl+Esc opens the launcher."),
+        Tone::Text,
+        format_args!("SyllaslopOS {} (slc). Type 'help' for a list of commands.", console::VERSION),
     );
     desk.tick(crate::time::now());
     desk.invalidate();

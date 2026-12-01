@@ -692,12 +692,7 @@ pub(super) fn run_single(console: &mut Console, services: &Services, text: &str)
         if unix::is_program(name) {
             return unix::run(console, services, text);
         }
-        let detail = match name {
-            "ps" | "kill" | "tasks" => "Process commands need a scheduler (programs run one at a time for now).",
-            _ => "Use help to see available commands.",
-        };
-        console.log(Tone::Error, format_args!("Unknown command: {name}"));
-        console.log(Tone::Muted, format_args!("{detail}"));
+        console.log(Tone::Error, format_args!("slc: {name}: command not found"));
         return Change::Report;
     };
     let valid = match command.args {
@@ -723,6 +718,7 @@ pub(super) fn run_single(console: &mut Console, services: &Services, text: &str)
         console.log(Tone::Error, format_args!("{reason}"));
         return Change::Report;
     }
+    console.current = command.name;
     (command.handler)(console, services, argument)
 }
 
@@ -1332,13 +1328,13 @@ mod tests {
         let mut console = Console::new();
         let system = Services::default();
         assert_eq!(run(&mut console, &system, "ps"), Change::Report);
-        assert!(console.row(1).unwrap().text().contains("scheduler"));
+        assert_eq!(console.row(0).unwrap().text(), "slc: ps: command not found");
         run(&mut console, &system, "cpu extra");
-        assert_eq!(console.row(2).unwrap().text(), "Usage: cpu");
+        assert_eq!(console.row(1).unwrap().text(), "Usage: cpu");
         run(&mut console, &system, "memory");
-        assert!(console.row(3).unwrap().text().contains("unavailable"));
+        assert!(console.row(2).unwrap().text().contains("unavailable"));
         run(&mut console, &system, "echo two  spaces");
-        assert_eq!(console.row(4).unwrap().text(), "two  spaces");
+        assert_eq!(console.row(3).unwrap().text(), "two  spaces");
     }
 
     #[test]
