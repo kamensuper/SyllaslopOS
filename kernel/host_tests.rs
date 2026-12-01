@@ -18,6 +18,7 @@ mod rtc;
 mod time;
 mod user;
 mod serial;
+mod smp;
 mod storage;
 mod timer;
 mod web;

@@ -157,6 +157,11 @@ impl<'a> BootInfo<'a> {
         None
     }
 
+    /// GRUB's copy of the ACPI RSDP (tag 15, else 14), if it gave one.
+    pub fn rsdp(&self) -> Option<&'a [u8]> {
+        self.tag(15).or_else(|| self.tag(14))
+    }
+
     pub fn loader(&self) -> Option<&'a str> {
         self.text(2)
     }
