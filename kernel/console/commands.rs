@@ -664,6 +664,14 @@ pub static REGISTRY: &[Command] = &[
         Need::Base,
         unix::sleep,
     ),
+    cmd(
+        "run",
+        "run program [arguments ...]",
+        "Run a program from the disk in ring 3 (or just type its name)",
+        Args::Text,
+        Need::Base,
+        unix::run,
+    ),
 ];
 
 /// Run a command line: one command, or a shell line with pipes,
@@ -681,8 +689,11 @@ pub(super) fn run_single(console: &mut Console, services: &Services, text: &str)
     let (name, rest) = text.split_at(end);
     let argument = rest.trim_ascii();
     let Some(command) = REGISTRY.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else {
+        if unix::is_program(name) {
+            return unix::run(console, services, text);
+        }
         let detail = match name {
-            "ps" | "kill" | "tasks" => "Process commands need a scheduler and userspace.",
+            "ps" | "kill" | "tasks" => "Process commands need a scheduler (programs run one at a time for now).",
             _ => "Use help to see available commands.",
         };
         console.log(Tone::Error, format_args!("Unknown command: {name}"));

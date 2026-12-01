@@ -97,7 +97,7 @@ pub fn resolve(cwd: &Path, arg: &[u8]) -> Option<Path> {
 
 /// Follow `path` from the root, returning it with each name spelled as
 /// on disk (FAT names ignore case) and the entry it names.
-fn canonical(fs: &mut Volume, path: &Path) -> Result<(Path, Entry), Error> {
+pub fn canonical(fs: &mut Volume, path: &Path) -> Result<(Path, Entry), Error> {
     let mut out = Path::ROOT;
     let mut entry = fs.root_entry();
     for part in path.bytes().split(|&b| b == b'/').filter(|p| !p.is_empty()) {
@@ -2533,6 +2533,95 @@ fn fraction_ms(digits: &str) -> Option<u64> {
     }
     let v: u64 = digits.parse().ok()?;
     Some(v * [100, 10, 1][digits.len() - 1])
+}
+
+// ---------------------------------------------------------------------
+// Programs: real ring-3 processes loaded from the disk (kernel/user).
+
+/// The path a program name refers to: as given when it has a `/`,
+/// otherwise in /bin.
+fn program_path(c: &Console, name: &str) -> Option<Path> {
+    if name.contains('/') {
+        return resolve(&c.cwd, name.as_bytes());
+    }
+    let mut p = Path::ROOT;
+    (p.push(b"bin") && p.push(name.as_bytes())).then_some(p)
+}
+
+/// Whether `name` is a program in /bin (for running it without `run`).
+pub fn is_program(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('.') {
+        return false;
+    }
+    let mut p = Path::ROOT;
+    if !(p.push(b"bin") && p.push(name.as_bytes())) {
+        return false;
+    }
+    matches!(storage::with_fs(|fs| canonical(fs, &p)), Some(Ok((_, e))) if !e.dir)
+}
+
+/// Run a program with `words[0]` as its name.
+pub fn exec(c: &mut Console, words: &[&str]) -> Change {
+    let name = words[0];
+    let Some(path) = program_path(c, name) else {
+        too_long(c, name);
+        return Change::Report;
+    };
+    let mut argv: [&[u8]; ARGS] = [b""; ARGS];
+    for (i, w) in words.iter().enumerate() {
+        argv[i] = w.as_bytes();
+    }
+    let mut pending = [0u8; LONG];
+    let mut len = 0usize;
+    let cwd = c.cwd;
+    let result = crate::user::run(cwd, &path, &argv[..words.len()], &mut |bytes| {
+        for &b in bytes {
+            if b == b'\n' {
+                show(c, Tone::Text, &pending[..len]);
+                len = 0;
+            } else if b != b'\r' {
+                if len == LONG {
+                    show(c, Tone::Text, &pending[..len]);
+                    len = 0;
+                }
+                pending[len] = b;
+                len += 1;
+            }
+        }
+    });
+    if len > 0 {
+        show(c, Tone::Text, &pending[..len]);
+    }
+    match result {
+        Err(e) => c.log(Tone::Error, format_args!("{name}: {e}")),
+        Ok(ran) => match ran.outcome {
+            crate::user::Outcome::Exited(0) => {}
+            crate::user::Outcome::Exited(code) => {
+                c.failed = true;
+                c.log(Tone::Muted, format_args!("{name} exited with status {code}"));
+            }
+            crate::user::Outcome::Faulted => {
+                c.log(Tone::Error, format_args!("{name} (process {}): {}", ran.pid, Text(ran.message())));
+                c.log(Tone::Muted, format_args!("The program was stopped; the system is fine."));
+            }
+        },
+    }
+    Change::Report
+}
+
+pub fn run(c: &mut Console, _: &Services, args: &str) -> Change {
+    const USAGE: &str = "run program [arguments ...]";
+    let (words, n) = match split(args) {
+        Ok(v) => v,
+        Err(problem) => {
+            c.log(Tone::Error, format_args!("{problem}"));
+            return Change::Report;
+        }
+    };
+    if n == 0 {
+        return usage(c, USAGE);
+    }
+    exec(c, &words[..n])
 }
 
 #[cfg(test)]

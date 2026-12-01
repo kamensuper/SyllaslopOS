@@ -8,7 +8,7 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
+KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/user/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
@@ -71,17 +71,37 @@ $(KERNEL): $(BUILD)/boot.o $(BUILD)/libkernel.a arch/x86_64/linker.ld Makefile
 
 # The FAT32 data disk. Rebuilt only when missing, so files saved inside
 # SyllaslopOS survive rebuilds of the kernel; `make disk` starts over.
-$(DISK): | tools/mkdisk.rs kernel/storage/fat.rs kernel/storage/sample.rs
+$(BUILD)/mkdisk: tools/mkdisk.rs kernel/storage/fat.rs kernel/storage/sample.rs
 	mkdir -p "$(BUILD)"
-	rustc --edition=2021 -O -o "$(BUILD)/mkdisk" tools/mkdisk.rs
+	rustc --edition=2021 -O -o "$@" tools/mkdisk.rs
+
+$(DISK): | $(BUILD)/mkdisk
 	"$(BUILD)/mkdisk" "$(DISK)"
+
+# Programs for ring 3 (user/bin/*.rs, see user/syl.rs), built for the bare
+# x86-64 target and linked into the user window by user/link.ld.
+USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.rs))
+
+$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/link.ld rust-toolchain.toml
+	mkdir -p "$(BUILD)/bin"
+	$(RUSTC) --edition=2021 --crate-name $* --target x86_64-unknown-none -C opt-level=2 \
+		-C panic=abort -C relocation-model=static -C strip=symbols \
+		-C link-arg=-Tuser/link.ld -C link-arg=--gc-sections -o $@ $<
+
+.PHONY: programs
+programs: $(USER_PROGRAMS)
+
+# Put the programs in /bin on the disk (also on a disk kept from before).
+$(BUILD)/bin.stamp: $(USER_PROGRAMS) $(BUILD)/mkdisk | $(DISK)
+	"$(BUILD)/mkdisk" --install "$(DISK)" "$(BUILD)/bin"
+	touch "$@"
 
 .PHONY: disk
 disk:
 	rm -f "$(DISK)"
 	$(MAKE) "$(DISK)"
 
-$(ISO): $(KERNEL) $(DISK) boot/grub/grub.cfg Makefile | wad
+$(ISO): $(KERNEL) $(DISK) $(BUILD)/bin.stamp boot/grub/grub.cfg Makefile | wad
 	@set -eu; stage=$$(mktemp -d "$(BUILD)/iso.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \

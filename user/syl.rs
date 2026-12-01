@@ -1,0 +1,223 @@
+//! syl: the runtime every SyllaslopOS program includes. It starts the
+//! program, wraps the system calls (kernel/user/process.rs), and gives
+//! print!/println!/eprintln!.
+//!
+//! A program is one file in user/bin:
+//!
+//!     #![no_std]
+//!     #![no_main]
+//!     #[path = "../syl.rs"]
+//!     #[macro_use]
+//!     mod syl;
+//!     fn main(args: syl::Args) -> i32 { println!("hi"); 0 }
+
+#![allow(dead_code, unused_macros)]
+
+use core::arch::{asm, global_asm};
+use core::fmt;
+
+global_asm!(
+    ".pushsection .text._start,\"ax\",@progbits",
+    ".global _start",
+    "_start:",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call syl_start",
+    "ud2",
+    ".popsection",
+);
+
+pub mod nr {
+    pub const READ: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const OPEN: u64 = 2;
+    pub const CLOSE: u64 = 3;
+    pub const SEEK: u64 = 8;
+    pub const BRK: u64 = 12;
+    pub const YIELD: u64 = 24;
+    pub const SLEEP: u64 = 35;
+    pub const GETPID: u64 = 39;
+    pub const EXIT: u64 = 60;
+    pub const GETCWD: u64 = 79;
+    pub const CHDIR: u64 = 80;
+    pub const TIME: u64 = 201;
+}
+
+#[inline(always)]
+pub fn syscall(n: u64, a: u64, b: u64, c: u64) -> i64 {
+    let r: i64;
+    // SAFETY: the kernel validates every argument; SYSCALL clobbers rcx and r11.
+    unsafe {
+        asm!("syscall", inlateout("rax") n as i64 => r, in("rdi") a, in("rsi") b, in("rdx") c,
+             lateout("rcx") _, lateout("r11") _, options(nostack));
+    }
+    r
+}
+
+pub fn write(fd: u64, data: &[u8]) -> i64 {
+    syscall(nr::WRITE, fd, data.as_ptr() as u64, data.len() as u64)
+}
+
+pub fn write_all(fd: u64, mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        let n = write(fd, data);
+        if n <= 0 {
+            return false;
+        }
+        data = &data[n as usize..];
+    }
+    true
+}
+
+pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
+    syscall(nr::READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+fn with_c_path<T>(path: &[u8], f: impl FnOnce(u64) -> T, too_long: T) -> T {
+    let mut buf = [0u8; 256];
+    if path.len() >= buf.len() {
+        return too_long;
+    }
+    buf[..path.len()].copy_from_slice(path);
+    f(buf.as_ptr() as u64)
+}
+
+/// Open a file for reading; returns a descriptor or a negative error.
+pub fn open(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::OPEN, p, 0, 0), -36)
+}
+
+pub fn close(fd: u64) -> i64 {
+    syscall(nr::CLOSE, fd, 0, 0)
+}
+
+pub fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
+    syscall(nr::SEEK, fd, offset as u64, whence)
+}
+
+pub fn chdir(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::CHDIR, p, 0, 0), -36)
+}
+
+pub fn getcwd(buf: &mut [u8]) -> Option<&[u8]> {
+    let n = syscall(nr::GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+    (n >= 0).then(|| &buf[..n as usize])
+}
+
+pub fn getpid() -> i64 {
+    syscall(nr::GETPID, 0, 0, 0)
+}
+
+pub fn sleep_ms(ms: u64) {
+    syscall(nr::SLEEP, ms, 0, 0);
+}
+
+/// Seconds since 1970, or 0 when the clock is unknown.
+pub fn time() -> i64 {
+    syscall(nr::TIME, 0, 0, 0)
+}
+
+/// Move the end of the heap; returns the new (or unchanged) end.
+pub fn brk(to: u64) -> u64 {
+    syscall(nr::BRK, to, 0, 0) as u64
+}
+
+pub fn exit(code: i32) -> ! {
+    syscall(nr::EXIT, code as u64, 0, 0);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// What an error number means.
+pub fn error(e: i64) -> &'static str {
+    match -e {
+        2 => "no such file or folder",
+        5 => "input/output error",
+        9 => "bad file descriptor",
+        12 => "out of memory",
+        14 => "bad address",
+        20 => "not a folder",
+        21 => "is a folder",
+        22 => "invalid argument",
+        24 => "too many open files",
+        30 => "read-only (writing files comes later)",
+        36 => "name too long",
+        38 => "not implemented",
+        _ => "error",
+    }
+}
+
+/// Bytes as text, for printing.
+pub fn text(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("(not UTF-8)")
+}
+
+pub struct Fd(pub u64);
+
+impl fmt::Write for Fd {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if write_all(self.0, s.as_bytes()) {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+}
+
+macro_rules! print {
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(1), $($t)*); }};
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($t:tt)*) => {{ print!($($t)*); print!("\n"); }};
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(2), $($t)*); let _ = $crate::syl::write(2, b"\n"); }};
+}
+
+/// The command line: args[0] is the program's name.
+#[derive(Clone, Copy)]
+pub struct Args {
+    argc: usize,
+    argv: *const *const u8,
+}
+
+impl Args {
+    pub fn len(&self) -> usize {
+        self.argc
+    }
+
+    pub fn get(&self, i: usize) -> Option<&'static [u8]> {
+        if i >= self.argc {
+            return None;
+        }
+        // SAFETY: the kernel laid out argc NUL-terminated strings.
+        unsafe {
+            let p = *self.argv.add(i);
+            let mut n = 0;
+            while *p.add(n) != 0 {
+                n += 1;
+            }
+            Some(core::slice::from_raw_parts(p, n))
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'static [u8]> + '_ {
+        (0..self.argc).filter_map(move |i| self.get(i))
+    }
+}
+
+#[no_mangle]
+extern "C" fn syl_start(sp: *const u64) -> ! {
+    // SAFETY: the kernel starts us with argc, then argv, at the stack top.
+    let args = unsafe { Args { argc: *sp as usize, argv: sp.add(1) as *const *const u8 } };
+    let code = crate::main(args);
+    exit(code)
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    eprintln!("panic: {}", info.message());
+    exit(101)
+}

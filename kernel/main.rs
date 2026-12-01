@@ -19,6 +19,7 @@ mod net;
 mod paging;
 mod rtc;
 mod time;
+mod user;
 mod serial;
 mod storage;
 mod timer;

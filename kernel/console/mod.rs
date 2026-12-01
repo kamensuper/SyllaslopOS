@@ -2,7 +2,7 @@ mod commands;
 mod numbers;
 mod screen;
 mod state;
-mod unix;
+pub mod unix;
 
 use crate::bootinfo::BootInfo;
 use crate::graphics::Framebuffer;
