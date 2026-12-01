@@ -22,6 +22,11 @@ pub const SOURCE: usize = 192 * 1024;
 const POOL: usize = 96 * 1024;
 const MAX_RUNS: usize = 6000;
 const MAX_FILLS: usize = 768;
+/// RGB bytes shared by a page's images (about 512 x 680 pixels in all).
+pub const IMG_POOL: usize = 1024 * 1024;
+pub const MAX_IMAGES: usize = 12;
+const MAX_PICS: usize = 64;
+const SRC: usize = 192;
 const MAX_LINKS: usize = 512;
 const MAX_RULES: usize = 160;
 const CSS: usize = 24 * 1024;
@@ -76,6 +81,96 @@ impl Run {
     }
 }
 
+/// An image placed on the page: where, and which stored picture.
+#[derive(Clone, Copy)]
+pub struct Pic {
+    pub rect: Rect,
+    pub slot: u8,
+}
+
+/// A fetched image: its `src` as written, and its pixels in the pool
+/// (or `ok == false` if it could not be fetched or decoded).
+#[derive(Clone, Copy)]
+pub struct Picture {
+    src: [u8; SRC],
+    src_len: u8,
+    pub w: u32,
+    pub h: u32,
+    at: usize,
+    pub ok: bool,
+}
+
+/// The images of the current page. All-zero is empty.
+pub struct Images {
+    pool: [u8; IMG_POOL],
+    used: usize,
+    list: [Picture; MAX_IMAGES],
+    pub count: usize,
+}
+
+fn fnv(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+}
+
+impl Images {
+    pub fn clear(&mut self) {
+        self.used = 0;
+        self.count = 0;
+    }
+
+    pub fn find(&self, src: &[u8]) -> Option<usize> {
+        self.list[..self.count].iter().position(|p| &p.src[..p.src_len as usize] == src)
+    }
+
+    pub fn get(&self, slot: usize) -> &Picture {
+        &self.list[slot]
+    }
+
+    /// Record `src`; `decode(pixels, factor)` fills `w/factor x h/factor`
+    /// RGB pixels, reduced by `factor` so the picture fits what is left of
+    /// the pool. A failed decode is remembered too, so it is not refetched.
+    pub fn add(&mut self, src: &[u8], size: Option<(u32, u32)>, decode: impl FnOnce(&mut [u8], u32) -> bool) -> bool {
+        if self.count == MAX_IMAGES || src.len() > SRC {
+            return false;
+        }
+        let mut entry = Picture { src: [0; SRC], src_len: src.len() as u8, w: 0, h: 0, at: self.used, ok: false };
+        entry.src[..src.len()].copy_from_slice(src);
+        if let Some((w, h)) = size {
+            let room = (IMG_POOL - self.used) as u64;
+            let mut k = 1u32;
+            while k < 64 && (w.div_ceil(k) as u64 * h.div_ceil(k) as u64 * 3) > room {
+                k += 1;
+            }
+            let (rw, rh) = (w.div_ceil(k), h.div_ceil(k));
+            let need = (rw * rh * 3) as usize;
+            if need as u64 <= room && decode(&mut self.pool[self.used..self.used + need], k) {
+                entry.w = rw;
+                entry.h = rh;
+                entry.ok = true;
+                self.used += need;
+            }
+        }
+        self.list[self.count] = entry;
+        self.count += 1;
+        entry.ok
+    }
+
+    pub fn pixel(&self, slot: usize, x: u32, y: u32) -> Color {
+        let p = &self.list[slot];
+        let i = p.at + ((y.min(p.h - 1) * p.w + x.min(p.w - 1)) * 3) as usize;
+        Color(self.pool[i], self.pool[i + 1], self.pool[i + 2])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Known {
+    hash: u32,
+    w: u32,
+    h: u32,
+    slot: u8,
+    ok: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Fill {
     pub rect: Rect,
@@ -114,6 +209,20 @@ pub struct Out {
     pub has_background: bool,
     pub title: [u8; 80],
     pub title_len: usize,
+    pub pics: [Pic; MAX_PICS],
+    pub npics: usize,
+    known: [Known; MAX_IMAGES],
+    nknown: usize,
+    /// Image sources the layout met but the page has not fetched yet.
+    wanted: [[u8; SRC]; 8],
+    wanted_len: [u8; 8],
+    pub nwanted: usize,
+}
+
+impl Out {
+    pub fn wanted(&self, i: usize) -> &[u8] {
+        &self.wanted[i][..self.wanted_len[i] as usize]
+    }
 }
 
 /// One page: its source, styles, script state and layout.
@@ -128,6 +237,7 @@ pub struct Page {
     css_len: usize,
     pub js: js::Js,
     pub out: Out,
+    pub images: Images,
     pub width: u32,
 }
 
@@ -221,8 +331,15 @@ impl Page {
             css_len,
             js,
             out,
+            images,
             ..
         } = self;
+        out.npics = 0;
+        out.nwanted = 0;
+        out.nknown = images.count;
+        for (slot, p) in images.list[..images.count].iter().enumerate() {
+            out.known[slot] = Known { hash: fnv(&p.src[..p.src_len as usize]), w: p.w, h: p.h, slot: slot as u8, ok: p.ok };
+        }
         let source = &source[..*source_len];
         out.nruns = 0;
         out.nfills = 0;
@@ -854,6 +971,8 @@ struct Flow {
     line_start: usize,
     line_center: bool,
     space: bool,
+    /// The first image on the current line.
+    pic_start: usize,
     stack: [Frame; DEPTH],
     depth: usize,
     base: Style,
@@ -874,6 +993,7 @@ impl Flow {
             link: 0,
         };
         Self {
+            pic_start: 0,
             x: 0,
             y: 0,
             left: 0,
@@ -923,11 +1043,18 @@ impl Flow {
             for run in &mut out.runs[self.line_start..out.nruns] {
                 run.x += shift;
             }
+            for pic in &mut out.pics[self.pic_start..out.npics] {
+                pic.rect.x += shift;
+            }
         }
-        // Align runs of different heights on a shared baseline.
+        // Align runs and images of different heights on a shared baseline.
         for run in &mut out.runs[self.line_start..out.nruns] {
             run.y += self.line_h.saturating_sub(run.h());
         }
+        for pic in &mut out.pics[self.pic_start..out.npics] {
+            pic.rect.y += self.line_h.saturating_sub(pic.rect.h);
+        }
+        self.pic_start = out.npics;
         self.y += self.line_h;
         self.x = self.left;
         self.line_h = 0;
@@ -1264,6 +1391,53 @@ impl Flow {
                 self.y += 8;
             }
             b"img" => {
+                let src = attr(attrs, b"src").unwrap_or(b"");
+                let hash = fnv(src);
+                let known = out.known[..out.nknown].iter().copied().find(|k| k.hash == hash);
+                match known {
+                    Some(k) if k.ok && k.w > 0 && k.h > 0 => {
+                        // Size: width/height attributes (keeping the aspect
+                        // when only one is given), then no wider than the column.
+                        let aw = attr(attrs, b"width").and_then(dimension);
+                        let ah = attr(attrs, b"height").and_then(dimension);
+                        let (mut w, mut h) = match (aw, ah) {
+                            (Some(w), Some(h)) => (w, h),
+                            (Some(w), None) => (w, (k.h as u64 * w as u64 / k.w as u64) as u32),
+                            (None, Some(h)) => ((k.w as u64 * h as u64 / k.h as u64) as u32, h),
+                            (None, None) => (k.w, k.h),
+                        };
+                        let room = self.right.saturating_sub(self.left).max(1);
+                        if w > room {
+                            h = (h as u64 * room as u64 / w as u64) as u32;
+                            w = room;
+                        }
+                        let (w, h) = (w.clamp(1, 4096), h.clamp(1, 4096));
+                        if self.x + w > self.right && self.x > self.left {
+                            self.newline(out);
+                        }
+                        if self.x == self.left {
+                            self.line_center = style.center;
+                        }
+                        if out.npics < MAX_PICS {
+                            out.pics[out.npics] = Pic { rect: Rect::new(self.x, self.y, w, h), slot: k.slot };
+                            out.npics += 1;
+                        }
+                        self.x += w;
+                        self.line_h = self.line_h.max(h);
+                        self.space = false;
+                        return;
+                    }
+                    Some(_) => {}
+                    None if !src.is_empty() && src.len() <= SRC && out.nwanted < out.wanted.len() => {
+                        let n = out.nwanted;
+                        if !(0..n).any(|i| out.wanted(i) == src) {
+                            out.wanted[n][..src.len()].copy_from_slice(src);
+                            out.wanted_len[n] = src.len() as u8;
+                            out.nwanted += 1;
+                        }
+                    }
+                    None => {}
+                }
                 let alt = attr(attrs, b"alt").unwrap_or(b"image");
                 if !alt.is_empty() {
                     let mut s = *style;
@@ -1441,6 +1615,15 @@ pub fn format_number(n: i64, buf: &mut [u8]) -> usize {
 
 /// Resolve `href` against the page at `base` into `out`, returning the
 /// length. Only http and about URLs are produced.
+/// A leading decimal number, as in `width="320"` or `320px`.
+fn dimension(v: &[u8]) -> Option<u32> {
+    let digits = v.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 6 {
+        return None;
+    }
+    Some(v[..digits].iter().fold(0u32, |n, &b| n * 10 + (b - b'0') as u32))
+}
+
 pub fn resolve(base: &[u8], href: &[u8], out: &mut [u8]) -> usize {
     let href = trim(href);
     let put = |out: &mut [u8], parts: &[&[u8]]| {

@@ -42,6 +42,13 @@ fn buffers() -> &'static mut Buffers {
     unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) }
 }
 
+/// The viewer's file and decode buffers, lent to Wander for page images.
+/// Only one program decodes at a time on the single desktop thread.
+pub fn decode_buffers() -> (&'static mut [u8], &'static mut [u8]) {
+    let b = buffers();
+    (&mut b.file[..], &mut b.scratch[..])
+}
+
 /// The picture set as wallpaper, if any.
 pub fn wallpaper() -> Option<Photo> {
     let b = buffers();

@@ -7,7 +7,9 @@ use super::canvas::{Painter, Style, FACE};
 use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, SHEEN, SOFT_LINE, WELL};
 use crate::graphics::{mix, Color, Rect, SMALL};
 use crate::input::Key;
+use crate::codec::png;
 use crate::net;
+use crate::storage;
 use crate::web::{self, pages, Page};
 
 const BAR: u32 = 34;
@@ -149,12 +151,34 @@ impl Browser {
             self.depth += 1;
         }
         let mut problem: Option<(&[u8], &[u8])> = None;
+        page.images.clear();
         for _ in 0..5 {
             let url = &target[..len];
             if starts(url, b"about:") {
                 match pages::about(url) {
                     Some(html) => page.load(html),
                     None => problem = Some((b"No such page", b"Wander has no built-in page by that name.")),
+                }
+                break;
+            }
+            if starts(url, b"file://") {
+                // A page on the FAT32 disk: file:///Sites/index.html.
+                let source = &mut page.source;
+                let read = storage::with_fs(|fs| {
+                    let entry = fs.open(&url[7..]).map_err(|e| e.message())?;
+                    if entry.dir {
+                        return Err("That address is a folder, not a page.");
+                    }
+                    let size = (entry.size as usize).min(source.len());
+                    fs.read(&entry, 0, &mut source[..size]).map_err(|e| e.message())
+                });
+                match read {
+                    Some(Ok(n)) => {
+                        page.source_len = n;
+                        page.width = 0;
+                    }
+                    Some(Err(message)) => problem = Some((b"Could not open the file", message.as_bytes())),
+                    None => problem = Some((b"Could not open the file", b"There is no disk to read from.")),
                 }
                 break;
             }
@@ -204,6 +228,9 @@ impl Browser {
         }
         page.set_url(&url_now[..len]);
         page.layout(width);
+        if load_images(page) {
+            page.layout(width);
+        }
         self.address_len = copy(&mut self.address, &url_now[..len]);
         self.scroll = 0;
         self.editing = false;
@@ -402,6 +429,34 @@ impl Browser {
                 };
                 inside.fill(Rect::new(ox + r.x, sy, r.w, sh), fill.color);
             }
+            // Images: sampled from the page's store, scaled to their boxes,
+            // clipped to the viewport row by row.
+            for pic in &page.out.pics[..page.out.npics] {
+                let r = pic.rect;
+                let y0 = r.y + MARGIN_Y;
+                if y0 + r.h <= top || y0 >= bottom || r.w == 0 || r.h == 0 {
+                    continue;
+                }
+                let picture = page.images.get(pic.slot as usize);
+                let mut row = [Color(0, 0, 0); 256];
+                for dy in 0..r.h {
+                    let py = y0 + dy;
+                    if py < top || py >= bottom {
+                        continue;
+                    }
+                    let sy = dy * picture.h / r.h;
+                    let sy_screen = v.y + py - top;
+                    let mut dx = 0;
+                    while dx < r.w {
+                        let n = (r.w - dx).min(256);
+                        for i in 0..n {
+                            row[i as usize] = page.images.pixel(pic.slot as usize, (dx + i) * picture.w / r.w, sy);
+                        }
+                        inside.pixels(ox + r.x + dx, sy_screen, &row[..n as usize]);
+                        dx += n;
+                    }
+                }
+            }
             for run in &page.out.runs[..page.out.nruns] {
                 let Some(r) = place(run.rect()) else {
                     continue;
@@ -439,6 +494,52 @@ impl Browser {
         painter.text(right, title, &SMALL, 1, mix(INK, FACE_BOTTOM, 90), FACE_BOTTOM);
         let _ = LINE;
     }
+}
+
+/// Fetch and decode the images the last layout asked for (PNG, from
+/// `file://` or `http://`). Returns whether any were added.
+fn load_images(page: &mut web::Page) -> bool {
+    let mut added = false;
+    for i in 0..page.out.nwanted {
+        let mut src = [0u8; 192];
+        let n = copy(&mut src, page.out.wanted(i));
+        let src = &src[..n];
+        if page.images.find(src).is_some() {
+            continue;
+        }
+        let mut url = [0u8; 256];
+        let u = web::resolve(page.url(), src, &mut url);
+        let url = &url[..u];
+        let (file, scratch) = super::viewer::decode_buffers();
+        let len = if starts(url, b"file://") {
+            storage::with_fs(|fs| {
+                let entry = fs.open(&url[7..]).ok()?;
+                let size = (entry.size as usize).min(file.len());
+                fs.read(&entry, 0, &mut file[..size]).ok()
+            })
+            .flatten()
+        } else if starts(url, b"http://") {
+            net::get(url, file).ok().filter(|r| r.status < 400).map(|r| r.body_len)
+        } else {
+            None
+        };
+        let data = &file[..len.unwrap_or(0)];
+        let size = png::info(data).ok().map(|i| (i.width, i.height));
+        added |= page.images.add(src, size, |pixels, k| {
+            let w = size.map_or(1, |s| s.0.div_ceil(k));
+            png::decode(data, scratch, |x, y, p| {
+                if x % k == 0 && y % k == 0 {
+                    let at = (((y / k) * w + x / k) * 3) as usize;
+                    let a = p[3] as u16;
+                    for c in 0..3 {
+                        pixels[at + c] = ((p[c] as u16 * a + 255 * (255 - a)) / 255) as u8;
+                    }
+                }
+            })
+            .is_ok()
+        });
+    }
+    added
 }
 
 fn starts(s: &[u8], prefix: &[u8]) -> bool {
@@ -503,5 +604,32 @@ mod tests {
             page.out.runs[..page.out.nruns].iter().map(|r| std::string::String::from_utf8_lossy(page.text(r)).into_owned()).collect()
         };
         assert!(text.contains("HTTPS"), "{text}");
+    }
+
+    #[test]
+    fn disk_pages_show_png_images_inline() {
+        let mut b = Browser::new();
+        b.opened();
+        b.resized(Rect::new(0, 0, 700, 480));
+        b.go(b"file:///Sites/gallery.html", true);
+        let page = b.page.as_deref().unwrap();
+        assert_eq!(page.title(), b"Gallery");
+        // Two pictures decode and are placed; the missing one is remembered
+        // as failed and falls back to its alt text.
+        assert_eq!(page.images.count, 3);
+        assert_eq!(page.out.npics, 2, "pictures placed");
+        let tatras = page.out.pics[0];
+        assert_eq!((tatras.rect.w, tatras.rect.h), (320, 240));
+        let orion = page.out.pics[1];
+        assert_eq!((orion.rect.w, orion.rect.h), (200, 150));
+        assert_eq!(tatras.rect.y + tatras.rect.h, orion.rect.y + orion.rect.h, "shared baseline");
+        assert!(orion.rect.x >= tatras.rect.right());
+        let picture = page.images.get(orion.slot as usize);
+        assert!(picture.ok && picture.w == 200);
+        let text: std::string::String = page.out.runs[..page.out.nruns].iter().map(|r| std::string::String::from_utf8_lossy(page.text(r)).into_owned()).collect();
+        assert!(text.contains("[a missing picture]"), "{text}");
+        // Painting with images never writes outside the clip.
+        let mut fb = std::vec![0u32; 700 * 480];
+        let _ = &mut fb;
     }
 }

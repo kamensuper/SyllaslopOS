@@ -9,7 +9,9 @@ const TODO: &[u8] = b"# To do\n\n- [x] Boot\n- [x] Draw a desktop\n- [x] Talk to
 
 const WELCOME: &[u8] = b"Notes\n=====\n\nThe Text Editor saves with the Save button (or F2).\nArrow keys move, Home and End jump along a line,\nPage Up and Page Down move by a screen.\n";
 
-const SITE: &[u8] = b"<html><head><title>A page on the disk</title>\n<style>body{background:#fdf8ee} h1{color:#2a4f86} .note{background:#fff;border:1px solid #d8d0c0;padding:8px}</style></head>\n<body><h1>Hello from the disk</h1>\n<p class=note>This page was read from the FAT32 volume with a <code>file://</code> address.</p>\n<p><a href=\"about:home\">Wander's start page</a> | <a href=\"second.html\">Another disk page</a></p></body></html>\n";
+const SITE: &[u8] = b"<html><head><title>A page on the disk</title>\n<style>body{background:#fdf8ee} h1{color:#2a4f86} .note{background:#fff;border:1px solid #d8d0c0;padding:8px}</style></head>\n<body><h1>Hello from the disk</h1>\n<p class=note>This page was read from the FAT32 volume with a <code>file://</code> address.</p>\n<p><a href=\"about:home\">Wander's start page</a> | <a href=\"second.html\">Another disk page</a> | <a href=\"gallery.html\">Gallery</a></p></body></html>\n";
+
+const GALLERY: &[u8] = b"<html><head><title>Gallery</title><style>body{background:#1d1d24;color:#e8e6df} h1{color:#f0c36b}</style></head>\n<body><h1>Gallery</h1><p>PNG pictures from the disk, decoded by Wander.</p>\n<p><img src=\"/Pictures/High Tatras.png\" width=\"320\" alt=\"High Tatras\"> <img src=\"orion-small.png\" alt=\"Orion\"></p>\n<p><img src=\"missing.png\" alt=\"a missing picture\"></p><p><a href=\"index.html\">Back</a></p></body></html>\n";
 
 const SECOND: &[u8] = b"<html><head><title>Second page</title></head><body><h2>Relative links work</h2><p><a href=\"index.html\">Back to the first page</a></p></body></html>\n";
 
@@ -72,6 +74,8 @@ pub fn populate<D: Disk>(fs: &mut Fs<D>) {
     if let Ok(sites) = fs.mkdir(root, b"Sites") {
         let _ = fs.write_file(sites.cluster, b"index.html", SITE);
         let _ = fs.write_file(sites.cluster, b"second.html", SECOND);
+        let _ = fs.write_file(sites.cluster, b"gallery.html", GALLERY);
+        let _ = fs.write_file(sites.cluster, b"orion-small.png", include_bytes!("../../assets/pictures/orion-small.png"));
     }
     if let Ok(pictures) = fs.mkdir(root, b"Pictures") {
         let _ = fs.write_file(pictures.cluster, b"Orion Nebula.png", include_bytes!("../../assets/pictures/Orion Nebula.png"));
