@@ -161,7 +161,7 @@ test-faults: $(ISO)
 test-desktop:
 	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop all
 	$(ANNOTATE) --title desktop-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
-		--desktop --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio

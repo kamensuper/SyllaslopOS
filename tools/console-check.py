@@ -516,6 +516,7 @@ def main():
     parser.add_argument("--resolution")
     parser.add_argument("--fault", choices=sorted(FAULTS))
     parser.add_argument("--desktop", action="store_true", help="drive the windowed desktop")
+    parser.add_argument("--disk", type=Path, help="FAT32 data disk (with /bin), attached read-only to the image")
     parser.add_argument("--qemu", nargs=argparse.REMAINDER, required=True)
     options = parser.parse_args()
     folder = options.output.resolve()
@@ -527,6 +528,10 @@ def main():
         "-nic", "user,model=e1000" if options.desktop else "none", "-no-reboot",
         "-display", "none", "-monitor", "none", "-serial", "pty", "-qmp", "stdio", "-S",
     ]
+    if options.disk:
+        # snapshot=on: the guest may write (programs make files) without
+        # touching the image the build made.
+        command += ["-drive", f"file={options.disk.resolve()},format=raw,if=ide,index=0,snapshot=on"]
     print(shlex.join(command), flush=True)
     guest = Guest(command, folder)
     try:
