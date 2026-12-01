@@ -2,7 +2,9 @@
 #![no_main]
 
 mod arena;
+mod audio;
 mod bootinfo;
+mod codec;
 mod console;
 mod crash;
 mod desktop;
@@ -11,10 +13,13 @@ mod graphics;
 mod input;
 mod interrupts;
 mod io;
+mod net;
 mod paging;
 mod rtc;
 mod serial;
+mod storage;
 mod timer;
+mod web;
 
 use core::arch::asm;
 use core::fmt::Write;

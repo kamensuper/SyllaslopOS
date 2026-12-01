@@ -180,7 +180,9 @@ mod tests {
         assert!((cosine(0) - UNIT).abs() <= 2);
         assert!((sine(ANG180) + 25).abs() <= 2);
         assert!((cosine(ANG180) + UNIT).abs() <= 2);
-        assert!((sine(ANG45) - 46341).abs() <= 8);
+        // The table samples the middle of each step, so ANG45 reads
+        // sin(pi/4 + pi/8192) = 0.70738, not sin(pi/4).
+        assert!((sine(ANG45) - 46358).abs() <= 8);
         for step in 0..64u32 {
             let a = step.wrapping_mul(0x0400_0000);
             let (s, c) = (i64::from(sine(a)), i64::from(cosine(a)));

@@ -2,7 +2,8 @@
 //! per open window and a tray clock, after Syllable's Dock. The launcher
 //! drops a menu with a lettered banner, as menus of that era did.
 use super::apps::Program;
-use super::canvas::{self, Painter, Style, DARK, FACE, HIGHLIGHT, INK, SHADOW};
+use super::canvas::{self, Painter, Style};
+use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, MENU_FACE, SHEEN, SOFT_LINE, WELL};
 use super::icons::{self, Icon};
 use crate::console::{Line, Tone};
 use crate::graphics::{mix, Color, Rect, SMALL};
@@ -10,10 +11,6 @@ use crate::rtc::Time;
 
 pub const HEIGHT: u32 = 34;
 
-const BAR_TOP: Color = Color(242, 240, 236);
-const BAR_BOTTOM: Color = Color(194, 191, 184);
-const TRAY: Color = Color(204, 201, 194);
-const PRESSED: Color = Color(236, 234, 230);
 const LAUNCHER_W: u32 = 116;
 const TRAY_W: u32 = 72;
 const TASK_MAX: u32 = 168;
@@ -66,18 +63,72 @@ pub struct DockView {
     pub tasks: [Option<Program>; Program::ALL.len()],
     pub focused: Option<Program>,
     pub clock: Option<Time>,
+    /// What shows through the glass.
+    pub wallpaper: canvas::Wallpaper,
 }
 
-pub const fn bar(screen: Rect) -> Rect {
-    Rect::new(0, 0, screen.w, HEIGHT)
+/// The smoke the Dock's glass is tinted with, and how strongly.
+const SMOKE: Color = Color(16, 18, 28);
+const TINT: u8 = 178;
+/// Text and glyphs on the glass.
+const GLASS_INK: Color = Color(236, 236, 242);
+const GLASS_DIM: Color = Color(170, 172, 186);
+
+/// The glass at (x, y): the wallpaper behind it, smoked, with a sheen on
+/// the half facing the light. Windows never pass under the Dock, so the
+/// wallpaper is all that can be behind it.
+fn glass(screen: Rect, bar: Rect, wallpaper: canvas::Wallpaper, x: u32, y: u32) -> Color {
+    let prefs = super::prefs::get();
+    let behind = match (wallpaper.photo(), prefs.custom_wall) {
+        (Some(photo), false) => {
+            let map = photo.mapping(screen, super::photo::Scale::of(prefs.scale));
+            photo.at(&map, x, y).unwrap_or_else(|| photo.matte())
+        }
+        _ => wallpaper.at(screen, y),
+    };
+    let smoked = mix(behind, SMOKE, TINT);
+    let row = y.saturating_sub(bar.y);
+    let half = bar.h / 2;
+    if row < half {
+        mix(smoked, Color(255, 255, 255), (22 * (half - row) / half.max(1)) as u8)
+    } else {
+        smoked
+    }
 }
 
-pub const fn launcher(_: Rect) -> Rect {
-    Rect::new(4, 4, LAUNCHER_W, HEIGHT - 8)
+/// The glass tone of row `y`, for anti-aliased edges drawn on it.
+fn glass_row(screen: Rect, bar: Rect, wallpaper: canvas::Wallpaper, y: u32) -> Color {
+    let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+    for i in 0..8 {
+        let c = glass(screen, bar, wallpaper, bar.w * (2 * i + 1) / 16, y);
+        r += c.0 as u32;
+        g += c.1 as u32;
+        b += c.2 as u32;
+    }
+    Color((r / 8) as u8, (g / 8) as u8, (b / 8) as u8)
 }
 
-pub const fn clock(screen: Rect) -> Rect {
-    Rect::new(screen.w.saturating_sub(TRAY_W + 4), 4, TRAY_W, HEIGHT - 8)
+pub fn bar(screen: Rect) -> Rect {
+    let y = if super::prefs::get().dock_bottom { screen.h.saturating_sub(HEIGHT) } else { 0 };
+    Rect::new(0, y, screen.w, HEIGHT)
+}
+
+/// The screen apart from the Dock: where windows and icons live.
+pub fn work(screen: Rect) -> Rect {
+    let h = screen.h.saturating_sub(HEIGHT);
+    if super::prefs::get().dock_bottom {
+        Rect::new(0, 0, screen.w, h)
+    } else {
+        Rect::new(0, HEIGHT, screen.w, h)
+    }
+}
+
+pub fn launcher(screen: Rect) -> Rect {
+    Rect::new(4, bar(screen).y + 4, LAUNCHER_W, HEIGHT - 8)
+}
+
+pub fn clock(screen: Rect) -> Rect {
+    Rect::new(screen.w.saturating_sub(TRAY_W + 4), bar(screen).y + 4, TRAY_W, HEIGHT - 8)
 }
 
 /// Task button `slot` when `count` windows are open. Buttons share the
@@ -86,14 +137,17 @@ pub fn task(screen: Rect, slot: usize, count: usize) -> Rect {
     let start = LAUNCHER_W + 12;
     let room = clock(screen).x.saturating_sub(start + 8);
     let width = (room / count.max(1) as u32).min(TASK_MAX);
-    Rect::new(start + slot as u32 * width, 4, width.saturating_sub(4), HEIGHT - 8)
+    Rect::new(start + slot as u32 * width, bar(screen).y + 4, width.saturating_sub(4), HEIGHT - 8)
 }
 
-pub const fn menu(_: Rect) -> Rect {
-    Rect::new(4, HEIGHT - 2, 228, 8 + MENU.len() as u32 * ROW + SEPARATOR)
+pub fn menu(screen: Rect) -> Rect {
+    let h = 8 + MENU.len() as u32 * ROW + SEPARATOR;
+    let bar = bar(screen);
+    let y = if bar.y > 0 { (bar.y + 2).saturating_sub(h) } else { HEIGHT - 2 };
+    Rect::new(4, y, 228, h)
 }
 
-pub const fn menu_item(screen: Rect, index: usize) -> Rect {
+pub fn menu_item(screen: Rect, index: usize) -> Rect {
     let frame = menu(screen);
     let gap = if index >= PROGRAMS { SEPARATOR } else { 0 };
     Rect::new(
@@ -107,29 +161,47 @@ pub const fn menu_item(screen: Rect, index: usize) -> Rect {
 pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockView) {
     let bar = bar(screen);
     if painter.visible(bar) {
-        painter.gradient(bar, BAR_TOP, BAR_BOTTOM);
-        painter.fill(Rect::new(0, 0, bar.w, 1), HIGHLIGHT);
-        painter.fill(Rect::new(0, bar.bottom() - 2, bar.w, 1), SHADOW);
-        painter.fill(Rect::new(0, bar.bottom() - 1, bar.w, 1), DARK);
+        let wall = view.wallpaper;
+        let clip = painter.clip.intersect(bar);
+        let mut line = [Color(0, 0, 0); 256];
+        for y in clip.y..clip.bottom() {
+            let mut x = clip.x;
+            while x < clip.right() {
+                let n = (clip.right() - x).min(256);
+                for i in 0..n {
+                    line[i as usize] = glass(screen, bar, wall, x + i, y);
+                }
+                painter.pixels(x, y, &line[..n as usize]);
+                x += n;
+            }
+        }
+        // A bright rim on the edge facing the desktop, a dark one outside.
+        let (rim, outer) = if bar.y == 0 { (bar.bottom() - 1, bar.y) } else { (bar.y, bar.bottom() - 1) };
+        painter.fill(Rect::new(0, rim, bar.w, 1), Color(120, 124, 140));
+        painter.fill(Rect::new(0, outer, bar.w, 1), Color(4, 4, 8));
+        let back = |y: u32| glass_row(screen, bar, wall, y);
 
+        // The launcher: the Syllaslop planet and the wordmark, lit with
+        // the accent while its menu is open.
         let button = launcher(screen);
-        let open = view.menu.is_some();
-        let face = if open { mix(FACE, style.select, 48) } else { FACE };
-        painter.fill(button.inset(2), face);
-        painter.bevel(button, !open);
-        let shift = u32::from(open);
-        let back = |_: u32| face;
-        icons::draw(painter, Icon::Logo, button.x + 6 + shift, button.y + 5 + shift, 16, &back);
+        if view.menu.is_some() {
+            theme::rounded(painter, button, mix(style.select, SMOKE, 60), mix(style.select, SHEEN, 50), style.select);
+        }
+        let lit = theme::rounded_back(button, mix(style.select, SHEEN, 50), style.select);
+        let back_l: &dyn Fn(u32) -> Color = if view.menu.is_some() { &lit } else { &back };
+        canvas::emblem(painter, (button.x + 14) as i32, (button.y + button.h / 2) as i32, 7, back_l);
         painter.label(
-            Rect::new(button.x + 28 + shift, button.y + 5 + shift, button.w - 32, SMALL.h),
+            Rect::new(button.x + 30, button.y + (button.h - SMALL.h) / 2 + 1, button.w - 32, SMALL.h),
             b"Syllaslop",
             &SMALL,
-            INK,
-            None,
+            GLASS_INK,
+            Some(Color(0, 0, 0)),
             true,
-            &back,
+            back_l,
         );
+        painter.fill(Rect::new(button.right() + 5, bar.y + 8, 1, bar.h - 16), Color(70, 72, 88));
 
+        // Tasks: every open window, lit when focused, with a running pip.
         let count = view.tasks.iter().flatten().count();
         for (slot, &program) in view.tasks.iter().flatten().enumerate() {
             let rect = task(screen, slot, count);
@@ -137,35 +209,46 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
                 continue;
             }
             let focused = view.focused == Some(program);
-            let face = if focused { PRESSED } else { FACE };
-            painter.fill(rect.inset(2), face);
-            painter.bevel(rect, !focused);
-            let shift = u32::from(focused);
-            let back = |_: u32| face;
-            icons::draw(painter, Icon::of(program), rect.x + 5 + shift, rect.y + 5 + shift, 16, &back);
+            let tile_top = mix(back(rect.y), SHEEN, if focused { 70 } else { 24 });
+            let tile_bottom = mix(back(rect.bottom()), SHEEN, if focused { 30 } else { 6 });
+            theme::rounded(painter, rect, if focused { Color(150, 154, 172) } else { Color(64, 66, 80) }, tile_top, tile_bottom);
+            let inside = theme::rounded_back(rect, tile_top, tile_bottom);
+            icons::draw(painter, Icon::of(program), rect.x + 6, rect.y + (rect.h - 16) / 2, 16, &inside);
             painter.label(
-                Rect::new(rect.x + 26 + shift, rect.y + 5 + shift, rect.w.saturating_sub(30), SMALL.h),
+                Rect::new(rect.x + 28, rect.y + (rect.h - SMALL.h) / 2 + 1, rect.w.saturating_sub(34), SMALL.h),
                 program.title().as_bytes(),
                 &SMALL,
-                INK,
-                None,
-                false,
-                &back,
+                if focused { Color(255, 255, 255) } else { GLASS_DIM },
+                Some(Color(0, 0, 0)),
+                focused,
+                &inside,
             );
+            // The pip: accent and wide for the focused window, a dot for others.
+            let pip_y = if bar.y == 0 { rect.bottom() + 1 } else { rect.y - 3 };
+            if focused {
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 9, pip_y, 18, 2), style.select);
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 5, pip_y, 10, 2), mix(style.select, SHEEN, 120));
+            } else {
+                painter.fill(Rect::new(rect.x + rect.w / 2 - 1, pip_y, 3, 2), GLASS_DIM);
+            }
         }
 
+        // The tray: a recessed well with the clock.
         let tray = clock(screen);
-        painter.fill(tray.inset(1), TRAY);
-        painter.edges(tray, SHADOW, HIGHLIGHT);
+        let (top, bottom) = (mix(SMOKE, Color(0, 0, 0), 120), mix(SMOKE, Color(40, 44, 60), 120));
+        theme::rounded(painter, tray, Color(2, 2, 6), top, bottom);
+        painter.fill(Rect::new(tray.x + 2, tray.bottom() - 1, tray.w - 4, 1), Color(96, 100, 118));
         let label = match view.clock {
             Some(time) => Line::format(
                 Tone::Text,
-                format_args!("{:02}:{:02}", time.hour, time.minute),
+                format_args!("{:02}:{:02}{}", time.hour, time.minute, Seconds(time.second)),
             ),
             None => Line::format(Tone::Text, format_args!("--:--")),
         };
         let text = label.bytes();
-        painter.text(canvas::centred(tray, text, &SMALL), text, &SMALL, 1, INK, TRAY);
+        let back_t = theme::rounded_back(tray, top, bottom);
+        let at = canvas::centred(tray, text, &SMALL);
+        painter.label(Rect::new(at.x, at.y + 1, at.w + 2, at.h), text, &SMALL, Color(250, 226, 160), None, true, &back_t);
     }
 
     let Some(selected) = view.menu else {
@@ -175,9 +258,9 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
     if !painter.visible(frame) {
         return;
     }
-    painter.fill(frame.inset(2), FACE);
-    painter.outline(frame, DARK);
-    painter.edges(frame.inset(1), HIGHLIGHT, SHADOW);
+    painter.fill(frame.inset(2), MENU_FACE);
+    painter.outline(frame, LINE);
+    painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
     let banner = Rect::new(frame.x + 2, frame.y + 2, BANNER, frame.h - 4);
     painter.gradient(banner, style.title_bottom, style.title_top);
     let back = |y: u32| canvas::shade(banner, style.title_bottom, style.title_top, y);
@@ -203,31 +286,99 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         if index == PROGRAMS {
             painter.separator(rect.x, rect.y - SEPARATOR / 2 - 1, rect.w);
         }
-        let chosen = index == selected;
-        let (face, ink) = if chosen {
-            (style.select, style.select_ink)
+        row(painter, rect, item.icon(), item.label().as_bytes(), index == selected, style);
+    }
+}
+
+/// The desktop's right-click menu: the programs worth opening from the
+/// desktop itself.
+pub const CONTEXT: [Program; 6] = [
+    Program::Files,
+    Program::Browser,
+    Program::Terminal,
+    Program::Monitor,
+    Program::Appearance,
+    Program::About,
+];
+
+const CONTEXT_W: u32 = 184;
+
+/// Where the context menu opens for a right click at (x, y): below and to
+/// the right of the pointer, pushed back inside the screen and below the
+/// Dock.
+pub fn context_frame(screen: Rect, x: u32, y: u32) -> Rect {
+    let h = 8 + CONTEXT.len() as u32 * ROW;
+    let x = x.min(screen.w.saturating_sub(CONTEXT_W));
+    let work = work(screen);
+    let y = y.max(work.y).min(work.bottom().saturating_sub(h));
+    Rect::new(x, y, CONTEXT_W, h)
+}
+
+pub const fn context_item(frame: Rect, index: usize) -> Rect {
+    Rect::new(frame.x + 4, frame.y + 4 + index as u32 * ROW, frame.w - 8, ROW)
+}
+
+/// One menu row: an icon and a label, lit when `chosen`.
+fn row(painter: &mut Painter<'_>, rect: Rect, icon: Icon, label: &[u8], chosen: bool, style: &Style) {
+    let (top, bottom) = (mix(style.select, SHEEN, 40), style.select);
+    if chosen {
+        theme::rounded(painter, rect, mix(style.select, LINE, 70), top, bottom);
+    }
+    let lit = theme::rounded_back(rect, top, bottom);
+    let plain = |_: u32| MENU_FACE;
+    let back: &dyn Fn(u32) -> Color = if chosen { &lit } else { &plain };
+    let ink = if chosen { style.select_ink } else { INK };
+    icons::draw(painter, icon, rect.x + 4, rect.y + 4, 16, back);
+    painter.label(
+        Rect::new(rect.x + 28, rect.y + 4, rect.w.saturating_sub(32), SMALL.h),
+        label,
+        &SMALL,
+        ink,
+        None,
+        false,
+        back,
+    );
+}
+
+pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usize>, style: &Style) {
+    if !painter.visible(frame) {
+        return;
+    }
+    painter.fill(frame.inset(2), MENU_FACE);
+    painter.outline(frame, LINE);
+    painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
+    for (index, &program) in CONTEXT.iter().enumerate() {
+        let rect = context_item(frame, index);
+        row(painter, rect, Icon::of(program), program.title().as_bytes(), selected == Some(index), style);
+    }
+}
+
+/// ":ss" when the clock shows seconds.
+struct Seconds(u8);
+
+impl core::fmt::Display for Seconds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if super::prefs::get().seconds {
+            write!(f, ":{:02}", self.0)
         } else {
-            (FACE, INK)
-        };
-        if chosen {
-            painter.fill(rect, face);
+            Ok(())
         }
-        let back = |_: u32| face;
-        icons::draw(painter, item.icon(), rect.x + 4, rect.y + 4, 16, &back);
-        painter.text(
-            Rect::new(rect.x + 28, rect.y + 4, rect.w - 32, SMALL.h),
-            item.label().as_bytes(),
-            &SMALL,
-            1,
-            ink,
-            face,
-        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_context_menu_stays_on_screen() {
+        let screen = Rect::new(0, 0, 640, 480);
+        for (x, y) in [(0, 0), (639, 479), (320, 10)] {
+            let frame = context_frame(screen, x, y);
+            assert_eq!(frame.intersect(screen), frame);
+            assert!(frame.y >= HEIGHT);
+        }
+    }
 
     #[test]
     fn dock_parts_fit_the_narrowest_display() {

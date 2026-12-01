@@ -4,14 +4,17 @@
 //! System Monitor runs the console's inspection commands, Calculator its
 //! evaluator, and Appearance its `theme` command.
 use super::accessories::{self, Calculator};
+use super::browser::Browser;
+use super::editor::Editor;
+use super::media::Media;
+use super::files::{Files, Open};
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
 };
 use crate::console::{self, Console, Line, Services, Tone, View};
 use crate::doom::{self as game, Game};
-use crate::graphics::Color;
-use crate::graphics::{Rect, BODY, MAX_SCALE, SMALL};
+use crate::graphics::{Color, Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
 use crate::rtc::Time;
 
@@ -24,10 +27,18 @@ pub enum Program {
     Appearance,
     About,
     Doom,
+    Browser,
+    Files,
+    Editor,
+    Media,
+    Viewer,
 }
 
+/// The preference value for "the Image Viewer's picture".
+pub const PICTURE: u8 = 6;
+
 impl Program {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 12] = [
         Self::Terminal,
         Self::Monitor,
         Self::Calculator,
@@ -35,6 +46,11 @@ impl Program {
         Self::Appearance,
         Self::About,
         Self::Doom,
+        Self::Browser,
+        Self::Files,
+        Self::Editor,
+        Self::Media,
+        Self::Viewer,
     ];
 
     pub fn title(self) -> &'static str {
@@ -46,6 +62,11 @@ impl Program {
             Self::Appearance => "Appearance",
             Self::About => "About Syllaslop",
             Self::Doom => "DOOM",
+            Self::Browser => "Wander",
+            Self::Files => "Files",
+            Self::Editor => "Text Editor",
+            Self::Media => "Media Player",
+            Self::Viewer => "Image Viewer",
         }
     }
 
@@ -59,6 +80,11 @@ impl Program {
             Self::Appearance => "appearance",
             Self::About => "about",
             Self::Doom => "doom",
+            Self::Browser => "browser",
+            Self::Files => "files",
+            Self::Editor => "editor",
+            Self::Media => "media",
+            Self::Viewer => "viewer",
         }
     }
 
@@ -69,10 +95,15 @@ impl Program {
             Self::Monitor => (488, 360),
             Self::Calculator => (236, 316),
             Self::Clock => (228, 268),
-            Self::Appearance => (380, 316),
+            Self::Appearance => (440, 476),
             Self::About => (420, 290),
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
             Self::Doom => (648, 510),
+            Self::Browser => (800, 580),
+            Self::Files => (720, 470),
+            Self::Editor => (660, 480),
+            Self::Media => (620, 530),
+            Self::Viewer => (680, 560),
         }
     }
 
@@ -87,7 +118,7 @@ impl Program {
             Self::Calculator => (right.saturating_sub(18), bottom.saturating_sub(14)),
             Self::Clock => (right.saturating_sub(270), bottom.saturating_sub(30)),
             Self::Appearance => (area.x + 112, bottom.saturating_sub(14)),
-            Self::About | Self::Doom => (
+            Self::About | Self::Doom | Self::Browser | Self::Files | Self::Editor | Self::Media | Self::Viewer => (
                 area.x + area.w.saturating_sub(w) / 2,
                 area.y + area.h.saturating_sub(h) / 2,
             ),
@@ -110,6 +141,8 @@ pub enum Reply {
     Restyle,
     /// The program asks for its window to close.
     Close,
+    /// Open (or raise) another program.
+    Open(Program),
 }
 
 const TABS: [(&str, &str); 4] = [
@@ -141,6 +174,13 @@ pub struct Apps {
     pub doom: Option<Game>,
     /// Why DOOM is unavailable, shown in its window.
     pub doom_problem: &'static str,
+    pub browser: Browser,
+    pub files: Files,
+    pub editor: Editor,
+    pub media: Media,
+    pub viewer: super::viewer::Viewer,
+    /// 0 the Theme page, 1 the Customize page.
+    pub appearance_page: u8,
 }
 
 impl Apps {
@@ -152,9 +192,15 @@ impl Apps {
                 tab: 0,
             },
             calculator: Calculator::new(),
-            wallpaper: Wallpaper::Ocean,
+            wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
+            viewer: super::viewer::Viewer::new(),
             doom: None,
             doom_problem: "No game data was loaded.",
+            browser: Browser::new(),
+            files: Files::new(),
+            editor: Editor::new(),
+            media: Media::new(),
+            appearance_page: 0,
         }
     }
 
@@ -165,6 +211,72 @@ impl Apps {
     pub fn opened(&mut self, program: Program, services: &Services) {
         if program == Program::Monitor {
             self.monitor.select(self.monitor.tab, services);
+        }
+        match program {
+            Program::Browser => self.browser.opened(),
+            Program::Files => self.files.refresh(),
+            Program::Editor => self.editor.opened(),
+            Program::Media => self.media.opened(),
+            _ => {}
+        }
+    }
+
+    /// The Image Viewer's request: a repaint, or its picture as the wallpaper.
+    fn viewer_act(&mut self, act: super::viewer::Act) -> Reply {
+        match act {
+            super::viewer::Act::Ignored => Reply::Ignored,
+            super::viewer::Act::Redraw => Reply::Redraw,
+            super::viewer::Act::SetWallpaper => {
+                if !self.viewer.set_wallpaper() {
+                    return Reply::Ignored;
+                }
+                self.wallpaper = Wallpaper::Picture;
+                let mut p = super::prefs::get();
+                p.wallpaper = PICTURE;
+                p.custom_wall = false;
+                super::prefs::save(p);
+                Reply::Restyle
+            }
+        }
+    }
+
+    /// At boot: bring back a picture wallpaper chosen in an earlier session.
+    pub fn restore_wallpaper(&mut self) {
+        if super::prefs::get().wallpaper == PICTURE && self.viewer.restore_wallpaper() {
+            self.wallpaper = Wallpaper::Picture;
+        }
+    }
+
+    /// Act on what Files asked for: hand the path to the right program.
+    fn launch(&mut self, open: Option<Open>) -> Reply {
+        match open {
+            None => Reply::Ignored,
+            Some(Open::Nothing) => Reply::Redraw,
+            Some(Open::Program(program, path, n)) => {
+                match program {
+                    Program::Editor => self.editor.load(&path[..n]),
+                    Program::Media => self.media.open_path(&path[..n]),
+                    Program::Viewer => self.viewer.open_path(&path[..n]),
+                    Program::Browser => {
+                        self.browser.opened();
+                        let mut url = [0u8; 300];
+                        let k = storage_url(&path[..n], &mut url);
+                        self.browser.go(&url[..k], true);
+                    }
+                    _ => {}
+                }
+                Reply::Open(program)
+            }
+        }
+    }
+
+    /// The window of `program` now has `content` to draw in.
+    pub fn resized(&mut self, program: Program, content: Rect) {
+        match program {
+            Program::Browser => self.browser.resized(content),
+            Program::Files => self.files.resized(content),
+            Program::Editor => self.editor.resized(content),
+            _ => {}
         }
     }
 
@@ -193,6 +305,17 @@ impl Apps {
                 }
                 Reply::Ignored
             }
+            Program::Browser => self.browser.key(key),
+            Program::Editor => self.editor.key(key),
+            Program::Media => self.media.key(key),
+            Program::Viewer => {
+                let act = self.viewer.key(key);
+                self.viewer_act(act)
+            }
+            Program::Files => {
+                let open = self.files.key(key);
+                self.launch(open)
+            }
             Program::Clock | Program::Appearance => Reply::Ignored,
         }
     }
@@ -216,13 +339,48 @@ impl Apps {
             Program::Calculator => accessories::calculator_click(&mut self.calculator, content, x, y),
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::About if accessories::ok_button(content).contains(x, y) => Reply::Close,
+            Program::Browser => self.browser.click(content, x, y),
+            Program::Editor => self.editor.click(content, x, y),
+            Program::Media => self.media.click(content, x, y),
+            Program::Viewer => {
+                let act = self.viewer.click(content, x, y);
+                self.viewer_act(act)
+            }
+            Program::Files => {
+                let open = self.files.click(content, x, y);
+                self.launch(open)
+            }
             _ => Reply::Ignored,
         }
     }
 
     /// A scheme row runs the Terminal's `theme` command, so the console
     /// and the desktop agree; a wallpaper row changes the backdrop.
+    /// The window style: the scheme, with the accent the user picked.
+    pub fn style(&self) -> Style {
+        let mut style = Style::new(self.terminal.theme);
+        let accent = super::prefs::get().accent;
+        if accent > 0 {
+            style.select = super::prefs::PALETTE[(accent - 1) as usize % 12];
+            style.select_ink = Color(255, 255, 255);
+        }
+        style
+    }
+
     fn appearance_click(&mut self, content: Rect, x: u32, y: u32, services: &Services) -> Reply {
+        for page in 0..2u8 {
+            if accessories::appearance_tab(content, page).contains(x, y) {
+                if self.appearance_page == page {
+                    return Reply::Ignored;
+                }
+                self.appearance_page = page;
+                return Reply::Redraw;
+            }
+        }
+        let content = accessories::appearance_body(content);
+        if self.appearance_page == 1 {
+            return if super::customize::click(content, x, y) { Reply::Restyle } else { Reply::Ignored };
+        }
         if let Some(index) = (0..SCHEMES.len()).find(|&i| accessories::scheme_row(content, i).contains(x, y)) {
             let theme = SCHEMES[index];
             if theme == self.terminal.theme {
@@ -232,12 +390,25 @@ impl Apps {
             let command = Line::format(Tone::Text, format_args!("theme {}", theme.label()));
             return Reply::Console(console::execute(&mut self.terminal, services, command.text()));
         }
+        if let Some(index) = (0..5).find(|&i| accessories::scale_button(content, i).contains(x, y)) {
+            let mut p = super::prefs::get();
+            if p.scale as usize == index {
+                return Reply::Ignored;
+            }
+            p.scale = index as u8;
+            super::prefs::save(p);
+            return Reply::Restyle;
+        }
         if let Some(index) = (0..Wallpaper::ALL.len())
             .find(|&i| accessories::wallpaper_row(content, i).contains(x, y))
         {
             let wallpaper = Wallpaper::ALL[index];
-            if wallpaper != self.wallpaper {
+            let mut p = super::prefs::get();
+            if wallpaper != self.wallpaper || p.custom_wall {
                 self.wallpaper = wallpaper;
+                p.wallpaper = index as u8;
+                p.custom_wall = false;
+                super::prefs::save(p);
                 return Reply::Restyle;
             }
         }
@@ -258,10 +429,21 @@ impl Apps {
             Program::Calculator => accessories::calculator(painter, content, &self.calculator, style),
             Program::Clock => accessories::clock(painter, content, clock),
             Program::Appearance => {
-                accessories::appearance(painter, content, self.terminal.theme, self.wallpaper, style)
+                accessories::appearance_tabs(painter, content, self.appearance_page, style);
+                let body = accessories::appearance_body(content);
+                if self.appearance_page == 1 {
+                    super::customize::draw(painter, body, style, Style::new(self.terminal.theme).select);
+                } else {
+                    accessories::appearance(painter, body, self.terminal.theme, self.wallpaper, style);
+                }
             }
             Program::About => accessories::about(painter, content, style),
             Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
+            Program::Browser => self.browser.draw(painter, content, style),
+            Program::Files => self.files.draw(painter, content, style),
+            Program::Editor => self.editor.draw(painter, content, style),
+            Program::Media => self.media.draw(painter, content, style),
+            Program::Viewer => self.viewer.draw(painter, content, style),
         }
     }
 }
@@ -334,9 +516,36 @@ fn tab_rect(content: Rect, tab: usize) -> Rect {
     Rect::new(content.x + 8 + tab as u32 * 104, content.y + 8, 100, 24)
 }
 
+/// Where the display row starting at `start` ends: at the last space
+/// that fits in `cols`, or hard at `cols` for a word longer than a row.
+fn row_end(bytes: &[u8], start: usize, cols: usize) -> usize {
+    if bytes.len().saturating_sub(start) <= cols {
+        return bytes.len();
+    }
+    let window = &bytes[start..=start + cols];
+    match window.iter().rposition(|&b| b == b' ') {
+        Some(p) if p > 0 => start + p,
+        _ => start + cols,
+    }
+}
+
+/// The byte offsets where a line's display rows start, word-wrapped.
+fn row_starts(bytes: &[u8], cols: usize, out: &mut [usize; 32]) -> usize {
+    let (mut start, mut n) = (0, 0);
+    loop {
+        out[n] = start;
+        n += 1;
+        let end = row_end(bytes, start, cols.max(1));
+        if end >= bytes.len() || n == out.len() || start > 255 {
+            return n;
+        }
+        start = end + usize::from(bytes[end] == b' ');
+    }
+}
+
 fn chunk(bytes: &[u8], offset: usize, cols: usize) -> &[u8] {
     let start = offset.min(bytes.len());
-    &bytes[start..(start + cols).min(bytes.len())]
+    &bytes[start..row_end(bytes, start, cols.max(1))]
 }
 
 /// Wrap the console's current rows into display rows of `cols` bytes, as
@@ -349,19 +558,20 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
         return 0;
     }
     let pieces = |index: usize| {
-        console
-            .row(index)
-            .map_or(1, |line| line.bytes().len().max(1).div_ceil(cols))
+        let mut starts = [0usize; 32];
+        let n = console.row(index).map_or(1, |line| row_starts(line.bytes(), cols, &mut starts));
+        (starts, n)
     };
     let mut filled = 0;
     if console.view == View::Activity {
         let end = console.rows().saturating_sub(console.scroll);
         'lines: for index in (0..end).rev() {
-            for piece in (0..pieces(index)).rev() {
+            let (starts, n) = pieces(index);
+            for piece in (0..n).rev() {
                 if filled == capacity {
                     break 'lines;
                 }
-                out[filled] = (index as u8, (piece * cols) as u8);
+                out[filled] = (index as u8, starts[piece] as u8);
                 filled += 1;
             }
         }
@@ -373,11 +583,12 @@ fn visual_rows(console: &Console, cols: usize, capacity: usize, out: &mut [(u8, 
             console.scroll
         };
         'rows: for index in start..console.rows() {
-            for piece in 0..pieces(index) {
+            let (starts, n) = pieces(index);
+            for &start in &starts[..n] {
                 if filled == capacity {
                     break 'rows;
                 }
-                out[filled] = (index as u8, (piece * cols) as u8);
+                out[filled] = (index as u8, start as u8);
                 filled += 1;
             }
         }
@@ -558,8 +769,15 @@ mod tests {
         let count = visual_rows(&console, 20, 5, &mut rows);
         assert_eq!(
             &rows[..count],
-            &[(27, 20), (28, 0), (28, 20), (29, 0), (29, 20)]
+            &[(28, 8), (28, 28), (29, 0), (29, 8), (29, 28)]
         );
+        // Rows break after whole words; only a word longer than a row splits.
+        let line = b"CPU / IRQs masked / exceptions";
+        let mut starts = [0usize; 32];
+        let n = row_starts(line, 20, &mut starts);
+        assert_eq!(&starts[..n], &[0, 20]);
+        assert_eq!(chunk(line, 0, 20), b"CPU / IRQs masked /");
+        assert_eq!(chunk(line, 20, 20), b"exceptions");
         assert_eq!(visual_rows(&console, 20, 0, &mut rows), 0);
     }
 
@@ -613,15 +831,25 @@ mod tests {
         let services = Services::default();
         let mut apps = Apps::new();
         let content = Rect::new(10, 40, 372, 286);
-        let amber = accessories::scheme_row(content, 1);
+        let amber = accessories::scheme_row(accessories::appearance_body(content), 1);
         let reply = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(reply, Reply::Console(console::Change::Full));
         assert_eq!(apps.terminal.theme, SCHEMES[1]);
         let again = apps.click(Program::Appearance, content, amber.x + 5, amber.y + 5, &services);
         assert_eq!(again, Reply::Ignored);
-        let teal = accessories::wallpaper_row(content, 2);
+        let teal = accessories::wallpaper_row(accessories::appearance_body(content), 2);
         let reply = apps.click(Program::Appearance, content, teal.x + 5, teal.y + 5, &services);
         assert_eq!(reply, Reply::Restyle);
         assert_eq!(apps.wallpaper, Wallpaper::Teal);
     }
+}
+
+/// `file://` plus the disk path, for Wander.
+fn storage_url(path: &[u8], out: &mut [u8]) -> usize {
+    let prefix = b"file://";
+    let n = prefix.len().min(out.len());
+    out[..n].copy_from_slice(&prefix[..n]);
+    let k = path.len().min(out.len() - n);
+    out[n..n + k].copy_from_slice(&path[..k]);
+    n + k
 }

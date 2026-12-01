@@ -4,16 +4,19 @@
 //! (bevels, buttons, gradients, discs, rings and lines), the window
 //! schemes, the wallpapers, the Syllaslop emblem and the pointer.
 use super::dock;
+use super::theme;
 use crate::console::{Theme, Tone};
-use crate::graphics::{mix, Color, Font, Framebuffer, Ink, Rect, BODY, SMALL};
+use crate::graphics::{mix, Color, Font, Framebuffer, Ink, Rect, SMALL};
 
-pub const FACE: Color = Color(216, 213, 207);
-pub const FACE_DARK: Color = Color(198, 195, 188);
+// The widget kit takes its colours from the design tokens in theme.rs, so
+// programs, frames and the Dock share one palette.
+pub const FACE: Color = Color(234, 230, 222);
+pub const FACE_DARK: Color = Color(218, 213, 204);
 pub const HIGHLIGHT: Color = Color(255, 255, 255);
-pub const LIGHT_EDGE: Color = Color(238, 236, 232);
-pub const SHADOW: Color = Color(140, 137, 131);
-pub const DARK: Color = Color(58, 57, 55);
-pub const INK: Color = Color(16, 16, 20);
+pub const LIGHT_EDGE: Color = Color(246, 244, 239);
+pub const SHADOW: Color = theme::SOFT_LINE;
+pub const DARK: Color = theme::LINE;
+pub const INK: Color = theme::INK;
 pub const MUTED_LIGHT: Color = Color(98, 98, 106);
 pub const PAPER: Color = Color(255, 255, 255);
 pub const WHITE: Color = Color(255, 255, 255);
@@ -183,6 +186,17 @@ impl<'a> Painter<'a> {
     }
 
     pub fn text(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, fore: Color, back: Color) {
+        if scale == 1 && font.h == SMALL.h && font.w == SMALL.w {
+            if self.visible(rect) {
+                super::sans::REGULAR.draw_in(self, rect, text, fore, &|_| back);
+            }
+            return;
+        }
+        self.text_fixed(rect, text, font, scale, fore, back);
+    }
+
+    /// Monospace text, for views laid out in character columns.
+    pub fn text_fixed(&mut self, rect: Rect, text: &[u8], font: &Font, scale: u32, fore: Color, back: Color) {
         if self.visible(rect) {
             self.surface
                 .draw_text(rect, self.clip, text, font, scale, Ink { fore, back });
@@ -231,6 +245,17 @@ impl<'a> Painter<'a> {
         bold: bool,
         back: &dyn Fn(u32) -> Color,
     ) {
+        if font.h == SMALL.h && font.w == SMALL.w {
+            if !self.visible(Rect::new(rect.x, rect.y, rect.w + 1, rect.h + 1)) {
+                return;
+            }
+            let face = if bold { super::sans::BOLD } else { super::sans::REGULAR };
+            if let Some(shadow) = shadow {
+                face.draw_in(self, Rect::new(rect.x + 1, rect.y + 1, rect.w, rect.h), text, shadow, back);
+            }
+            face.draw_in(self, rect, text, fore, back);
+            return;
+        }
         let weight = if bold { 2 } else { 1 };
         if let Some(shadow) = shadow {
             for dx in 0..weight {
@@ -244,16 +269,22 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// A push button with a centred label.
+    /// A push button with a centred label: a softly rounded, top-lit
+    /// shape that sinks (gradient reversed, label nudged) when `down`.
     pub fn button(&mut self, rect: Rect, label: &[u8], face: Color, ink: Color, down: bool) {
-        self.fill(rect.inset(2), face);
-        self.bevel(rect, !down);
+        let (top, bottom) = if down {
+            (mix(face, DARK, 30), mix(face, HIGHLIGHT, 60))
+        } else {
+            (mix(face, HIGHLIGHT, 150), mix(face, DARK, 18))
+        };
+        theme::rounded(self, rect, mix(face, DARK, 150), top, bottom);
         let mut text = centred(rect, label, &SMALL);
         if down {
             text.x += 1;
             text.y += 1;
         }
-        self.text(text, label, &SMALL, 1, ink, face);
+        let back = theme::rounded_back(rect, top, bottom);
+        self.label(text, label, &SMALL, ink, None, false, &back);
     }
 
     /// A radio button centred on (cx, cy).
@@ -269,7 +300,7 @@ impl<'a> Painter<'a> {
     pub fn group(&mut self, rect: Rect, title: &[u8]) {
         let half = SMALL.h / 2;
         self.etch(Rect::new(rect.x, rect.y + half, rect.w, rect.h.saturating_sub(half)));
-        let label = Rect::new(rect.x + 10, rect.y, title.len() as u32 * SMALL.w + 8, SMALL.h);
+        let label = Rect::new(rect.x + 10, rect.y, text_width(title, &SMALL) + 8, SMALL.h);
         self.fill(label, FACE);
         self.text(
             Rect::new(label.x + 4, label.y, label.w - 4, SMALL.h),
@@ -420,13 +451,22 @@ pub fn vertical(top: u32, height: u32, from: Color, to: Color) -> impl Fn(u32) -
 
 /// Where `text` sits when centred in `area`.
 pub fn centred(area: Rect, text: &[u8], font: &Font) -> Rect {
-    let w = (text.len() as u32 * font.w).min(area.w);
+    let w = (text_width(text, font) + 1).min(area.w);
     Rect::new(
         area.x + (area.w - w) / 2,
         area.y + area.h.saturating_sub(font.h) / 2,
         w,
         font.h,
     )
+}
+
+/// How wide `text` is in `font` (the interface face for SMALL).
+pub fn text_width(text: &[u8], font: &Font) -> u32 {
+    if font.h == SMALL.h && font.w == SMALL.w {
+        super::sans::REGULAR.width(text)
+    } else {
+        text.len() as u32 * font.w
+    }
 }
 
 fn around(cx: i32, cy: i32, rx: i32, ry: i32) -> Rect {
@@ -545,25 +585,59 @@ pub enum Wallpaper {
     Ocean,
     Dusk,
     Teal,
+    Orion,
+    Tatra,
+    Boundary,
+    /// A picture chosen in the Image Viewer (not in ALL).
+    Picture,
 }
 
 impl Wallpaper {
-    pub const ALL: [Self; 3] = [Self::Ocean, Self::Dusk, Self::Teal];
+    pub const ALL: [Self; 6] = [Self::Ocean, Self::Dusk, Self::Teal, Self::Orion, Self::Tatra, Self::Boundary];
+
+    /// The photograph behind a photographic wallpaper.
+    pub fn photo(self) -> Option<super::photo::Photo> {
+        match self {
+            Self::Orion => Some(super::photo::ORION),
+            Self::Tatra => Some(super::photo::TATRA),
+            Self::Boundary => Some(super::photo::BOUNDARY),
+            Self::Picture => super::viewer::wallpaper(),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Ocean => "Deep Ocean",
             Self::Dusk => "Dusk",
             Self::Teal => "Classic Teal",
+            Self::Orion => "Orion Nebula",
+            Self::Tatra => "High Tatras",
+            Self::Boundary => "Boundary Waters",
+            Self::Picture => "Your picture",
         }
     }
 
     /// The colour `level` of the way down (0 at the top, 255 at the bottom).
     pub fn sample(self, level: u8) -> Color {
+        let prefs = super::prefs::get();
+        if prefs.custom_wall {
+            return prefs.wall(level);
+        }
+        self.base(level)
+    }
+
+    /// The built-in look, ignoring any custom background.
+    pub fn base(self, level: u8) -> Color {
         let (a, b, c) = match self {
-            Self::Ocean => (Color(76, 130, 192), Color(30, 72, 132), Color(8, 22, 54)),
+            Self::Ocean => (Color(124, 152, 172), Color(68, 102, 132), Color(30, 48, 74)),
             Self::Dusk => (Color(30, 28, 82), Color(164, 82, 118), Color(250, 178, 104)),
             Self::Teal => return Color(0, 128, 128),
+            _ => {
+                let Some(photo) = self.photo() else { return Color(24, 24, 32) };
+                let y = level as u32 * (photo.height() - 1) / 255;
+                return mix(photo.pixel(photo.width() / 3, y), photo.pixel(photo.width() * 2 / 3, y), 128);
+            }
         };
         if level < 128 {
             mix(a, b, level * 2)
@@ -573,38 +647,30 @@ impl Wallpaper {
     }
 
     pub fn at(self, screen: Rect, y: u32) -> Color {
+        let prefs = super::prefs::get();
+        if let (Some(photo), false) = (self.photo(), prefs.custom_wall) {
+            let map = photo.mapping(screen, super::photo::Scale::of(prefs.scale));
+            return photo.row_tone(&map, screen, y);
+        }
         let span = screen.h.saturating_sub(1).max(1);
         self.sample((y.min(span) * 255 / span) as u8)
     }
 }
 
-/// The desktop behind the windows: the wallpaper, and on the gradient
-/// wallpapers the emblem and wordmark in the lower right.
+/// The desktop behind the windows: the wallpaper alone. It carries no
+/// wordmark or emblem, so the desktop icons and windows are the only
+/// things that ask for attention.
 pub fn backdrop(painter: &mut Painter<'_>, screen: Rect, wallpaper: Wallpaper) {
     let clip = painter.clip;
-    for y in clip.y.max(dock::HEIGHT)..clip.bottom() {
-        painter.fill(Rect::new(clip.x, y, clip.w, 1), wallpaper.at(screen, y));
-    }
-    if wallpaper == Wallpaper::Teal {
+    let work = dock::work(screen);
+    let prefs = super::prefs::get();
+    if let (Some(photo), false) = (wallpaper.photo(), prefs.custom_wall) {
+        photo.paint(painter, screen, super::photo::Scale::of(prefs.scale), work.y, work.bottom());
         return;
     }
-    let back = |y: u32| wallpaper.at(screen, y);
-    let r = 54;
-    let cx = screen.w as i32 - 170;
-    let cy = screen.h as i32 - 196;
-    emblem(painter, cx, cy, r, &back);
-    let mark = b"Syllaslop";
-    let width = mark.len() as u32 * BODY.w * 2;
-    let x = (cx - width as i32 / 2).max(0) as u32;
-    let y = (cy + r + 30).max(0) as u32;
-    let ink = mix(back(y), WHITE, 215);
-    painter.text_on(Rect::new(x, y, width, BODY.h * 2), mark, &BODY, 2, ink, &back);
-    let note = b"Desktop Edition";
-    let note_w = note.len() as u32 * SMALL.w;
-    let note_x = (cx - note_w as i32 / 2).max(0) as u32;
-    let note_y = y + BODY.h * 2 + 2;
-    let soft = mix(back(note_y), WHITE, 150);
-    painter.text_on(Rect::new(note_x, note_y, note_w, SMALL.h), note, &SMALL, 1, soft, &back);
+    for y in clip.y.max(work.y)..clip.bottom().min(work.bottom()) {
+        painter.fill(Rect::new(clip.x, y, clip.w, 1), wallpaper.at(screen, y));
+    }
 }
 
 /// The Syllaslop emblem: a glossy blue planet in a golden ring, whose far
@@ -693,6 +759,8 @@ mod tests {
         assert_eq!(shade(rect, INK, WHITE, 20), WHITE);
         assert_eq!(shade(rect, INK, WHITE, 99), WHITE);
         assert_eq!(Wallpaper::Teal.sample(200), Color(0, 128, 128));
-        assert_eq!(centred(Rect::new(0, 0, 100, 20), b"abcd", &SMALL), Rect::new(34, 2, 32, 16));
+        let w = text_width(b"abcd", &SMALL) + 1;
+        assert!(w < 4 * SMALL.w, "the interface face is proportional");
+        assert_eq!(centred(Rect::new(0, 0, 100, 20), b"abcd", &SMALL), Rect::new((100 - w) / 2, 2, w, 16));
     }
 }

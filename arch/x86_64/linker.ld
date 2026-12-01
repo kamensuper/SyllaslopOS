@@ -9,6 +9,7 @@ PHDRS
     entry PT_LOAD FLAGS(5);
     tables PT_LOAD FLAGS(6);
     text PT_LOAD FLAGS(5);
+    stack PT_LOAD FLAGS(6);
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
 }
@@ -28,6 +29,19 @@ SECTIONS
     .text ALIGN(PAGE_SIZE) : AT(ADDR(.text) - KERNEL_BASE) {
         *(.text .text.*)
     } :text
+    /* The boot stack sits right after the code, so it and its guard page
+       stay inside the first 2 MiB that paging.rs splits into 4 KiB pages
+       however large the read-only assets (wallpapers, icons, fonts) grow.
+       Everything after it is mapped by the boot stub's 2 MiB leaves. */
+    .stack ALIGN(PAGE_SIZE) (NOLOAD) : AT(ADDR(.stack) - KERNEL_BASE) {
+        /* paging.rs unmaps this page, so a stack overflow faults instead of
+           silently overwriting the code below the stack. */
+        __stack_guard = .;
+        . += PAGE_SIZE;
+        __stack_bottom = .;
+        . += 0x40000;
+        __stack_top = .;
+    } :stack
     .rodata ALIGN(PAGE_SIZE) : AT(ADDR(.rodata) - KERNEL_BASE) {
         *(.rodata .rodata.*)
     } :rodata
@@ -36,18 +50,14 @@ SECTIONS
     } :data
     .bss ALIGN(PAGE_SIZE) (NOLOAD) : AT(ADDR(.bss) - KERNEL_BASE) {
         *(.bss .bss.* COMMON)
-        /* paging.rs unmaps this page, so a stack overflow faults instead of
-           silently overwriting the data below the stack. */
         . = ALIGN(PAGE_SIZE);
-        __stack_guard = .;
-        . += PAGE_SIZE;
-        __stack_bottom = .;
-        . += 0x40000;
-        __stack_top = .;
+        __kernel_end = .;
     } :data
 
     /DISCARD/ : { *(.eh_frame .eh_frame.* .note.GNU-stack .comment) }
 }
 
 ASSERT((__stack_top - KERNEL_BASE) <= 0x200000,
-       "the kernel must end inside the first 2 MiB, which paging.rs splits into 4 KiB pages")
+       "the boot stack must end inside the first 2 MiB, which paging.rs splits into 4 KiB pages")
+ASSERT((__kernel_end - KERNEL_BASE) <= 0x2000000,
+       "the kernel image must end below 32 MiB, where DOOM's arena and GRUB modules go")

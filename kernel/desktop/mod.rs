@@ -9,11 +9,21 @@
 //! desktop. Everything here is bounded: no heap, one window per program.
 mod accessories;
 mod apps;
+mod browser;
+mod editor;
+mod files;
+mod media;
+mod customize;
+pub mod prefs;
 mod canvas;
 mod decorator;
 mod dock;
 mod icons;
 mod server;
+mod theme;
+mod photo;
+mod sans;
+pub mod viewer;
 
 use core::fmt::Write;
 
@@ -108,6 +118,7 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
             }
         }
+        desk.pump_media();
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(rtc::now());
