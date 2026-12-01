@@ -68,6 +68,8 @@ pub struct DockView {
     pub wallpaper: canvas::Wallpaper,
     /// The task tile under the pointer, which shows its full title.
     pub hover: Option<usize>,
+    /// The pointer rests on the clock: show the long date and zone.
+    pub clock_hover: bool,
 }
 
 /// The smoke the Dock's glass is tinted with, and how strongly.
@@ -167,6 +169,92 @@ pub fn tooltip(screen: Rect, slot: usize, count: usize, title: &[u8]) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// "Tuesday, 1 December 2026  UTC+3", for the clock's tooltip.
+pub fn clock_tip_text(time: &DateTime, buf: &mut [u8]) -> usize {
+    let mut out = crate::time::Out::new(buf);
+    let _ = crate::time::write_long_date(&mut out, time);
+    let _ = core::fmt::Write::write_str(&mut out, "  ");
+    let _ = crate::time::write_zone(&mut out, time.offset);
+    out.len
+}
+
+/// Where the clock's tooltip goes: right-aligned with the tray, outside the bar.
+pub fn clock_tooltip(screen: Rect, text: &[u8]) -> Rect {
+    let tray = clock(screen);
+    let w = (super::sans::REGULAR.width(text) + 16).min(screen.w);
+    let h = 22;
+    let bar = bar(screen);
+    let y = if bar.y == 0 { bar.bottom() + 4 } else { bar.y.saturating_sub(h + 4) };
+    Rect::new(tray.right().saturating_sub(w), y, w, h)
+}
+
+const CELL_W: u32 = 30;
+const CELL_H: u32 = 24;
+const CAL_W: u32 = 7 * CELL_W + 16;
+const CAL_H: u32 = 36 + 20 + 6 * CELL_H + 10;
+
+/// The month calendar that opens from the clock, under (or over) the tray.
+pub fn calendar_frame(screen: Rect) -> Rect {
+    let tray = clock(screen);
+    let x = tray.right().saturating_sub(CAL_W).min(screen.w.saturating_sub(CAL_W));
+    let bar = bar(screen);
+    let y = if bar.y == 0 { bar.bottom() + 4 } else { bar.y.saturating_sub(CAL_H + 4) };
+    Rect::new(x, y, CAL_W, CAL_H)
+}
+
+pub fn calendar_prev(frame: Rect) -> Rect {
+    Rect::new(frame.x + 8, frame.y + 8, 26, 22)
+}
+
+pub fn calendar_next(frame: Rect) -> Rect {
+    Rect::new(frame.right().saturating_sub(34), frame.y + 8, 26, 22)
+}
+
+/// The cell of `day` in the grid for `year`/`month` (weeks start on Monday).
+pub fn calendar_cell(frame: Rect, year: i32, month: u8, day: u8) -> Rect {
+    let first = crate::time::weekday(crate::time::days_from_civil(year, month, 1)) as u32;
+    let index = first + u32::from(day) - 1;
+    Rect::new(frame.x + 8 + (index % 7) * CELL_W, frame.y + 56 + (index / 7) * CELL_H, CELL_W, CELL_H)
+}
+
+/// The month after (`step` 1) or before (`step` -1) `year`/`month`.
+pub fn step_month(year: i32, month: u8, step: i32) -> (i32, u8) {
+    let index = year * 12 + i32::from(month) - 1 + step;
+    (index.div_euclid(12), (index.rem_euclid(12) + 1) as u8)
+}
+
+pub fn draw_calendar(painter: &mut Painter<'_>, frame: Rect, year: i32, month: u8, today: Option<DateTime>, style: &Style) {
+    if !painter.visible(frame) {
+        return;
+    }
+    painter.fill(frame.inset(2), MENU_FACE);
+    painter.outline(frame, LINE);
+    painter.edges(frame.inset(1), SHEEN, SOFT_LINE);
+    let mut buf = [0u8; 24];
+    let mut title = crate::time::Out::new(&mut buf);
+    let _ = core::fmt::Write::write_fmt(&mut title, format_args!("{} {}", crate::time::MONTHS_LONG[(month as usize + 11) % 12], year));
+    let head = Rect::new(frame.x + 40, frame.y + 12, frame.w.saturating_sub(80), SMALL.h);
+    painter.text(canvas::centred(head, title.text(), &SMALL), title.text(), &SMALL, 1, INK, MENU_FACE);
+    painter.button(calendar_prev(frame), b"<", canvas::FACE, INK, false);
+    painter.button(calendar_next(frame), b">", canvas::FACE, INK, false);
+    for (i, name) in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].iter().enumerate() {
+        let cell = Rect::new(frame.x + 8 + i as u32 * CELL_W, frame.y + 38, CELL_W, SMALL.h);
+        let ink = if i >= 5 { Color(170, 60, 60) } else { Color(110, 110, 120) };
+        painter.text(canvas::centred(cell, name.as_bytes(), &SMALL), name.as_bytes(), &SMALL, 1, ink, MENU_FACE);
+    }
+    for day in 1..=crate::time::month_len(year, month) {
+        let cell = calendar_cell(frame, year, month, day);
+        let is_today = today.is_some_and(|t| (t.year, t.month, t.day) == (year, month, day));
+        let (ink, face) = if is_today { (style.select_ink, style.select) } else { (INK, MENU_FACE) };
+        if is_today {
+            painter.fill(cell.inset(2), face);
+        }
+        let mut digits = [0u8; 4];
+        let n = crate::web::format_number(i64::from(day), &mut digits);
+        painter.text(canvas::centred(cell, &digits[..n], &SMALL), &digits[..n], &SMALL, 1, ink, face);
+    }
+}
+
 pub fn menu(screen: Rect) -> Rect {
     let h = 8 + MENU.len() as u32 * ROW + SEPARATOR;
     let bar = bar(screen);
@@ -258,6 +346,17 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             } else {
                 painter.fill(Rect::new(rect.x + rect.w / 2 - 1, pip_y, 3, 2), GLASS_DIM);
             }
+        }
+
+        // Resting on the clock: the long date and the zone.
+        if let (true, Some(time)) = (view.clock_hover, view.clock) {
+            let mut buf = [0u8; 64];
+            let n = clock_tip_text(&time, &mut buf);
+            let tip = clock_tooltip(screen, &buf[..n]);
+            let (top, bottom) = (Color(40, 42, 56), Color(22, 24, 34));
+            theme::rounded(painter, tip, Color(110, 114, 132), top, bottom);
+            let back = theme::rounded_back(tip, top, bottom);
+            painter.label(Rect::new(tip.x + 8, tip.y + (tip.h - SMALL.h) / 2 + 1, tip.w - 12, SMALL.h), &buf[..n], &SMALL, GLASS_INK, None, false, &back);
         }
 
         // The hovered task's full title, on smoked glass outside the bar.
@@ -403,6 +502,25 @@ pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_calendar_lays_out_months_from_monday() {
+        let screen = Rect::new(0, 0, 1024, 768);
+        let frame = calendar_frame(screen);
+        assert_eq!(frame.intersect(screen), frame, "on screen");
+        // 1 December 2026 is a Tuesday: second column, first row.
+        let first = calendar_cell(frame, 2026, 12, 1);
+        assert_eq!(((first.x - frame.x - 8) / CELL_W, (first.y - frame.y - 56) / CELL_H), (1, 0));
+        // 31 December 2026 is a Thursday in the fifth row.
+        let last = calendar_cell(frame, 2026, 12, 31);
+        assert_eq!(((last.x - frame.x - 8) / CELL_W, (last.y - frame.y - 56) / CELL_H), (3, 4));
+        // A month starting on Sunday with 31 days needs the sixth row; it fits.
+        let edge = calendar_cell(frame, 2026, 3, 31);
+        assert!(edge.bottom() <= frame.bottom(), "March 2026 starts on a Sunday");
+        assert_eq!(step_month(2026, 12, 1), (2027, 1));
+        assert_eq!(step_month(2027, 1, -1), (2026, 12));
+        assert_eq!(step_month(2026, 6, -7), (2025, 11));
+    }
 
     #[test]
     fn the_context_menu_stays_on_screen() {

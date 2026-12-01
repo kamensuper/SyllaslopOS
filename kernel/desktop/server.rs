@@ -141,6 +141,10 @@ pub struct Server {
     hot: Option<(Program, Hit)>,
     /// The Dock task tile under the pointer (for its tooltip).
     dock_hover: Option<usize>,
+    /// The pointer rests on the clock (for its tooltip).
+    clock_hover: bool,
+    /// The open month calendar: (year, month).
+    calendar: Option<(i32, u8)>,
     /// The desktop's right-click menu, when open.
     context: Option<Context>,
     /// The open launcher menu and its selected entry.
@@ -170,6 +174,8 @@ impl Server {
             drag: None,
             hot: None,
             dock_hover: None,
+            clock_hover: false,
+            calendar: None,
             context: None,
             menu: None,
             clock: None,
@@ -266,6 +272,15 @@ impl Server {
     /// open menu, then the focused window.
     pub fn key(&mut self, key: Key, services: &Services) -> Effects {
         let mut fx = Effects::default();
+        if self.calendar.is_some() {
+            match key {
+                Key::Escape => self.toggle_calendar(),
+                Key::Left | Key::PageUp => self.step_calendar(-1),
+                Key::Right | Key::PageDown => self.step_calendar(1),
+                _ => {}
+            }
+            return fx;
+        }
         match (key, self.menu) {
             (Key::Menu, menu) => {
                 let next = if menu.is_some() { None } else { Some(0) };
@@ -370,6 +385,14 @@ impl Server {
         if previous.map(shown) != Some(shown(time)) {
             self.damage.add(dock::clock(self.screen));
         }
+        if previous.map(|t| (t.year, t.month, t.day, t.offset)) != Some((time.year, time.month, time.day, time.offset)) {
+            if self.calendar.is_some() {
+                self.damage.add(dock::calendar_frame(self.screen));
+            }
+            if self.clock_hover {
+                self.damage_clock_tip();
+            }
+        }
         if self
             .index(Program::Clock)
             .is_some_and(|index| !self.stack[index].hidden)
@@ -441,10 +464,14 @@ impl Server {
             clock: self.clock,
             wallpaper: self.apps.wallpaper,
             hover: self.dock_hover,
+            clock_hover: self.clock_hover,
         };
         dock::draw(&mut painter, self.screen, &style, &view);
         if let Some(context) = self.context {
             dock::draw_context(&mut painter, context.frame, context.selected, &style);
+        }
+        if let Some((year, month)) = self.calendar {
+            dock::draw_calendar(&mut painter, dock::calendar_frame(self.screen), year, month, self.clock, &style);
         }
         if self.pointer_enabled {
             canvas::cursor(&mut painter, self.cursor);
@@ -772,6 +799,11 @@ impl Server {
     /// Track which Dock task the pointer rests on; repaint the old and new
     /// tooltips when it changes.
     fn update_dock_hover(&mut self, x: u32, y: u32) {
+        let on_clock = dock::clock(self.screen).contains(x, y) && self.menu.is_none() && self.calendar.is_none();
+        if on_clock != self.clock_hover {
+            self.clock_hover = on_clock;
+            self.damage_clock_tip();
+        }
         let tasks = self.tasks();
         let count = tasks.iter().flatten().count();
         let hover = (0..count).find(|&slot| dock::task(self.screen, slot, count).contains(x, y)).filter(|_| self.menu.is_none());
@@ -785,6 +817,54 @@ impl Server {
             }
         }
         self.dock_hover = hover;
+    }
+
+    /// Repaint where the clock's tooltip is (or was).
+    fn damage_clock_tip(&mut self) {
+        if let Some(time) = self.clock {
+            let mut buf = [0u8; 64];
+            let n = dock::clock_tip_text(&time, &mut buf);
+            self.damage.add(dock::clock_tooltip(self.screen, &buf[..n]));
+        }
+    }
+
+    /// Open the calendar on the current month, or close it.
+    fn toggle_calendar(&mut self) {
+        let frame = dock::calendar_frame(self.screen);
+        self.calendar = match self.calendar {
+            Some(_) => None,
+            None => Some(self.clock.map_or((2026, 1), |t| (t.year, t.month))),
+        };
+        if self.clock_hover {
+            self.clock_hover = false;
+            self.damage_clock_tip();
+        }
+        self.damage.add(frame);
+    }
+
+    fn step_calendar(&mut self, step: i32) {
+        if let Some((year, month)) = self.calendar {
+            self.calendar = Some(dock::step_month(year, month, step));
+            self.damage.add(dock::calendar_frame(self.screen));
+        }
+    }
+
+    /// A click while the calendar is open: its arrows change the month, a
+    /// click inside does nothing else, and any other click closes it.
+    /// Returns true when the click was used up.
+    fn calendar_press(&mut self, x: u32, y: u32) -> bool {
+        if self.calendar.is_none() {
+            return false;
+        }
+        let frame = dock::calendar_frame(self.screen);
+        if dock::calendar_prev(frame).contains(x, y) {
+            self.step_calendar(-1);
+        } else if dock::calendar_next(frame).contains(x, y) {
+            self.step_calendar(1);
+        } else if !frame.contains(x, y) {
+            self.toggle_calendar();
+        }
+        true
     }
 
     /// Follow the pointer with the bottom-right corner of window `index`.
@@ -810,6 +890,9 @@ impl Server {
     }
 
     fn press(&mut self, x: u32, y: u32, services: &Services, fx: &mut Effects) {
+        if self.calendar_press(x, y) {
+            return;
+        }
         if self.menu.is_some() {
             let entry = (0..dock::MENU.len()).find(|&i| dock::menu_item(self.screen, i).contains(x, y));
             match entry {
@@ -821,6 +904,8 @@ impl Server {
         if dock::bar(self.screen).contains(x, y) {
             if dock::launcher(self.screen).contains(x, y) {
                 self.set_menu(Some(0), fx);
+            } else if dock::clock(self.screen).contains(x, y) {
+                self.toggle_calendar();
             } else if let Some(program) = self.task_at(x, y) {
                 // A task button raises its window, or hides it if it is
                 // already in front.
@@ -1237,6 +1322,41 @@ mod tests {
                 .find(|rect| !rect.is_empty() && rect.intersect(clip) != **rect);
             assert_eq!(stray, None, "clip {clip:?}");
         }
+    }
+
+    #[test]
+    fn the_clock_shows_a_tooltip_and_opens_a_calendar() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        let unix = crate::time::days_from_civil(2026, 12, 1) * 86_400 + 9 * 3600;
+        desk.tick(Some(unix));
+        let tray = dock::clock(SCREEN);
+        let (cx, cy) = (tray.x + tray.w / 2, tray.y + tray.h / 2);
+        desk.update_dock_hover(cx, cy);
+        assert!(desk.clock_hover, "resting on the clock shows its tooltip");
+        let mut buf = [0u8; 64];
+        let n = dock::clock_tip_text(&desk.clock.unwrap(), &mut buf);
+        assert_eq!(&buf[..n], b"Tuesday, 1 December 2026  UTC+3");
+        // A click opens December 2026; the arrows and keys change month.
+        let mut fx = Effects::default();
+        desk.press(cx, cy, &services, &mut fx);
+        assert_eq!(desk.calendar, Some((2026, 12)));
+        assert!(!desk.clock_hover, "the tooltip gives way to the calendar");
+        let frame = dock::calendar_frame(SCREEN);
+        let next = dock::calendar_next(frame);
+        desk.press(next.x + 4, next.y + 4, &services, &mut fx);
+        assert_eq!(desk.calendar, Some((2027, 1)));
+        desk.key(Key::Left, &services);
+        desk.key(Key::Left, &services);
+        assert_eq!(desk.calendar, Some((2026, 11)));
+        // A click inside keeps it; Escape or a click outside closes it.
+        desk.press(frame.x + 20, frame.bottom() - 6, &services, &mut fx);
+        assert!(desk.calendar.is_some());
+        desk.key(Key::Escape, &services);
+        assert_eq!(desk.calendar, None);
+        desk.press(cx, cy, &services, &mut fx);
+        desk.press(10, SCREEN.h - 10, &services, &mut fx);
+        assert_eq!(desk.calendar, None);
     }
 
     #[test]

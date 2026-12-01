@@ -8,8 +8,8 @@ PHDRS
 {
     entry PT_LOAD FLAGS(5);
     tables PT_LOAD FLAGS(6);
-    text PT_LOAD FLAGS(5);
     stack PT_LOAD FLAGS(6);
+    text PT_LOAD FLAGS(5);
     rodata PT_LOAD FLAGS(4);
     data PT_LOAD FLAGS(6);
 }
@@ -26,25 +26,25 @@ SECTIONS
     } :tables
 
     . += KERNEL_BASE;
-    .text ALIGN(PAGE_SIZE) : AT(ADDR(.text) - KERNEL_BASE) {
-        *(.text .text.*)
-    } :text
-    /* The boot stack sits right after the code, so it and its guard page
-       stay inside the first 2 MiB that paging.rs splits into 4 KiB pages
-       however large the read-only assets (wallpapers, icons, fonts) grow.
-       Everything after it is mapped by the boot stub's 2 MiB leaves. */
+    /* The boot stack comes first, before the code, so it and its guard
+       page always stay inside the first 2 MiB that paging.rs splits into
+       4 KiB pages, however large the code and assets grow. (It used to
+       follow the code, and growing code pushed it past 2 MiB.) Everything
+       after it is mapped by the boot stub's 2 MiB leaves. */
     .stack ALIGN(PAGE_SIZE) (NOLOAD) : AT(ADDR(.stack) - KERNEL_BASE) {
         /* paging.rs unmaps this page, so a stack overflow faults instead of
-           silently overwriting the code below the stack. */
+           silently overwriting the boot tables below the stack. */
         __stack_guard = .;
         . += PAGE_SIZE;
         __stack_bottom = .;
-        /* 384 KiB, the most that fits below 2 MiB today: HTTPS certificate
-           checks under the desktop loop (whose own frame is ~160 KiB)
-           overflowed 256 KiB. */
-        . += 0x60000;
+        /* 512 KiB: HTTPS certificate checks under the desktop loop (whose
+           own frame is ~160 KiB) overflowed 256 KiB. */
+        . += 0x80000;
         __stack_top = .;
     } :stack
+    .text ALIGN(PAGE_SIZE) : AT(ADDR(.text) - KERNEL_BASE) {
+        *(.text .text.*)
+    } :text
     .rodata ALIGN(PAGE_SIZE) : AT(ADDR(.rodata) - KERNEL_BASE) {
         *(.rodata .rodata.*)
     } :rodata
