@@ -29,9 +29,21 @@ parsers have host tests.
 COM1 reports `SYLLASLOPOS: cpus N of M (lapic ids ...); APs parked`, and
 the Terminal's `cpu` shows the count. Checked in QEMU with -smp 1, 2, 4.
 
+## Per-CPU state (in place, APs still parked)
+
+- Each AP loads its own GDT (a copy of the BSP's, same selectors) with
+  its own TSS and IST stacks, the shared IDT, and the SYSCALL MSRs.
+- Each AP switches to its own PML4 and low PDPT (copies of the BSP's):
+  the user window `low_pdpt[1]` is per CPU, the rest is shared.
+- The SYSCALL entry reaches a per-CPU block through GS: `swapgs`, the
+  program's RSP at gs:0, the kernel stack top at gs:8. `enter` writes
+  GS_BASE = 0 and KERNEL_GS_BASE = the block on every entry to ring 3, so
+  a `leave` that skips the swap back does no harm. Each CPU has its own
+  64 KiB kernel stack and current slot; `smp::cpu()` finds the index from
+  the CPUID APIC id.
+
 ## Next stage
 
-- Per-CPU data (GS base), a per-CPU TSS and kernel stack for ring 3.
 - A lock around the process table and per-CPU run queues; the LAPIC timer
   on each CPU for preemption.
 - The desktop, drivers and interrupts stay on the BSP; APs run programs.

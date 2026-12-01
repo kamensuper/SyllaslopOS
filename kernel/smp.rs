@@ -69,6 +69,18 @@ static ONLINE: AtomicU32 = AtomicU32::new(1);
 static IDS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 static mut LISTED: usize = 1;
 
+/// This CPU's index (0 the BSP), from its APIC id (CPUID leaf 1).
+pub fn cpu() -> usize {
+    #[cfg(target_os = "none")]
+    {
+        let id = (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8;
+        let n = (online() as usize).min(MAX_CPUS);
+        (0..n).find(|&i| IDS[i].load(Ordering::Acquire) == id).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "none"))]
+    0
+}
+
 /// CPUs running (the BSP plus parked APs).
 pub fn online() -> u32 {
     ONLINE.load(Ordering::Acquire)
@@ -181,12 +193,14 @@ mod kernel {
 
     /// An AP lands here in long mode on its own stack.
     extern "C" fn ap_entry(index: u64) -> ! {
-        // SAFETY: the BSP's tables, filled before the AP was started.
+        let i = (index as usize).min(MAX_CPUS - 1);
+        // SAFETY: this AP's own GDT/TSS and page tables; the BSP's are
+        // complete before any AP starts.
         unsafe {
-            asm!("lgdt [{}]", in(reg) core::ptr::addr_of!(GDTR), options(readonly, nostack));
-            asm!("lidt [{}]", in(reg) core::ptr::addr_of!(IDTR), options(readonly, nostack));
+            crate::interrupts::install_ap(i);
+            own_tables(i);
         }
-        let id = (lapic_read(0x20) >> 24) as u8;
+        let id = (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8;
         if let Some(slot) = IDS.get(index as usize) {
             slot.store(id, Ordering::Release);
         }
@@ -195,6 +209,30 @@ mod kernel {
             // SAFETY: a parked AP waits with interrupts masked.
             unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
         }
+    }
+
+    /// Each AP's own top two page-table levels: the user window
+    /// (low_pdpt[1]) is per CPU, everything else is shared with the BSP.
+    #[repr(C, align(4096))]
+    struct Level([u64; 512]);
+    static mut PML4S: [Level; MAX_CPUS] = [const { Level([0; 512]) }; MAX_CPUS];
+    static mut PDPTS: [Level; MAX_CPUS] = [const { Level([0; 512]) }; MAX_CPUS];
+
+    /// Copy the BSP's PML4 and low PDPT for AP `i` and switch to them.
+    unsafe fn own_tables(i: usize) {
+        const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+        let cr3: u64;
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+        let bsp = &*((cr3 & ADDRESS) as *const [u64; 512]);
+        let pml4 = &mut (*core::ptr::addr_of_mut!(PML4S))[i].0;
+        let pdpt = &mut (*core::ptr::addr_of_mut!(PDPTS))[i].0;
+        *pml4 = *bsp;
+        *pdpt = *((bsp[0] & ADDRESS) as *const [u64; 512]);
+        pdpt[1] = 0;
+        // Kernel statics sit at KERNEL_BASE + physical.
+        let phys = |va: u64| va - crate::paging::KERNEL_BASE;
+        pml4[0] = phys(pdpt.as_ptr() as u64) | (bsp[0] & !ADDRESS);
+        asm!("mov cr3, {}", in(reg) phys(pml4.as_ptr() as u64), options(nostack));
     }
 
     static mut LAPIC: usize = 0;

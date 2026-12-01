@@ -373,13 +373,90 @@ pub unsafe fn set_gate(vector: usize, handler: u64) {
     tables.idt[vector] = Gate::new(handler, 0);
 }
 
-/// The stack the CPU switches to when ring 3 is interrupted.
+/// The stack CPU `cpu` switches to when ring 3 is interrupted.
 ///
 /// # Safety
-/// `top` must be a valid, 16-byte aligned kernel stack top.
-pub unsafe fn set_kernel_stack(top: u64) {
-    let tables = TABLES.0.get();
-    core::ptr::addr_of_mut!((*tables).tss.rsp).cast::<u64>().write_unaligned(top);
+/// `top` must be a valid, 16-byte aligned kernel stack top; call on `cpu`.
+pub unsafe fn set_kernel_stack(cpu: usize, top: u64) {
+    let tss = if cpu == 0 {
+        core::ptr::addr_of_mut!((*TABLES.0.get()).tss)
+    } else {
+        core::ptr::addr_of_mut!((*AP_TABLES.0.get())[cpu.min(AP_MAX - 1)].tss)
+    };
+    core::ptr::addr_of_mut!((*tss).rsp).cast::<u64>().write_unaligned(top);
+}
+
+const AP_MAX: usize = crate::smp::MAX_CPUS;
+const AP_IST: usize = 8 * 1024;
+
+/// Each AP's own GDT (a copy of the BSP's with its own TSS descriptor),
+/// TSS and IST stacks.
+#[repr(C, align(16))]
+struct ApTables {
+    gdt: [u64; 7],
+    tss: Tss,
+    ist: [[u8; AP_IST]; 3],
+}
+
+struct ApCell(UnsafeCell<[ApTables; AP_MAX]>);
+// SAFETY: each AP touches only its own entry.
+unsafe impl Sync for ApCell {}
+static AP_TABLES: ApCell = ApCell(UnsafeCell::new(unsafe { core::mem::zeroed() }));
+
+/// On AP `index`: load its own GDT and TSS (selectors as on the BSP), the
+/// shared IDT, and the SYSCALL MSRs.
+///
+/// # Safety
+/// Call once on that AP, interrupts masked, after the BSP ran `install`.
+pub unsafe fn install_ap(index: usize) {
+    let tables = &*TABLES.0.get();
+    let ap = &mut (*AP_TABLES.0.get())[index.min(AP_MAX - 1)];
+    let ist = |i: usize| ap.ist[i].as_ptr() as u64 + AP_IST as u64;
+    ap.tss = Tss {
+        reserved0: 0,
+        rsp: [0; 3],
+        reserved1: 0,
+        ist: [ist(0), ist(1), ist(2), 0, 0, 0, 0],
+        reserved2: 0,
+        reserved3: 0,
+        iomap: size_of::<Tss>() as u16,
+    };
+    let base = core::ptr::addr_of!(ap.tss) as u64;
+    let limit = (size_of::<Tss>() - 1) as u64;
+    ap.gdt = tables.gdt;
+    ap.gdt[5] = (limit & 0xffff)
+        | ((base & 0xff_ffff) << 16)
+        | (0x89 << 40)
+        | (((limit >> 16) & 0xf) << 48)
+        | (((base >> 24) & 0xff) << 56);
+    ap.gdt[6] = base >> 32;
+    let gdt = Pointer { limit: (size_of::<[u64; 7]>() - 1) as u16, base: ap.gdt.as_ptr() as u64 };
+    asm!(
+        "lgdt [{gdt}]",
+        "push {code}",
+        "lea {tmp}, [rip + 56f]",
+        "push {tmp}",
+        "retfq",
+        "56:",
+        "mov ds, {data:x}",
+        "mov es, {data:x}",
+        "mov ss, {data:x}",
+        "ltr {tss:x}",
+        gdt = in(reg) &gdt,
+        code = in(reg) u64::from(KERNEL_CODE),
+        data = in(reg) u32::from(KERNEL_DATA),
+        tss = in(reg) u32::from(TSS_SELECTOR),
+        tmp = out(reg) _,
+    );
+    let idt = Pointer { limit: (size_of::<[Gate; 256]>() - 1) as u16, base: tables.idt.as_ptr() as u64 };
+    asm!("lidt [{}]", in(reg) &idt, options(readonly, nostack, preserves_flags));
+    extern "C" {
+        fn syllaslop_syscall_entry();
+    }
+    wrmsr(0xc000_0080, rdmsr(0xc000_0080) | 1);
+    wrmsr(0xc000_0081, (0x10u64 << 48) | (u64::from(KERNEL_CODE) << 32));
+    wrmsr(0xc000_0082, syllaslop_syscall_entry as usize as u64);
+    wrmsr(0xc000_0084, 0x4_0700);
 }
 
 #[no_mangle]

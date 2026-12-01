@@ -49,10 +49,11 @@ global_asm!(
 .pushsection .text.user,"ax",@progbits
 .global syllaslop_syscall_entry
 syllaslop_syscall_entry:
-    mov qword ptr [rip + SYLLASLOP_USER_RSP], rsp
-    mov rsp, qword ptr [rip + SYLLASLOP_KERNEL_TOP]
+    swapgs
+    mov qword ptr gs:[0], rsp
+    mov rsp, qword ptr gs:[8]
     push 0x1b
-    push qword ptr [rip + SYLLASLOP_USER_RSP]
+    push qword ptr gs:[0]
     push r11
     push 0x23
     push rcx
@@ -92,6 +93,7 @@ syllaslop_syscall_entry:
     pop rbx
     pop rax
     add rsp, 16
+    swapgs
     iretq
 
 .global syllaslop_user_enter
@@ -188,16 +190,31 @@ extern "C" {
     fn syllaslop_user_leave(saved: u64, value: u64) -> !;
 }
 
-#[no_mangle]
-static mut SYLLASLOP_USER_RSP: u64 = 0;
-#[no_mangle]
-static mut SYLLASLOP_KERNEL_TOP: u64 = 0;
-/// The kernel stack pointer `run` left from.
-static mut KERNEL_RSP: u64 = 0;
+/// Per-CPU state. The SYSCALL entry reaches it through GS (KERNEL_GS_BASE,
+/// swapped in by `swapgs`): offset 0 the program's RSP, 8 the kernel stack
+/// top. `enter` sets both GS bases on every entry to ring 3.
+#[repr(C)]
+struct PerCpu {
+    user_rsp: u64,
+    kernel_top: u64,
+    /// The kernel stack pointer `enter` left from (for `leave`).
+    kernel_rsp: u64,
+    /// The slot running on this CPU.
+    current: usize,
+}
+
+const CPUS: usize = crate::smp::MAX_CPUS;
+static mut PERCPU: [PerCpu; CPUS] = [const { PerCpu { user_rsp: 0, kernel_top: 0, kernel_rsp: 0, current: 0 } }; CPUS];
 
 #[repr(C, align(16))]
 struct KernelStack([u8; KSTACK]);
-static mut KERNEL_STACK: KernelStack = KernelStack([0; KSTACK]);
+/// A kernel stack per CPU for system calls and interrupts from ring 3.
+static mut KERNEL_STACKS: [KernelStack; CPUS] = [const { KernelStack([0; KSTACK]) }; CPUS];
+
+fn percpu() -> &'static mut PerCpu {
+    // SAFETY: each CPU uses only its own entry.
+    unsafe { &mut (*addr_of_mut!(PERCPU))[crate::smp::cpu()] }
+}
 
 static mut FRAMES: Frames = Frames::empty();
 static mut POOL_READY: bool = false;
@@ -206,7 +223,6 @@ static mut NEXT_PID: u32 = 1;
 pub const MAX: usize = 8;
 static mut PROCS: [Process; MAX] = [const { Process::EMPTY }; MAX];
 /// The slot of the program running now (valid while it runs).
-static mut CURRENT: usize = 0;
 /// The PIT interrupts ring 3 (see `init_preemption`).
 static mut PREEMPT: bool = false;
 /// Programs run in the background of the desktop loop (`pump`) rather
@@ -484,21 +500,29 @@ unsafe fn install(root: u64) {
 /// Run until the program exits, faults or parks; returns which.
 unsafe fn enter(p: &mut Process) -> u64 {
     install(p.space.root);
-    let top = addr_of_mut!(KERNEL_STACK) as u64 + KSTACK as u64;
-    SYLLASLOP_KERNEL_TOP = top;
-    interrupts::set_kernel_stack(top);
+    let cpu = crate::smp::cpu();
+    let top = addr_of_mut!(KERNEL_STACKS[cpu]) as u64 + KSTACK as u64;
+    let pc = percpu();
+    pc.kernel_top = top;
+    // GS_BASE 0 for the program, KERNEL_GS_BASE this CPU's block: the
+    // SYSCALL entry swaps them. Set every time, since `leave` skips the
+    // swap back.
+    let block = pc as *mut PerCpu as u64;
+    asm!("wrmsr", in("ecx") 0xc000_0101u32, in("eax") 0u32, in("edx") 0u32, options(nostack, preserves_flags));
+    asm!("wrmsr", in("ecx") 0xc000_0102u32, in("eax") block as u32, in("edx") (block >> 32) as u32, options(nostack, preserves_flags));
+    interrupts::set_kernel_stack(cpu, top);
     p.frame.cs = u64::from(USER_CODE);
     p.frame.ss = u64::from(USER_DATA);
     // Arithmetic flags and DF only, no IOPL; IF so the timer can take
     // the CPU back.
     p.frame.rflags = (p.frame.rflags & 0xcd5) | 0x2 | if PREEMPT { 0x200 } else { 0 };
-    let why = syllaslop_user_enter(&p.frame, addr_of_mut!(KERNEL_RSP));
+    let why = syllaslop_user_enter(&p.frame, addr_of_mut!(pc.kernel_rsp));
     install(0);
     why
 }
 
 unsafe fn leave(why: u64) -> ! {
-    syllaslop_user_leave(KERNEL_RSP, why)
+    syllaslop_user_leave(percpu().kernel_rsp, why)
 }
 
 fn procs() -> &'static mut [Process; MAX] {
@@ -508,8 +532,8 @@ fn procs() -> &'static mut [Process; MAX] {
 
 /// The program running now.
 fn proc() -> &'static mut Process {
-    // SAFETY: as above; CURRENT is set before every entry to ring 3.
-    unsafe { &mut procs()[CURRENT] }
+    // The slot is set before every entry to ring 3.
+    &mut procs()[percpu().current]
 }
 
 /// A fault in ring 3 ends the program, not the kernel.
@@ -1118,7 +1142,7 @@ fn release(slot: usize) {
 fn step(slot: usize) -> u64 {
     // SAFETY: interrupts are masked in the kernel; `enter` returns here.
     unsafe {
-        CURRENT = slot;
+        percpu().current = slot;
         enter(&mut procs()[slot])
     }
 }
