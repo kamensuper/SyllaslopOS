@@ -8,7 +8,8 @@ Desktop boot entry starts a windowed desktop in the spirit of Syllable.
 ## Build and run
 
 Use an x86-64 Linux host with [rustup](https://rustup.rs/). The repository
-selects Rust 1.85.1 and the `x86_64-unknown-none` target.
+selects Rust 1.85.1 and the `x86_64-unknown-none` target (the kernel);
+ring-3 programs use the host's `x86_64-unknown-linux-gnu` core, no_std.
 
 ```sh
 sudo apt install binutils make grub-common grub-pc-bin xorriso qemu-system-x86 qemu-system-gui python3

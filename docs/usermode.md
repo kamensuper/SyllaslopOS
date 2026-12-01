@@ -197,8 +197,27 @@ before the next stage (`user::run`).
 There is one CPU in QEMU, so "at the same time" means time-shared, as on
 any single-core machine.
 
+## Floating point
+
+Ring 3 has the x87 FPU and SSE/SSE2. Every CPU runs with CR0.MP set,
+CR0.EM clear and CR4.OSFXSR/OSXMMEXCPT set (`arch/x86_64/boot.S`, the AP
+trampoline in `kernel/smp.rs`). Each process keeps a 512-byte FXSAVE image
+(`Process::fx`, starting as after FNINIT: FCW 0x037f, MXCSR 0x1f80, all
+exceptions masked); `enter` restores it before IRETQ to ring 3 and saves it
+when the program comes back, on whichever CPU ran it. The kernel is built
+for `x86_64-unknown-none` (soft-float) and never touches these registers,
+so nothing else has to save them.
+
+Programs are built for `x86_64-unknown-linux-gnu`, `no_std`, so the
+precompiled `core` uses SSE as well; `syl.rs` supplies memcpy, memmove,
+memset, memcmp and bcmp (string instructions) and a dummy
+rust_eh_personality, and the toolchain's rust-lld links them with
+`user/link.ld`. `/bin/fpu [N]` sums 1/(i*i + k) twice and checks the runs
+agree bit for bit: three copies at once give the same values as the host
+on 1 and 2 CPUs.
+
 ## Not yet
 
 - Pipes between programs and built-in commands (those buffer stage by stage).
-- Programs are soft-float (`x86_64-unknown-none`); SSE is not enabled for
-  ring 3.
+- AVX and wider: ring 3 has x87 and SSE/SSE2 only (FXSAVE state, no
+  XSAVE).

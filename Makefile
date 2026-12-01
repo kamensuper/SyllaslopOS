@@ -82,10 +82,17 @@ $(DISK): | $(BUILD)/mkdisk
 # x86-64 target and linked into the user window by user/link.ld.
 USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.rs))
 
+# Built for x86_64-unknown-linux-gnu, not -none: its precompiled core uses
+# SSE, which ring 3 has (the kernel saves each program's registers).
+# no_std; syl.rs supplies mem* and the linker is the toolchain's rust-lld.
+USER_TARGET := x86_64-unknown-linux-gnu
+USER_LLD := $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(shell $(RUSTC) -vV | sed -n 's/^host: //p')/bin/rust-lld
+
 $(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml
 	mkdir -p "$(BUILD)/bin"
-	$(RUSTC) --edition=2021 --crate-name $* --target x86_64-unknown-none -C opt-level=2 \
+	$(RUSTC) --edition=2021 --crate-name $* --target $(USER_TARGET) -C opt-level=2 \
 		-C panic=abort -C relocation-model=static -C strip=symbols \
+		-C linker=$(USER_LLD) -C linker-flavor=ld.lld -C link-arg=-static \
 		-C link-arg=-Tuser/link.ld -C link-arg=--gc-sections -o $@ $<
 
 .PHONY: programs

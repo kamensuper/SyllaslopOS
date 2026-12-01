@@ -142,7 +142,7 @@ mod kernel {
         movw %ax, %ds
         movw %ax, %es
         movw %ax, %ss
-        movl $(1 << 5), %eax
+        movl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
         movl %eax, %cr4
         movl (TB + tcr3 - smp_trampoline_start), %eax
         movl %eax, %cr3
@@ -151,7 +151,8 @@ mod kernel {
         xorl %edx, %edx
         wrmsr
         movl %cr0, %eax
-        orl $0x80010000, %eax
+        andl $0xfffffffb, %eax
+        orl $0x80010002, %eax
         movl %eax, %cr0
         ljmpl $0x08, $(TB + tlm - smp_trampoline_start)
         .code64

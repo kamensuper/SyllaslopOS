@@ -582,6 +582,25 @@ struct Process {
     /// fd 0 / fd 1 redirected to an open file (its fd, 3 and up), or 0.
     fd0: u8,
     fd1: u8,
+    /// x87/SSE registers while the program is off the CPU (FXSAVE
+    /// image). The kernel itself never touches them (soft-float target).
+    fx: Fx,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Fx([u8; 512]);
+
+impl Fx {
+    /// The state after FNINIT: FCW 0x037f, MXCSR 0x1f80 (all masked).
+    const INIT: Self = {
+        let mut b = [0u8; 512];
+        b[0] = 0x7f;
+        b[1] = 0x03;
+        b[24] = 0x80;
+        b[25] = 0x1f;
+        Self(b)
+    };
 }
 
 impl Process {
@@ -615,6 +634,7 @@ impl Process {
         held: 0,
         fd0: 0,
         fd1: 0,
+        fx: Fx::INIT,
     };
 }
 
@@ -691,7 +711,11 @@ unsafe fn enter(p: &mut Process) -> u64 {
     // Arithmetic flags and DF only, no IOPL; IF so the timer can take
     // the CPU back.
     p.frame.rflags = (p.frame.rflags & 0xcd5) | 0x2 | if PREEMPT { 0x200 } else { 0 };
+    // The program's x87/SSE registers go in on the way in and come back
+    // out on the way back, on whichever CPU runs it this time.
+    asm!("fxrstor64 [{}]", in(reg) p.fx.0.as_ptr(), options(nostack, preserves_flags));
     let why = syllaslop_user_enter(&p.frame, addr_of_mut!(pc.kernel_rsp));
+    asm!("fxsave64 [{}]", in(reg) p.fx.0.as_mut_ptr(), options(nostack, preserves_flags));
     install(0);
     why
 }
@@ -1387,6 +1411,7 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     p.held = 0;
     p.fd0 = 0;
     p.fd1 = 0;
+    p.fx = Fx::INIT;
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
