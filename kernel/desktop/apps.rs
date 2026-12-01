@@ -88,7 +88,7 @@ impl Program {
             Self::Monitor => (488, 360),
             Self::Calculator => (236, 316),
             Self::Clock => (228, 268),
-            Self::Appearance => (440, 400),
+            Self::Appearance => (440, 476),
             Self::About => (420, 290),
             // A 640 x 480 picture inside the frame: DOOM's 320 x 200 at 4:3.
             Self::Doom => (648, 510),
@@ -344,6 +344,15 @@ impl Apps {
             self.terminal.fresh = 0;
             let command = Line::format(Tone::Text, format_args!("theme {}", theme.label()));
             return Reply::Console(console::execute(&mut self.terminal, services, command.text()));
+        }
+        if let Some(index) = (0..5).find(|&i| accessories::scale_button(content, i).contains(x, y)) {
+            let mut p = super::prefs::get();
+            if p.scale as usize == index {
+                return Reply::Ignored;
+            }
+            p.scale = index as u8;
+            super::prefs::save(p);
+            return Reply::Restyle;
         }
         if let Some(index) = (0..Wallpaper::ALL.len())
             .find(|&i| accessories::wallpaper_row(content, i).contains(x, y))

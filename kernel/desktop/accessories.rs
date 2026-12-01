@@ -261,7 +261,23 @@ fn scheme_group(content: Rect) -> Rect {
 }
 
 fn wallpaper_group(content: Rect) -> Rect {
-    Rect::new(content.x + 10, content.y + 128, content.w.saturating_sub(20), 112)
+    Rect::new(content.x + 10, content.y + 128, content.w.saturating_sub(20), 232)
+}
+
+/// A wallpaper thumbnail: three to a row, 4:3, with its name beneath.
+pub fn wallpaper_row(content: Rect, index: usize) -> Rect {
+    let group = wallpaper_group(content);
+    let w = (group.w.saturating_sub(20 + 2 * 10)) / 3;
+    let h = w * 3 / 4;
+    let (col, line) = ((index % 3) as u32, (index / 3) as u32);
+    Rect::new(group.x + 10 + col * (w + 10), group.y + 20 + line * (h + 24), w, h)
+}
+
+/// The scaling buttons under the thumbnails.
+pub fn scale_button(content: Rect, index: usize) -> Rect {
+    let group = wallpaper_group(content);
+    let w = (group.w.saturating_sub(20 + 4 * 6)) / 5;
+    Rect::new(group.x + 10 + index as u32 * (w + 6), group.bottom() - 32, w, 24)
 }
 
 fn row(group: Rect, index: usize) -> Rect {
@@ -272,9 +288,6 @@ pub fn scheme_row(content: Rect, index: usize) -> Rect {
     row(scheme_group(content), index)
 }
 
-pub fn wallpaper_row(content: Rect, index: usize) -> Rect {
-    row(wallpaper_group(content), index)
-}
 
 /// One radio row: the button, a sunken swatch (returned for the caller to
 /// fill) and the name.
@@ -340,17 +353,43 @@ pub fn appearance(painter: &mut Painter<'_>, area: Rect, theme: Theme, wallpaper
         );
     }
     painter.group(wallpaper_group(area), b"Desktop background");
+    let prefs = super::prefs::get();
     for (index, &choice) in Wallpaper::ALL.iter().enumerate() {
-        let swatch = option(painter, wallpaper_row(area, index), choice == wallpaper, choice.name().as_bytes(), style);
-        let span = swatch.h.saturating_sub(1).max(1);
-        for line in 0..swatch.h {
-            let level = (line * 255 / span) as u8;
-            painter.fill(Rect::new(swatch.x, swatch.y + line, swatch.w, 1), choice.base(level));
+        let thumb = wallpaper_row(area, index);
+        let chosen = choice == wallpaper && !prefs.custom_wall;
+        let ring = Rect::new(thumb.x - 3, thumb.y - 3, thumb.w + 6, thumb.h + 6);
+        if chosen {
+            painter.border(ring, 2, style.select);
         }
+        painter.edges(Rect::new(thumb.x - 1, thumb.y - 1, thumb.w + 2, thumb.h + 2), SHADOW, HIGHLIGHT);
+        let mut line = [Color(0, 0, 0); 160];
+        let n = (thumb.w as usize).min(line.len());
+        for dy in 0..thumb.h {
+            if let Some(photo) = choice.photo() {
+                let sy = dy * photo.height() / thumb.h;
+                for (dx, px) in line[..n].iter_mut().enumerate() {
+                    *px = photo.pixel(dx as u32 * photo.width() / thumb.w, sy);
+                }
+            } else {
+                let c = choice.base((dy * 255 / thumb.h.saturating_sub(1).max(1)) as u8);
+                line[..n].iter_mut().for_each(|px| *px = c);
+            }
+            painter.pixels(thumb.x, thumb.y + dy, &line[..n]);
+        }
+        let name = choice.name().as_bytes();
+        let caption = Rect::new(thumb.x - 4, thumb.bottom() + 4, thumb.w + 8, SMALL.h);
+        let ink = if chosen { INK } else { MUTED_LIGHT };
+        painter.text(canvas::centred(caption, name, &SMALL), name, &SMALL, 1, ink, FACE);
+    }
+    for (index, scale) in super::photo::Scale::ALL.iter().enumerate() {
+        let on = prefs.scale as usize == index;
+        let face = if on { style.select } else { FACE };
+        let ink = if on { style.select_ink } else { INK };
+        painter.button(scale_button(area, index), scale.name().as_bytes(), face, ink, on);
     }
     let tip = b"Tip: Terminal's theme command works too.";
     painter.text(
-        Rect::new(area.x + 12, area.y + 252, area.w.saturating_sub(24), SMALL.h),
+        Rect::new(area.x + 12, area.y + 368, area.w.saturating_sub(24), SMALL.h),
         tip,
         &SMALL,
         1,

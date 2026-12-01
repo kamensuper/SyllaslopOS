@@ -554,16 +554,32 @@ pub enum Wallpaper {
     Ocean,
     Dusk,
     Teal,
+    Orion,
+    Tatra,
+    Boundary,
 }
 
 impl Wallpaper {
-    pub const ALL: [Self; 3] = [Self::Ocean, Self::Dusk, Self::Teal];
+    pub const ALL: [Self; 6] = [Self::Ocean, Self::Dusk, Self::Teal, Self::Orion, Self::Tatra, Self::Boundary];
+
+    /// The photograph behind a photographic wallpaper.
+    pub fn photo(self) -> Option<&'static super::photo::Photo> {
+        match self {
+            Self::Orion => Some(&super::photo::ORION),
+            Self::Tatra => Some(&super::photo::TATRA),
+            Self::Boundary => Some(&super::photo::BOUNDARY),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Ocean => "Deep Ocean",
             Self::Dusk => "Dusk",
             Self::Teal => "Classic Teal",
+            Self::Orion => "Orion Nebula",
+            Self::Tatra => "High Tatras",
+            Self::Boundary => "Boundary Waters",
         }
     }
 
@@ -582,6 +598,11 @@ impl Wallpaper {
             Self::Ocean => (Color(124, 152, 172), Color(68, 102, 132), Color(30, 48, 74)),
             Self::Dusk => (Color(30, 28, 82), Color(164, 82, 118), Color(250, 178, 104)),
             Self::Teal => return Color(0, 128, 128),
+            _ => {
+                let photo = self.photo().unwrap();
+                let y = level as u32 * (photo.height() - 1) / 255;
+                return mix(photo.pixel(photo.width() / 3, y), photo.pixel(photo.width() * 2 / 3, y), 128);
+            }
         };
         if level < 128 {
             mix(a, b, level * 2)
@@ -591,6 +612,11 @@ impl Wallpaper {
     }
 
     pub fn at(self, screen: Rect, y: u32) -> Color {
+        let prefs = super::prefs::get();
+        if let (Some(photo), false) = (self.photo(), prefs.custom_wall) {
+            let map = photo.mapping(screen, super::photo::Scale::of(prefs.scale));
+            return photo.row_tone(&map, screen, y);
+        }
         let span = screen.h.saturating_sub(1).max(1);
         self.sample((y.min(span) * 255 / span) as u8)
     }
@@ -602,6 +628,11 @@ impl Wallpaper {
 pub fn backdrop(painter: &mut Painter<'_>, screen: Rect, wallpaper: Wallpaper) {
     let clip = painter.clip;
     let work = dock::work(screen);
+    let prefs = super::prefs::get();
+    if let (Some(photo), false) = (wallpaper.photo(), prefs.custom_wall) {
+        photo.paint(painter, screen, super::photo::Scale::of(prefs.scale), work.y, work.bottom());
+        return;
+    }
     for y in clip.y.max(work.y)..clip.bottom().min(work.bottom()) {
         painter.fill(Rect::new(clip.x, y, clip.w, 1), wallpaper.at(screen, y));
     }

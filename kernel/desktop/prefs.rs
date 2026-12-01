@@ -35,6 +35,8 @@ pub struct Prefs {
     pub seconds: bool,
     /// The chosen built-in wallpaper (index into Wallpaper::ALL).
     pub wallpaper: u8,
+    /// How a photographic wallpaper meets the screen (photo::Scale::ALL).
+    pub scale: u8,
 }
 
 impl Prefs {
@@ -47,7 +49,8 @@ impl Prefs {
         pattern: 0,
         icons: true,
         seconds: false,
-        wallpaper: 0,
+        wallpaper: 3,
+        scale: 0,
     };
 
     /// The custom background colour `level` of the way down.
@@ -62,7 +65,7 @@ impl Prefs {
     }
 
     fn encode(&self, out: &mut [u8]) -> usize {
-        let fields: [(&[u8], u8); 9] = [
+        let fields: [(&[u8], u8); 10] = [
             (b"dock_bottom", self.dock_bottom as u8),
             (b"accent", self.accent),
             (b"custom_wall", self.custom_wall as u8),
@@ -72,6 +75,7 @@ impl Prefs {
             (b"icons", self.icons as u8),
             (b"seconds", self.seconds as u8),
             (b"wallpaper", self.wallpaper),
+            (b"scale", self.scale),
         ];
         let mut n = 0;
         for (key, value) in fields {
@@ -101,6 +105,7 @@ impl Prefs {
                 b"icons" => p.icons = v != 0,
                 b"seconds" => p.seconds = v != 0,
                 b"wallpaper" => p.wallpaper = v,
+                b"scale" => p.scale = v,
                 _ => {}
             }
         }

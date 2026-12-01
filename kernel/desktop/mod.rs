@@ -21,6 +21,7 @@ mod dock;
 mod icons;
 mod server;
 mod theme;
+mod photo;
 
 use core::fmt::Write;
 

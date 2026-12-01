@@ -44,3 +44,24 @@ DejaVu Sans Mono outlines, baked by `tools/bake-outlines.py`. See
 
 Deep Ocean, Dusk and Classic Teal are gradients computed in
 `desktop/canvas.rs`. They have no artwork and no typography.
+
+## Photographic wallpapers
+
+Source photos live in `assets/wallpapers/` (1600-1920 px JPEG renditions
+fetched from Wikimedia Commons). `tools/bake-wallpapers.py` (`make
+wallpapers`, needs Pillow) crops each to 4:3, resizes it to 1024x768 and
+reduces it to its own 256-colour palette with Floyd-Steinberg dithering,
+writing `kernel/desktop/assets/wall-<name>.bin` (`SWP1`, u16 width, u16
+height, 768-byte palette, one index per pixel; 769 KiB each). The kernel
+scales them at draw time (Fill, Fit, Stretch, Center, Tile; Appearance ->
+Theme -> Desktop background).
+
+| File | Subject | Author | License | Source |
+|------|---------|--------|---------|--------|
+| `orion.jpg` | Orion Nebula, Hubble 2006 mosaic | NASA, ESA, M. Robberto (STScI/ESA) and the Hubble Space Telescope Orion Treasury Project Team | Public domain (NASA/ESA Hubble material; credit NASA, ESA, STScI) | https://commons.wikimedia.org/wiki/File:Orion_Nebula_-_Hubble_2006_mosaic.jpg |
+| `tatra.jpg` | Mountain lake (Strbske Pleso, High Tatras) | Aleksandra Boguslawska | CC0 1.0 (published on Unsplash 2014, before its 2017 licence change) | https://commons.wikimedia.org/wiki/File:Mountain_lake_(Unsplash).jpg |
+| `boundary.jpg` | Dark sunset over Boundary Waters | Dan Carlson | CC0 1.0 (published on Unsplash 2016, before its 2017 licence change) | https://commons.wikimedia.org/wiki/File:Dark_sunset_over_Boundary_Waters_(Unsplash).jpg |
+
+Also considered and not bundled: Hubble's Cat's Eye Nebula (mostly black
+at desktop size) and a NARA photo of Lake Tahoe at dusk (Commons served
+only the TIFF master, which the fetch could not resize).
