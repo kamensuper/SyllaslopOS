@@ -66,8 +66,8 @@ in a recessed amber well. The Dock can sit at the top or the bottom.
 | About Syllaslop | Version and credits. Enter, Esc or OK closes it |
 | Files | Browse the FAT32 disk, create folders and files, delete; opens files in the program for their type |
 | Text Editor | Edit and save text files |
-| Media Player | WAV playback over AC'97 with visualizers, skins, playlist, repeat and shuffle |
-| Wander | The web browser: HTTP/1.0, a CSS subset, tiny JS, `about:` and `file://` pages |
+| Media Player | WAV (8/16/24/32-bit PCM and 32-bit float) and 4-channel ProTracker MOD over AC'97, with visualizers, skins, playlist, repeat and shuffle |
+| Wander | The web browser: HTTP/1.0, a CSS subset, tiny JS, inline PNG images, `about:` and `file://` pages |
 | Image Viewer | PNG and binary PPM pictures, Fit or 1:1 with arrow-key panning, Set as Wallpaper (F, 1, W) |
 
 ## Controls
