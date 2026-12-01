@@ -690,6 +690,11 @@ impl Server {
         }
     }
 
+    /// Wander's line about its last finished load, for the serial log.
+    pub fn take_wander_report(&mut self) -> Option<([u8; 200], usize)> {
+        self.apps.browser.take_report()
+    }
+
     /// A right click on bare desktop opens the context menu there.
     fn open_context(&mut self, x: u32, y: u32) {
         let on_window = self

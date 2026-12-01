@@ -45,7 +45,7 @@ impl Item {
     }
 }
 
-pub const MENU: [Item; 9] = [
+pub const MENU: [Item; 10] = [
     Item::Launch(Program::Terminal),
     Item::Launch(Program::Monitor),
     Item::Launch(Program::Calculator),
@@ -53,6 +53,7 @@ pub const MENU: [Item; 9] = [
     Item::Launch(Program::Appearance),
     Item::Launch(Program::About),
     Item::Launch(Program::Doom),
+    Item::Launch(Program::Browser),
     Item::Reboot,
     Item::Halt,
 ];

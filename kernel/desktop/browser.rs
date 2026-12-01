@@ -64,6 +64,9 @@ pub struct Browser {
     /// the arena could not spare it: then replies use the page buffer.
     big: Option<&'static mut [u8]>,
     fetching: Option<Fetching>,
+    /// One line about the last finished load, for the serial log.
+    report: [u8; 200],
+    report_len: usize,
     /// The page width the last window size called for.
     width: u32,
     /// The viewport height, for paging and clamping the scroll.
@@ -124,6 +127,8 @@ impl Browser {
             download_next: false,
             big: None,
             fetching: None,
+            report: [0; 200],
+            report_len: 0,
             width: 720,
             view_h: 400,
         }
@@ -232,6 +237,12 @@ impl Browser {
         let Some((url, n, remember)) = self.pending.take() else { return false };
         self.go(&url[..n], remember);
         true
+    }
+
+    /// The line about the last finished load, once.
+    pub fn take_report(&mut self) -> Option<([u8; 200], usize)> {
+        let n = core::mem::take(&mut self.report_len);
+        (n > 0).then_some((self.report, n))
     }
 
     pub fn loading(&self) -> bool {
@@ -459,6 +470,26 @@ impl Browser {
         self.address_len = copy(&mut self.address, &url_now[..len]);
         self.scroll = 0;
         self.editing = false;
+        // "done <url> | <title>" or "failed <url> | <heading>: <detail>".
+        let mut r = [0u8; 200];
+        let mut n = copy(&mut r, if problem.is_some() { b"failed " } else { b"done " });
+        n += copy(&mut r[n..], &url_now[..len]);
+        n += copy(&mut r[n..], b" | ");
+        match problem {
+            Some((heading, detail)) => {
+                n += copy(&mut r[n..], heading);
+                n += copy(&mut r[n..], b": ");
+                n += copy(&mut r[n..], detail);
+            }
+            None => n += copy(&mut r[n..], page.title()),
+        }
+        for b in &mut r[..n] {
+            if !(32..=126).contains(b) {
+                *b = b'?';
+            }
+        }
+        self.report = r;
+        self.report_len = n;
         let status: &[u8] = if page.js.status_len > 0 { page.js.status() } else if problem.is_some() { b"Failed" } else { b"Done" };
         let mut s = [0u8; 120];
         let n = copy(&mut s, status);

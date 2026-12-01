@@ -81,7 +81,10 @@ class Guest:
 
     def ps2(self, text):
         for char in text:
-            key = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus"}.get(char, char)
+            key = {
+                " ": "spc", "\n": "ret", "\t": "tab", "-": "minus",
+                ".": "dot", "/": "slash", ":": "shift-semicolon",
+            }.get(char, char)
             self.key(key)
 
     def key(self, key, delay=0.045, hold=25):
@@ -381,10 +384,42 @@ def desktop(guest, resolution):
     guest.wait_for(b"SLC DESKTOP menu closed", start)
 
     doom(guest)
+    wander(guest)
 
     start = len(guest.serial_log)
     guest.serial(b"echo after\r")
     guest.wait_for(b"\r\nafter\r\n", start)
+
+
+def wander(guest):
+    """Open Wander from the launcher and load real pages over QEMU's user
+    network. The live fetches depend on the runner's internet, so their
+    results are printed, not asserted."""
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    for _ in range(7):
+        guest.key("down")
+    start = len(guest.serial_log)
+    guest.key("ret")
+    guest.wait_for(b"SLC DESKTOP open browser", start)
+    guest.wait_for(b"SLC DESKTOP wander done about:home", start, timeout=30)
+    for name, url in [("wander-http", "http://example.com/"), ("wander-https", "https://example.com/")]:
+        start = len(guest.serial_log)
+        guest.key("tab")
+        guest.ps2(url + "\n")
+        try:
+            guest.wait_for(b"SLC DESKTOP wander ", start, timeout=120)
+            time.sleep(0.3)
+            text = ANSI.sub(b"", guest.serial_log[start:]).decode("ascii", "replace")
+            line = next(l for l in text.splitlines() if "SLC DESKTOP wander " in l)
+            print(f"live {name}: {line.split('SLC DESKTOP wander ', 1)[1]}", flush=True)
+        except RuntimeError as error:
+            print(f"live {name}: no result ({error})", flush=True)
+        guest.screen(name)
+    start = len(guest.serial_log)
+    guest.key("alt-f4")
+    guest.wait_for(b"SLC DESKTOP close browser", start)
 
 
 def doom(guest):
@@ -466,7 +501,9 @@ def main():
     folder.mkdir(parents=True, exist_ok=True)
     command = options.qemu + [
         "-machine", "pc-i440fx-7.2", "-accel", "tcg", "-cpu", "qemu64", "-m", "128M",
-        "-boot", "d", "-cdrom", str(options.iso.resolve()), "-nic", "none", "-no-reboot",
+        "-boot", "d", "-cdrom", str(options.iso.resolve()),
+        # The desktop check loads live pages in Wander; the others need no card.
+        "-nic", "user,model=e1000" if options.desktop else "none", "-no-reboot",
         "-display", "none", "-monitor", "none", "-serial", "pty", "-qmp", "stdio", "-S",
     ]
     print(shlex.join(command), flush=True)

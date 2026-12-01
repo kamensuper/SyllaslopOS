@@ -123,6 +123,11 @@ pub fn run(
         }
         desk.pump_media();
         desk.pump_browser();
+        if let Some((line, n)) = desk.take_wander_report() {
+            serial.write(b"\r\x1b[2KSLC DESKTOP wander ");
+            serial.write(&line[..n]);
+            serial.write(b"\r\n");
+        }
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(rtc::now());
