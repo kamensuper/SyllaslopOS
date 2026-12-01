@@ -12,6 +12,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write as _};
 use core::ptr::addr_of_mut;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use super::elf;
 use super::errno::*;
@@ -164,6 +165,69 @@ syllaslop_irq0:
     add rsp, 16
     iretq
 
+.global syllaslop_apic_timer
+syllaslop_apic_timer:
+    push 0
+    push 0x40
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call syllaslop_apic_tick
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+/* call fn(arg) with an escape point: leave() inside it returns here. */
+.global syllaslop_call_escape
+syllaslop_call_escape:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rdx], rsp
+    sub rsp, 8
+    mov rax, rdi
+    mov rdi, rsi
+    call rax
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
 .global syllaslop_irq_ignore
 syllaslop_irq_ignore:
     iretq
@@ -188,6 +252,93 @@ extern "C" {
     fn syllaslop_irq_ignore();
     fn syllaslop_user_enter(frame: *const Frame, saved: *mut u64) -> u64;
     fn syllaslop_user_leave(saved: u64, value: u64) -> !;
+    fn syllaslop_apic_timer();
+    fn syllaslop_call_escape(f: usize, arg: u64, saved: *mut u64) -> u64;
+}
+
+/// Who holds each slot: FREE_OWNER (nobody: the BSP's pump or an AP may
+/// take it), BSP_OWNER (the pump is working on it) or the index of the AP
+/// running it. Taken with compare_exchange (Acquire), given back with a
+/// Release store, so slot contents move safely between CPUs.
+static OWNER: [AtomicU8; MAX] = [const { AtomicU8::new(FREE_OWNER) }; MAX];
+const FREE_OWNER: u8 = 0;
+const BSP_OWNER: u8 = 0xfe;
+/// kill() of a slot an AP holds: the pump frees it once it gets it back.
+static KILLED: [AtomicBool; MAX] = [const { AtomicBool::new(false) }; MAX];
+/// Programs run on the APs (and the BSP only serves their system calls).
+static SMP_RUN: AtomicBool = AtomicBool::new(false);
+const AP_TIMER: u8 = 0x40;
+
+const SERVED: u64 = 3;
+
+fn smp_on() -> bool {
+    SMP_RUN.load(Ordering::Acquire)
+}
+
+fn take(slot: usize, who: u8) -> bool {
+    OWNER[slot].compare_exchange(FREE_OWNER, who, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+
+fn give_back(slot: usize) {
+    OWNER[slot].store(FREE_OWNER, Ordering::Release);
+}
+
+/// An AP's life once it has checked in: wait until programs may run here,
+/// start its LAPIC timer, then run Runnable programs until they park.
+pub fn ap_run(cpu: usize) -> ! {
+    while !smp_on() {
+        // SAFETY: interrupts are masked; another CPU sets SMP_RUN.
+        unsafe { asm!("pause", options(nomem, nostack)) };
+    }
+    crate::smp::start_timer(AP_TIMER, 4);
+    loop {
+        let mut ran = false;
+        for slot in 0..MAX {
+            if OWNER[slot].load(Ordering::Relaxed) != FREE_OWNER || !take(slot, cpu as u8) {
+                continue;
+            }
+            let p = &procs()[slot];
+            if p.state != State::Runnable || p.owner == 255 || KILLED[slot].load(Ordering::Acquire) {
+                give_back(slot);
+                continue;
+            }
+            ran = true;
+            if step(slot) == FAULTED {
+                procs()[slot].state = State::Faulted;
+            }
+            give_back(slot);
+        }
+        if !ran {
+            // SAFETY: the timer interrupt wakes the CPU every 4 ms.
+            unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        }
+    }
+}
+
+/// The LAPIC timer on an AP: take the CPU back from a program.
+#[no_mangle]
+extern "C" fn syllaslop_apic_tick(frame: &mut Frame) {
+    crate::smp::eoi();
+    if frame.cs & 3 == 3 {
+        let p = proc();
+        p.frame = *frame;
+        p.ticks += 1;
+        // SAFETY: on this CPU's program kernel stack, entered from ap_run.
+        unsafe { leave(PARKED) }
+    }
+}
+
+/// Serve the system call slot `slot` made on an AP (called through the
+/// escape point, so park()/leave() inside dispatch come back to pump).
+extern "C" fn serve_call(slot: u64) -> u64 {
+    let p = &mut procs()[slot as usize];
+    let mut f = p.frame;
+    p.state = State::Runnable;
+    let r = dispatch(p, &mut f);
+    let p = &mut procs()[slot as usize];
+    p.frame = f;
+    p.frame.rax = r as u64;
+    SERVED
 }
 
 /// Per-CPU state. The SYSCALL entry reaches it through GS (KERNEL_GS_BASE,
@@ -243,6 +394,10 @@ enum State {
     Pipe(bool),
     /// Waiting for an event in its window (slot).
     Event(u8),
+    /// Made a system call on another CPU; the BSP serves it (frame saved).
+    Syscall,
+    /// Faulted on another CPU; the BSP reports it and frees the slot.
+    Faulted,
 }
 
 /// A pipe between two programs of a pipeline: a ring buffer.
@@ -577,6 +732,15 @@ extern "C" fn syllaslop_irq(frame: &mut Frame) {
     }
 }
 
+/// Let the APs run programs (once, if there are any).
+fn start_aps() {
+    if crate::smp::online() > 1 && !smp_on() {
+        // SAFETY: the AP timer entry ends with IRETQ.
+        unsafe { interrupts::set_gate(usize::from(AP_TIMER), syllaslop_apic_timer as usize as u64) };
+        SMP_RUN.store(true, Ordering::Release);
+    }
+}
+
 /// Remap the PICs to vectors 32-47 with only IRQ0 unmasked, and run PIT
 /// channel 0 at HZ. Interrupts stay masked in the kernel (IF=0 there);
 /// only ring 3 runs with IF=1, so the tick can only cut a program short.
@@ -621,6 +785,13 @@ fn park(p: &mut Process, frame: &Frame) -> ! {
 #[no_mangle]
 extern "C" fn syllaslop_syscall(frame: &mut Frame) {
     let p = proc();
+    if crate::smp::cpu() != 0 {
+        // On an AP: hand the call to the BSP, which owns all kernel state.
+        p.frame = *frame;
+        p.state = State::Syscall;
+        // SAFETY: on this CPU's program kernel stack.
+        unsafe { leave(PARKED) }
+    }
     let result = dispatch(p, frame);
     frame.rax = result as u64;
 }
@@ -1117,6 +1288,8 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
         return Err(e);
     }
     p.state = State::Runnable;
+    KILLED[slot].store(false, Ordering::Relaxed);
+    give_back(slot); // publish the new slot to the APs
     Ok(slot)
 }
 
@@ -1161,6 +1334,7 @@ pub fn is_async() -> bool {
 /// Start a program owned by Terminal window `owner`; it runs in `pump`.
 pub fn spawn(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool) -> Result<u32, &'static str> {
     init_preemption();
+    start_aps();
     let slot = create(cwd, program, args, owner, background)?;
     Ok(procs()[slot].pid)
 }
@@ -1175,6 +1349,7 @@ pub fn spawn_pipeline(
     background: bool,
 ) -> Result<u32, &'static str> {
     init_preemption();
+    start_aps();
     let mut slots = [0usize; MAX];
     let mut made = 0usize;
     let mut fail = None;
@@ -1228,46 +1403,11 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
     loop {
         let mut ran = false;
         for slot in 0..MAX {
-            let now = crate::timer::now_ms().unwrap_or(0);
-            let p = &mut procs()[slot];
-            match p.state {
-                State::Free => continue,
-                State::Sleeping(wake) if now >= wake => p.state = State::Runnable,
-                State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
-                State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
-                State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
-                State::Event(w) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
-                State::Runnable => {}
-                _ => continue,
+            if !take(slot, BSP_OWNER) {
+                continue; // running on an AP
             }
-            if p.owner == 255 {
-                continue; // run synchronously by `run`
-            }
-            ran = true;
-            let why = step(slot);
-            let p = &mut procs()[slot];
-            if p.out_len > 0 {
-                sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: &p.out[..p.out_len] });
-                p.out_len = 0;
-            }
-            let outcome = match why {
-                PARKED => continue,
-                EXITED => Outcome::Exited(p.code),
-                _ => Outcome::Faulted,
-            };
-            if p.quiet && matches!(outcome, Outcome::Exited(_)) {
-                release(slot);
-                continue;
-            }
-            sink(super::Event::Ended {
-                owner: p.owner,
-                pid: p.pid,
-                name: &p.name[..p.name_len],
-                outcome,
-                message: &p.message[..p.message_len],
-                background: p.background,
-            });
-            release(slot);
+            ran |= pump_slot(slot, sink);
+            give_back(slot);
         }
         turn += 1;
         let spent = match (start, crate::timer::now_ms()) {
@@ -1278,6 +1418,69 @@ pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
             return;
         }
     }
+}
+
+/// One slot's turn in `pump` (the caller holds it): wake it, serve its
+/// system call, or run it here; report output and its end. True if it ran.
+fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
+    let now = crate::timer::now_ms().unwrap_or(0);
+    let p = &mut procs()[slot];
+    if p.state != State::Free && KILLED[slot].swap(false, Ordering::AcqRel) {
+        release(slot);
+        return false;
+    }
+    let mut served = false;
+    match p.state {
+        State::Free => return false,
+        State::Sleeping(wake) if now >= wake => p.state = State::Runnable,
+        State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
+        State::Pipe(true) if !ring(p.pin).is_empty() || !ends(p.pin).0 => p.state = State::Runnable,
+        State::Pipe(false) if !ring(p.pout).is_full() || !ends(p.pout).1 => p.state = State::Runnable,
+        State::Event(w) if super::window::ready(usize::from(w), p.pid) => p.state = State::Runnable,
+        State::Syscall | State::Faulted => served = true,
+        State::Runnable => {}
+        _ => return false,
+    }
+    if p.owner == 255 {
+        return false; // run synchronously by `run`
+    }
+    let why = match p.state {
+        State::Faulted => FAULTED,
+        State::Syscall => {
+            // SAFETY: the BSP's escape point; dispatch runs on the BSP.
+            unsafe {
+                PERCPU[0].current = slot;
+                syllaslop_call_escape(serve_call as usize, slot as u64, addr_of_mut!(PERCPU[0].kernel_rsp))
+            }
+        }
+        // The APs run it.
+        _ if smp_on() => return served,
+        _ => step(slot),
+    };
+    let p = &mut procs()[slot];
+    if p.out_len > 0 {
+        sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: &p.out[..p.out_len] });
+        p.out_len = 0;
+    }
+    let outcome = match why {
+        PARKED | SERVED => return true,
+        EXITED => Outcome::Exited(p.code),
+        _ => Outcome::Faulted,
+    };
+    if p.quiet && matches!(outcome, Outcome::Exited(_)) {
+        release(slot);
+        return true;
+    }
+    sink(super::Event::Ended {
+        owner: p.owner,
+        pid: p.pid,
+        name: &p.name[..p.name_len],
+        outcome,
+        message: &p.message[..p.message_len],
+        background: p.background,
+    });
+    release(slot);
+    true
 }
 
 /// Typed input for program `pid` (Enter adds the newline).
@@ -1305,17 +1508,27 @@ pub fn kill(pid: u32) -> bool {
     let group = procs()[slot].group;
     for s in 0..MAX {
         if procs()[s].state != State::Free && procs()[s].group == group {
-            release(s);
+            stop(s);
         }
     }
     true
+}
+
+/// Free slot `s` now, or (an AP or the pump holds it) once it comes back.
+fn stop(s: usize) {
+    if take(s, BSP_OWNER) {
+        release(s);
+        give_back(s);
+    } else {
+        KILLED[s].store(true, Ordering::Release);
+    }
 }
 
 /// Stop every program of Terminal window `owner` (its window closed).
 pub fn kill_owned(owner: u8) {
     for slot in 0..MAX {
         if procs()[slot].state != State::Free && procs()[slot].owner == owner {
-            release(slot);
+            stop(slot);
         }
     }
 }
@@ -1327,6 +1540,8 @@ pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
             State::Free => continue,
             State::Runnable => 'R',
             State::Input | State::Sleeping(_) | State::Pipe(_) | State::Event(_) => 'S',
+            State::Syscall => 'R',
+            State::Faulted => 'Z',
         };
         each(p.pid, stat, p.ticks, &p.name[..p.name_len], p.owner);
     }

@@ -1,7 +1,8 @@
 # Several CPUs
 
-Stage 1: the other CPUs come up and park. Everything still runs on the
-boot CPU (BSP).
+With more than one CPU, programs run on the APs; the BSP runs the
+desktop, drivers and all kernel services, including the programs'
+system calls.
 
 ## Finding them
 
@@ -42,8 +43,38 @@ the Terminal's `cpu` shows the count. Checked in QEMU with -smp 1, 2, 4.
   64 KiB kernel stack and current slot; `smp::cpu()` finds the index from
   the CPUID APIC id.
 
+## Programs on the APs
+
+- After checking in, an AP waits until the first program starts
+  (`start_aps` in process.rs sets SMP_RUN, only when there are APs), then
+  starts its LAPIC timer (periodic, vector 0x40, every 4 ms, calibrated
+  against the TSC clock; the LAPIC stays mapped in device slot 510) and
+  loops: take a Runnable slot, run it until the timer, a system call or a
+  fault takes it back, give it back; `sti; hlt` when there is nothing.
+- Slot ownership: one atomic per slot, FREE (anyone may take it), the
+  BSP's pump, or the AP running it; taken with compare_exchange (Acquire),
+  given back with a Release store, so the slot moves safely between CPUs.
+- System calls made on an AP are forwarded: the AP saves the frame, marks
+  the slot Syscall and gives it back. The BSP's pump serves it with
+  `dispatch` behind an escape point (`syllaslop_call_escape`), so a call
+  that parks or exits lands back in the pump, as it does on one CPU. The
+  kernel's tables (files, pipes, windows, storage) are only ever touched
+  by the BSP. User memory is read and written by walking the process's
+  page tables in software, so the BSP can serve any process.
+- Faults on an AP mark the slot Faulted; the BSP reports and frees it.
+  `kill` of a slot an AP holds is deferred until it comes back.
+- Programs run synchronously (`run`, outside the desktop) stay on the
+  BSP. With one CPU nothing changes.
+
+Checked: QEMU -smp 2 with two `spin` programs (both finish, the AP
+timer preempts them, 7400 calls served); the full desktop check passes on
+1 and 2 CPUs.
+
+Costs: every system call waits for the BSP's next pump pass, so programs
+that make many calls are slower on an AP than on the BSP.
+
 ## Next stage
 
-- A lock around the process table and per-CPU run queues; the LAPIC timer
-  on each CPU for preemption.
+- Serve simple calls (getpid, time, yield) on the AP itself; more calls
+  once the kernel tables have locks.
 - The desktop, drivers and interrupts stay on the BSP; APs run programs.

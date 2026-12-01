@@ -65,14 +65,23 @@ const DEVICE_SLOT: u64 = 511;
 /// `phys` must be a device's MMIO range below 4 GiB that is not RAM; call
 /// on the boot CPU.
 pub unsafe fn map_device(phys: u64) -> Option<*mut u8> {
-    if !(MIN_MMIO..MAX_MMIO).contains(&phys) {
+    map_device_slot(phys, DEVICE_SLOT)
+}
+
+/// As `map_device`, into window slot `slot` (510 holds the local APIC for
+/// good).
+///
+/// # Safety
+/// As `map_device`; `slot` must not be one the framebuffer uses.
+pub unsafe fn map_device_slot(phys: u64, slot: u64) -> Option<*mut u8> {
+    if !(MIN_MMIO..MAX_MMIO).contains(&phys) || slot > 511 {
         return None;
     }
     let page = phys & !(HUGE_PAGE - 1);
     let nx = if __cpuid(0x8000_0001).edx & (1 << 20) != 0 { 1 << 63 } else { 0 };
     let entries = addr_of_mut!(mmio_page_directory).cast::<u64>();
-    write_volatile(entries.add(DEVICE_SLOT as usize), page | nx | (1 << 4) | (1 << 3) | 0x83);
-    let virtual_addr = WINDOW + DEVICE_SLOT * HUGE_PAGE;
+    write_volatile(entries.add(slot as usize), page | nx | (1 << 4) | (1 << 3) | 0x83);
+    let virtual_addr = WINDOW + slot * HUGE_PAGE;
     asm!("invlpg [{}]", in(reg) virtual_addr, options(nostack, preserves_flags));
     Some((virtual_addr + (phys - page)) as *mut u8)
 }

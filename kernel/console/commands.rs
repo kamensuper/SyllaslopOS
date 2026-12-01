@@ -869,8 +869,9 @@ fn cpu(console: &mut Console, services: &Services, _: &str) -> Change {
     console.detail(Tone::Text, format_args!("Mode        x86-64 long mode"));
     console.detail(
         Tone::Text,
-        format_args!("CPUs        {} running of {} listed (others parked; all work on CPU 0)", crate::smp::online(), crate::smp::listed()),
+        format_args!("CPUs        {} running of {} listed (programs run on CPUs 1+, CPU 0 serves their calls)", crate::smp::online(), crate::smp::listed()),
     );
+
     console.detail(
         Tone::Text,
         format_args!(

@@ -12,7 +12,7 @@ pub mod window;
 mod process;
 
 #[cfg(target_os = "none")]
-pub use process::{eof, fault, hz, input, is_async, kill, kill_owned, list, pump, run, set_async, spawn, spawn_pipeline};
+pub use process::{ap_run, eof, fault, hz, input, is_async, kill, kill_owned, list, pump, run, set_async, spawn, spawn_pipeline};
 
 /// What `pump` reports to the Terminals.
 pub enum Event<'a> {

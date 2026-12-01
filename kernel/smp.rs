@@ -93,7 +93,7 @@ pub fn listed() -> usize {
 }
 
 #[cfg(target_os = "none")]
-pub use kernel::start;
+pub use kernel::{eoi, start, start_timer};
 
 #[cfg(target_os = "none")]
 mod kernel {
@@ -205,10 +205,27 @@ mod kernel {
             slot.store(id, Ordering::Release);
         }
         ONLINE.fetch_add(1, Ordering::AcqRel);
-        loop {
-            // SAFETY: a parked AP waits with interrupts masked.
-            unsafe { asm!("cli", "hlt", options(nomem, nostack)) };
-        }
+        // Parked until programs may run here (user::ap_run waits for that).
+        crate::user::ap_run(i)
+    }
+
+    /// End of interrupt for this CPU's local APIC.
+    pub fn eoi() {
+        lapic_write(0xb0, 0);
+    }
+
+    /// Start this CPU's local APIC timer: periodic, `vector`, every `ms`
+    /// (calibrated against the TSC clock).
+    pub fn start_timer(vector: u8, ms: u32) {
+        // Each CPU's LAPIC starts software-disabled after INIT: enable it.
+        lapic_write(0xf0, lapic_read(0xf0) | 0x100 | 0xff);
+        lapic_write(0x3e0, 0x3); // divide by 16
+        lapic_write(0x320, u32::from(vector) | (1 << 16)); // masked, one-shot
+        lapic_write(0x380, u32::MAX);
+        delay_ms(10);
+        let per_ms = (u32::MAX - lapic_read(0x390)) / 10;
+        lapic_write(0x320, u32::from(vector) | (1 << 17)); // periodic
+        lapic_write(0x380, per_ms.max(1000) * ms);
     }
 
     /// Each AP's own top two page-table levels: the user window
@@ -337,7 +354,7 @@ mod kernel {
         unsafe { LISTED = madt.count.max(1) };
         let base = if madt.lapic != 0 { u64::from(madt.lapic) } else { 0xfee0_0000 };
         // SAFETY: the LAPIC registers are MMIO below 4 GiB, not RAM.
-        let Some(regs) = (unsafe { crate::graphics::map_device(base) }) else {
+        let Some(regs) = (unsafe { crate::graphics::map_device_slot(base, 510) }) else {
             let _ = write!(serial, "SYLLASLOPOS: cpus 1 (local APIC at {base:#x} not mappable)\r\n");
             return;
         };
