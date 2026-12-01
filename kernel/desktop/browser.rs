@@ -470,6 +470,10 @@ impl Browser {
         self.address_len = copy(&mut self.address, &url_now[..len]);
         self.scroll = 0;
         self.editing = false;
+        // The network works: set the clock from internet time, once per boot.
+        if problem.is_none() && !(starts(&url_now[..len], b"about:") || starts(&url_now[..len], b"file://")) {
+            crate::time::sync_once();
+        }
         // "done <url> | <title>" or "failed <url> | <heading>: <detail>".
         let mut r = [0u8; 300];
         let mut n = copy(&mut r, if problem.is_some() { b"failed " } else { b"done " });

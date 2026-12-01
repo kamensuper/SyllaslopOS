@@ -209,11 +209,16 @@ pub struct WallClock {
     checked_ms: u64,
     /// When `set` was last called, if ever (milliseconds).
     pub synced_ms: Option<u64>,
+    /// Why the last internet sync failed, if it did.
+    pub sync_error: Option<&'static str>,
+    /// For the serial log: how far the last `set` moved the clock, or why
+    /// a sync failed. Taken once.
+    pub report: Option<Result<i64, &'static str>>,
 }
 
 impl WallClock {
     pub const fn new() -> Self {
-        Self { anchor: None, correction: 0, checked_ms: 0, synced_ms: None }
+        Self { anchor: None, correction: 0, checked_ms: 0, synced_ms: None, sync_error: None, report: None }
     }
 
     /// The time at `now_ms`, given a fresh RTC reading (UNIX seconds) when
@@ -242,6 +247,9 @@ impl WallClock {
     /// The correct time is `unix` right now (`now_ms`); `rtc` is what the
     /// hardware clock says now, if readable.
     pub fn set(&mut self, unix: i64, now_ms: u64, rtc: Option<i64>) {
+        let moved = self.at(now_ms).map_or(0, |was| unix - was);
+        self.report = Some(Ok(moved));
+        self.sync_error = None;
         self.anchor = Some((unix, now_ms));
         self.checked_ms = now_ms;
         if let Some(hardware) = rtc {
@@ -318,6 +326,49 @@ pub fn set(unix: i64) {
     let ms = millis();
     let rtc = hardware();
     global::with(|clock| clock.set(unix, ms, rtc));
+}
+
+/// Ask the internet time server and set the clock. Waits a few seconds at
+/// worst (DHCP the first time, DNS, then one UDP exchange).
+pub fn sync() -> Result<i64, &'static str> {
+    match crate::net::sync_time() {
+        Ok(unix) => {
+            set(unix);
+            Ok(unix)
+        }
+        Err(problem) => {
+            global::with(|clock| {
+                clock.sync_error = Some(problem);
+                clock.report = Some(Err(problem));
+            });
+            Err(problem)
+        }
+    }
+}
+
+/// Sync once per boot, the first time this is called (after the network
+/// has worked). Later calls do nothing.
+pub fn sync_once() {
+    let first = global::with(|clock| {
+        let first = clock.synced_ms.is_none() && clock.sync_error.is_none();
+        if first {
+            clock.sync_error = Some("Syncing...");
+        }
+        first
+    });
+    if first {
+        let _ = sync();
+    }
+}
+
+/// Why the last sync failed, if it did.
+pub fn sync_error() -> Option<&'static str> {
+    global::with(|clock| clock.sync_error)
+}
+
+/// The last sync's result for the serial log, once.
+pub fn take_report() -> Option<Result<i64, &'static str>> {
+    global::with(|clock| clock.report.take())
 }
 
 /// Milliseconds since the clock was last set from outside, if ever.
@@ -417,5 +468,6 @@ mod tests {
         assert_eq!(clock.correction(), 30);
         assert_eq!(clock.read(260_000, || Some(1_230)), Some(1_260));
         assert_eq!(clock.synced_ms, Some(200_000));
+        assert_eq!(clock.report, Some(Ok(1_200 - 1_196)), "moved 4 s forward (it read 1 196)");
     }
 }

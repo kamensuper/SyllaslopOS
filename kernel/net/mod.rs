@@ -182,6 +182,39 @@ pub fn dns_answer(msg: &[u8], id: u16) -> Option<Ip> {
     None
 }
 
+// --------------------------------------------------------------------- SNTP
+
+/// Seconds from the NTP epoch (1900) to the UNIX epoch (1970).
+pub const NTP_UNIX_OFFSET: i64 = 2_208_988_800;
+/// The server asked for the time.
+pub const TIME_SERVER: &[u8] = b"pool.ntp.org";
+
+/// A 48-byte SNTP client request: leap 0, version 4, mode 3 (client).
+pub fn sntp_request() -> [u8; 48] {
+    let mut q = [0u8; 48];
+    q[0] = 0x23;
+    q
+}
+
+/// The server's transmit time as UNIX seconds, from an SNTP reply. Refuses
+/// anything that is not a server (or broadcast) reply, a "kiss of death"
+/// (stratum 0), an unsynchronised server (leap 3) or an empty timestamp.
+/// Good until the NTP era wraps in 2036.
+pub fn sntp_parse(reply: &[u8]) -> Option<i64> {
+    if reply.len() < 48 {
+        return None;
+    }
+    let (leap, mode, stratum) = (reply[0] >> 6, reply[0] & 7, reply[1]);
+    if !(mode == 4 || mode == 5) || leap == 3 || stratum == 0 || stratum > 15 {
+        return None;
+    }
+    let seconds = be32(&reply[40..]);
+    if seconds == 0 {
+        return None;
+    }
+    Some(i64::from(seconds) - NTP_UNIX_OFFSET)
+}
+
 // --------------------------------------------------------------------- HTTP
 
 /// A parsed HTTP response held in a buffer: the body has been moved to the
@@ -910,6 +943,20 @@ impl<N: Nic> Stack<N> {
         f.phase = Phase::Finished;
     }
 
+    /// Ask `host` for the time over SNTP (UDP 123): UNIX seconds.
+    pub fn sntp(&mut self, host: &[u8]) -> Result<i64, &'static str> {
+        self.configure();
+        let ip = self.lookup(host)?;
+        let request = sntp_request();
+        let port = self.next_port();
+        let mut got = None;
+        self.udp_exchange(ip, port, 123, &request, &mut |reply| {
+            got = sntp_parse(reply);
+            got.is_some()
+        });
+        got.ok_or("The time server did not answer.")
+    }
+
     /// GET `url` over HTTP/1.0 (or HTTPS) into `out`, waiting until it is
     /// done; the body ends up at the front.
     pub fn get(&mut self, url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
@@ -1153,6 +1200,18 @@ pub fn progress() -> (usize, bool) {
 #[cfg(not(target_os = "none"))]
 pub fn abandon() {}
 
+/// Internet time from TIME_SERVER, in UNIX seconds. Waits for DHCP (first
+/// time), DNS and the reply: a few seconds at worst.
+#[cfg(target_os = "none")]
+pub fn sync_time() -> Result<i64, &'static str> {
+    e1000::with_stack(|stack| stack.sntp(TIME_SERVER)).unwrap_or(Err("No supported network card was found."))
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn sync_time() -> Result<i64, &'static str> {
+    Err("This build has no network card.")
+}
+
 /// The card's counters, if there is a card: see `Stack::stats`.
 #[cfg(target_os = "none")]
 pub fn stats() -> Option<(u32, u32, bool, [u8; 4], [u8; 4])> {
@@ -1361,6 +1420,33 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(&out[..r.body_len], b"<h1>It works</h1>");
         assert_eq!(stack.address(), ([10, 0, 2, 15], [10, 0, 2, 2], [10, 0, 2, 3]));
+    }
+
+    #[test]
+    fn sntp_requests_and_replies() {
+        let q = sntp_request();
+        assert_eq!((q.len(), q[0]), (48, 0x23), "version 4, client");
+        // A server reply (leap 0, version 4, mode 4, stratum 2) whose
+        // transmit time is 2026-12-01 10:30:00 UTC.
+        let unix = 1_796_121_000i64;
+        let mut reply = [0u8; 48];
+        reply[0] = 0x24;
+        reply[1] = 2;
+        reply[40..44].copy_from_slice(&((unix + NTP_UNIX_OFFSET) as u32).to_be_bytes());
+        assert_eq!(sntp_parse(&reply), Some(unix));
+        let mut kiss = reply;
+        kiss[1] = 0;
+        assert_eq!(sntp_parse(&kiss), None, "kiss of death");
+        let mut client = reply;
+        client[0] = 0x23;
+        assert_eq!(sntp_parse(&client), None, "not a server reply");
+        let mut unsynced = reply;
+        unsynced[0] = 0xe4;
+        assert_eq!(sntp_parse(&unsynced), None, "leap 3: unsynchronised");
+        let mut empty = reply;
+        empty[40..44].fill(0);
+        assert_eq!(sntp_parse(&empty), None);
+        assert_eq!(sntp_parse(&reply[..47]), None);
     }
 
     #[test]

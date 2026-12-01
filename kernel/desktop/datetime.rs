@@ -24,6 +24,10 @@ pub fn reset(body: Rect) -> Rect {
     Rect::new(body.x + 284, body.y + 10, 104, 22)
 }
 
+pub fn sync_button(body: Rect) -> Rect {
+    Rect::new(body.x + 14, body.y + 200, 96, 24)
+}
+
 pub fn check(body: Rect, i: usize) -> Rect {
     Rect::new(body.x + 14, body.y + 56 + i as u32 * 26, body.w.saturating_sub(28), 22)
 }
@@ -36,6 +40,10 @@ fn flag(p: &Prefs, i: usize) -> bool {
 
 /// Apply a click; returns true when something changed (and was saved).
 pub fn click(body: Rect, x: u32, y: u32) -> bool {
+    if sync_button(body).contains(x, y) {
+        let _ = crate::time::sync();
+        return true;
+    }
     let mut p = prefs::get();
     let before = p;
     if minus(body).contains(x, y) {
@@ -106,6 +114,19 @@ pub fn draw(painter: &mut Painter<'_>, body: Rect, style: &Style) {
     painter.label(Rect::new(body.x + 14, y, body.w.saturating_sub(28), SMALL.h), now.text(), &SMALL, INK, None, true, &plain);
     let note: &[u8] = b"A fixed offset from UTC: it does not change for summer time.";
     painter.label(Rect::new(body.x + 14, y + 22, body.w.saturating_sub(28), SMALL.h), note, &SMALL, Color(110, 110, 120), None, false, &plain);
+
+    // Internet time.
+    let sync = sync_button(body);
+    painter.button(sync, b"Sync now", FACE, INK, false);
+    let mut status_buf = [0u8; 96];
+    let mut status = crate::time::Out::new(&mut status_buf);
+    let _ = match (crate::time::since_sync(), crate::time::sync_error()) {
+        (Some(ms), _) if ms < 60_000 => core::fmt::Write::write_str(&mut status, "Synced just now from pool.ntp.org"),
+        (Some(ms), _) => core::fmt::Write::write_fmt(&mut status, format_args!("Synced {} min ago from pool.ntp.org", ms / 60_000)),
+        (None, Some(problem)) => core::fmt::Write::write_fmt(&mut status, format_args!("Not synced: {problem}")),
+        (None, None) => core::fmt::Write::write_str(&mut status, "Not synced: using the PC clock"),
+    };
+    painter.label(Rect::new(sync.right() + 10, sync.y + 5, body.right().saturating_sub(sync.right() + 24), SMALL.h), status.text(), &SMALL, INK, None, false, &plain);
 }
 
 #[cfg(test)]

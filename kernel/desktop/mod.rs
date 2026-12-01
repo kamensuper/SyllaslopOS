@@ -124,6 +124,15 @@ pub fn run(
         }
         desk.pump_media();
         desk.pump_browser();
+        match crate::time::take_report() {
+            Some(Ok(moved)) => {
+                let _ = write!(serial, "\r\x1b[2KSLC DESKTOP time synced {moved:+} s\r\n");
+            }
+            Some(Err(problem)) => {
+                let _ = write!(serial, "\r\x1b[2KSLC DESKTOP time not synced: {problem}\r\n");
+            }
+            None => {}
+        }
         if let Some((line, n)) = desk.take_wander_report() {
             serial.write(b"\r\x1b[2KSLC DESKTOP wander ");
             serial.write(&line[..n]);
