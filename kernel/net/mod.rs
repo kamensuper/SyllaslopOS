@@ -110,6 +110,58 @@ pub fn parse_url(url: &[u8]) -> Option<Url<'_>> {
     Some(Url { host, port, path, secure })
 }
 
+/// A DHCP message of `kind` (1 discover, 3 request) into `msg`; its length.
+pub fn dhcp_message(msg: &mut [u8; 300], xid: u32, kind: u8, mac: [u8; 6], requested: Option<(Ip, Ip)>) -> usize {
+    msg.fill(0);
+    msg[..4].copy_from_slice(&[1, 1, 6, 0]);
+    msg[4..8].copy_from_slice(&xid.to_be_bytes());
+    msg[10] = 0x80; // ask for a broadcast reply
+    msg[28..34].copy_from_slice(&mac);
+    msg[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    let mut n = 240;
+    msg[n..n + 3].copy_from_slice(&[53, 1, kind]);
+    n += 3;
+    if let Some((ip, server)) = requested {
+        msg[n..n + 2].copy_from_slice(&[50, 4]);
+        msg[n + 2..n + 6].copy_from_slice(&ip);
+        msg[n + 6..n + 8].copy_from_slice(&[54, 4]);
+        msg[n + 8..n + 12].copy_from_slice(&server);
+        n += 12;
+    }
+    msg[n..n + 5].copy_from_slice(&[55, 3, 1, 3, 6]);
+    msg[n + 5] = 255;
+    n + 6
+}
+
+/// A DHCP reply of type `want` (2 offer, 5 ack) for `xid`:
+/// (your ip, server, mask, router, dns).
+pub fn dhcp_reply(reply: &[u8], xid: u32, want: u8) -> Option<(Ip, Ip, Ip, Ip, Ip)> {
+    if reply.len() < 240 || reply[0] != 2 || be32(&reply[4..]) != xid || reply[236..240] != [99, 130, 83, 99] {
+        return None;
+    }
+    let yours: Ip = reply[16..20].try_into().ok()?;
+    let (mut kind, mut server, mut mask, mut router, mut dns) = (0, [0; 4], [255, 255, 255, 0], [0; 4], [0; 4]);
+    let mut at = 240;
+    while at + 1 < reply.len() && reply[at] != 255 {
+        if reply[at] == 0 {
+            at += 1;
+            continue;
+        }
+        let (code, len) = (reply[at], reply[at + 1] as usize);
+        let value = reply.get(at + 2..at + 2 + len)?;
+        match code {
+            53 if len >= 1 => kind = value[0],
+            54 if len >= 4 => server.copy_from_slice(&value[..4]),
+            1 if len >= 4 => mask.copy_from_slice(&value[..4]),
+            3 if len >= 4 => router.copy_from_slice(&value[..4]),
+            6 if len >= 4 => dns.copy_from_slice(&value[..4]),
+            _ => {}
+        }
+        at += 2 + len;
+    }
+    (kind == want).then_some((yours, server, mask, router, dns))
+}
+
 fn dotted(host: &[u8]) -> Option<Ip> {
     let mut ip = [0u8; 4];
     let mut parts = host.split(|&b| b == b'.');
@@ -576,76 +628,14 @@ impl<N: Nic> Stack<N> {
         }
     }
 
-    /// Get an address by DHCP, or fall back to QEMU's user-network layout.
-    pub fn configure(&mut self) {
-        if self.configured {
-            return;
-        }
-        let xid = u32::from_be_bytes([0x53, 0x4c, self.mac[4], self.mac[5]]);
-        let mut msg = [0u8; 300];
-        let dhcp = |msg: &mut [u8; 300], kind: u8, mac: [u8; 6], requested: Option<(Ip, Ip)>| -> usize {
-            msg.fill(0);
-            msg[..4].copy_from_slice(&[1, 1, 6, 0]);
-            msg[4..8].copy_from_slice(&xid.to_be_bytes());
-            msg[10] = 0x80; // ask for a broadcast reply
-            msg[28..34].copy_from_slice(&mac);
-            msg[236..240].copy_from_slice(&[99, 130, 83, 99]);
-            let mut n = 240;
-            msg[n..n + 3].copy_from_slice(&[53, 1, kind]);
-            n += 3;
-            if let Some((ip, server)) = requested {
-                msg[n..n + 2].copy_from_slice(&[50, 4]);
-                msg[n + 2..n + 6].copy_from_slice(&ip);
-                msg[n + 6..n + 8].copy_from_slice(&[54, 4]);
-                msg[n + 8..n + 12].copy_from_slice(&server);
-                n += 12;
-            }
-            msg[n..n + 5].copy_from_slice(&[55, 3, 1, 3, 6]);
-            msg[n + 5] = 255;
-            n + 6
-        };
-        let mut offer: Option<(Ip, Ip, Ip, Ip, Ip)> = None; // ip, server, mask, router, dns
-        let mut parse = |reply: &[u8], want: u8| -> Option<(Ip, Ip, Ip, Ip, Ip)> {
-            if reply.len() < 240 || reply[0] != 2 || be32(&reply[4..]) != xid || reply[236..240] != [99, 130, 83, 99] {
-                return None;
-            }
-            let yours: Ip = reply[16..20].try_into().ok()?;
-            let (mut kind, mut server, mut mask, mut router, mut dns) = (0, [0; 4], [255, 255, 255, 0], [0; 4], [0; 4]);
-            let mut at = 240;
-            while at + 1 < reply.len() && reply[at] != 255 {
-                if reply[at] == 0 {
-                    at += 1;
-                    continue;
-                }
-                let (code, len) = (reply[at], reply[at + 1] as usize);
-                let value = reply.get(at + 2..at + 2 + len)?;
-                match code {
-                    53 if len >= 1 => kind = value[0],
-                    54 if len >= 4 => server.copy_from_slice(&value[..4]),
-                    1 if len >= 4 => mask.copy_from_slice(&value[..4]),
-                    3 if len >= 4 => router.copy_from_slice(&value[..4]),
-                    6 if len >= 4 => dns.copy_from_slice(&value[..4]),
-                    _ => {}
-                }
-                at += 2 + len;
-            }
-            (kind == want).then_some((yours, server, mask, router, dns))
-        };
-        let n = dhcp(&mut msg, 1, self.mac, None);
-        let sent = msg;
-        let got_offer = self.udp_exchange([255; 4], 68, 67, &sent[..n], &mut |r| {
-            offer = parse(r, 2);
-            offer.is_some()
-        });
-        let mut lease = None;
-        if let (true, Some((ip, server, ..))) = (got_offer, offer) {
-            let n = dhcp(&mut msg, 3, self.mac, Some((ip, server)));
-            let sent = msg;
-            self.udp_exchange([255; 4], 68, 67, &sent[..n], &mut |r| {
-                lease = parse(r, 5);
-                lease.is_some()
-            });
-        }
+    /// The DHCP transaction id: fixed per card.
+    fn xid(&self) -> u32 {
+        u32::from_be_bytes([0x53, 0x4c, self.mac[4], self.mac[5]])
+    }
+
+    /// Take a DHCP lease (ip, server, mask, router, dns), or without one
+    /// fall back to QEMU's user-network layout.
+    fn apply_lease(&mut self, lease: Option<(Ip, Ip, Ip, Ip, Ip)>) {
         let (ip, mask, router, dns) = match lease {
             Some((ip, _, mask, router, dns)) => (ip, mask, router, if dns == [0; 4] { router } else { dns }),
             None => ([10, 0, 2, 15], [255, 255, 255, 0], [10, 0, 2, 2], [10, 0, 2, 3]),
@@ -656,6 +646,34 @@ impl<N: Nic> Stack<N> {
         self.gateway = router;
         self.dns = dns;
         self.configured = true;
+    }
+
+    /// Get an address by DHCP, or fall back to QEMU's user-network layout.
+    /// Waits for the answers (SNTP uses it); fetches use the DHCP phases
+    /// of `step` instead.
+    pub fn configure(&mut self) {
+        if self.configured {
+            return;
+        }
+        let xid = self.xid();
+        let mut msg = [0u8; 300];
+        let mut offer: Option<(Ip, Ip, Ip, Ip, Ip)> = None;
+        let n = dhcp_message(&mut msg, xid, 1, self.mac, None);
+        let sent = msg;
+        let got_offer = self.udp_exchange([255; 4], 68, 67, &sent[..n], &mut |r| {
+            offer = dhcp_reply(r, xid, 2);
+            offer.is_some()
+        });
+        let mut lease = None;
+        if let (true, Some((ip, server, ..))) = (got_offer, offer) {
+            let n = dhcp_message(&mut msg, xid, 3, self.mac, Some((ip, server)));
+            let sent = msg;
+            self.udp_exchange([255; 4], 68, 67, &sent[..n], &mut |r| {
+                lease = dhcp_reply(r, xid, 5);
+                lease.is_some()
+            });
+        }
+        self.apply_lease(lease);
     }
 
     pub fn lookup(&mut self, host: &[u8]) -> Result<Ip, &'static str> {
@@ -726,14 +744,15 @@ impl<N: Nic> Stack<N> {
         })
     }
 
-    /// Start fetching `url`: configure the card (DHCP, first time only),
-    /// look the host up (DNS) and send the TCP SYN. Those first steps still
-    /// wait for their answers; the rest of the conversation happens in
+    /// Start fetching `url`. Nothing here waits for the network: DHCP
+    /// (first time only), the DNS lookup and the TCP handshake all run in
     /// `step`, a slice at a time.
     pub fn begin(&mut self, url: &[u8]) -> Result<Fetch, &'static str> {
         let parsed = parse_url(url).ok_or("Only http:// and https:// addresses can be fetched.")?;
-        self.configure();
-        let ip = self.lookup(parsed.host)?;
+        if parsed.host.len() > 255 {
+            return Err("That address is not a valid host name.");
+        }
+        let ip = [0; 4];
         let mut request = [0u8; 1024];
         let mut n = 0;
         for part in [
@@ -771,7 +790,13 @@ impl<N: Nic> Stack<N> {
             tries: 1,
             retries: 0,
             closed: false,
+            host: [0; 256],
+            host_len: parsed.host.len(),
+            offer: ([0; 4], [0; 4]),
+            dns_id: 0,
+            dns_port: 0,
         };
+        f.host[..parsed.host.len()].copy_from_slice(parsed.host);
         if parsed.secure {
             // The same request inside TLS 1.3, with the certificate checked
             // against Mozilla's roots, its dates and the host name.
@@ -785,11 +810,73 @@ impl<N: Nic> Stack<N> {
             f.first[..n].copy_from_slice(&request[..n]);
             f.first_len = n;
         }
+        if self.configured {
+            self.after_config(&mut f)?;
+        } else {
+            self.dhcp_send(&mut f, 1);
+        }
+        Ok(f)
+    }
+
+    /// Send DHCP message `kind` (1 discover, 3 request) for `f`.
+    fn dhcp_send(&mut self, f: &mut Fetch, kind: u8) {
+        let mut msg = [0u8; 300];
+        let requested = (kind == 3).then_some(f.offer);
+        let n = dhcp_message(&mut msg, self.xid(), kind, self.mac, requested);
+        self.send_udp([255; 4], 68, 67, &msg[..n]);
+        if f.phase != Phase::Dhcp(kind) {
+            f.tries = 1;
+        }
+        f.phase = Phase::Dhcp(kind);
+        f.idle = 0;
+        f.idle_since = self.nic.millis();
+    }
+
+    /// The card has an address: look the host up, or connect at once to
+    /// a dotted address.
+    fn after_config(&mut self, f: &mut Fetch) -> Result<(), &'static str> {
+        let mut host = [0u8; 256];
+        host[..f.host_len].copy_from_slice(&f.host[..f.host_len]);
+        if let Some(ip) = dotted(&host[..f.host_len]) {
+            self.connect(f, ip);
+            return Ok(());
+        }
+        self.ident = self.ident.wrapping_add(7);
+        f.dns_id = self.ident;
+        f.dns_port = self.next_port();
+        f.tries = 1;
+        self.dns_send(f)
+    }
+
+    fn dns_send(&mut self, f: &mut Fetch) -> Result<(), &'static str> {
+        let mut query = [0u8; 300];
+        let n = dns_query(&f.host[..f.host_len], f.dns_id, &mut query).ok_or("That address is not a valid host name.")?;
+        let dns = self.dns;
+        self.send_udp(dns, f.dns_port, 53, &query[..n]);
+        f.phase = Phase::Dns;
+        f.idle = 0;
+        f.idle_since = self.nic.millis();
+        Ok(())
+    }
+
+    /// Send the TCP SYN to `ip`.
+    fn connect(&mut self, f: &mut Fetch, ip: Ip) {
+        f.ip = ip;
         self.seq = self.seq.wrapping_mul(1_103_515_245).wrapping_add(12345);
         f.iss = self.seq;
         self.send_tcp(ip, f.sport, f.port, f.iss, 0, SYN, &[]);
+        f.phase = Phase::Connecting;
+        f.tries = 1;
+        f.idle = 0;
         f.idle_since = self.nic.millis();
-        Ok(f)
+    }
+
+    /// The UDP datagram in the frame of `len` bytes, if it is for `port`:
+    /// (payload start, payload length).
+    fn udp_for(&self, len: usize, port: u16) -> Option<(usize, usize)> {
+        let (proto, _, at, plen) = self.ip_payload(len)?;
+        let u = &self.frame[at..at + plen];
+        (proto == 17 && plen >= 8 && be16(&u[2..]) == port).then_some((at + 8, plen - 8))
     }
 
     /// Send `data` in segments of up to 1400 bytes.
@@ -811,6 +898,64 @@ impl<N: Nic> Stack<N> {
         for _ in 0..budget {
             match f.phase {
                 Phase::Finished => return Step::Done(Err("This fetch is already over.")),
+                Phase::Dhcp(kind) => {
+                    let Some(len) = self.poll() else {
+                        self.nic.pause();
+                        f.idle += 1;
+                        if self.expired(f.idle_since, 2000, f.idle, PATIENCE) {
+                            if f.tries >= 3 {
+                                // No (full) answer: QEMU's usual layout.
+                                self.apply_lease(None);
+                                if let Err(e) = self.after_config(f) {
+                                    return self.finish(f, out, Err(e));
+                                }
+                            } else {
+                                f.tries += 1;
+                                self.dhcp_send(f, kind);
+                            }
+                        }
+                        continue;
+                    };
+                    let Some((at, n)) = self.udp_for(len, 68) else { continue };
+                    let reply = dhcp_reply(&self.frame[at..at + n], self.xid(), if kind == 1 { 2 } else { 5 });
+                    match (kind, reply) {
+                        (1, Some((ip, server, ..))) => {
+                            f.offer = (ip, server);
+                            self.dhcp_send(f, 3);
+                        }
+                        (_, Some(lease)) => {
+                            self.apply_lease(Some(lease));
+                            if let Err(e) = self.after_config(f) {
+                                return self.finish(f, out, Err(e));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Phase::Dns => {
+                    let Some(len) = self.poll() else {
+                        self.nic.pause();
+                        f.idle += 1;
+                        if self.expired(f.idle_since, 2000, f.idle, PATIENCE) {
+                            if f.tries >= 3 {
+                                return self.finish(f, out, Err("The name could not be found (DNS)."));
+                            }
+                            f.tries += 1;
+                            if let Err(e) = self.dns_send(f) {
+                                return self.finish(f, out, Err(e));
+                            }
+                        }
+                        continue;
+                    };
+                    let Some((at, n)) = self.udp_for(len, f.dns_port) else { continue };
+                    let reply = &self.frame[at..at + n];
+                    let ours = n >= 4 && be16(reply) == f.dns_id;
+                    match dns_answer(reply, f.dns_id) {
+                        Some(ip) => self.connect(f, ip),
+                        None if ours => return self.finish(f, out, Err("The name could not be found (DNS).")),
+                        None => {}
+                    }
+                }
                 Phase::Connecting => {
                     let Some(len) = self.poll() else {
                         self.nic.pause();
@@ -974,6 +1119,10 @@ pub const STEP_BUDGET: u32 = 4000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    /// Waiting for a DHCP offer (1) or ack (3).
+    Dhcp(u8),
+    /// Waiting for the DNS answer.
+    Dns,
     Connecting,
     Talking,
     Finished,
@@ -1010,6 +1159,12 @@ pub struct Fetch {
     tries: u32,
     retries: u32,
     closed: bool,
+    /// The host to look up, and the DHCP offer (ip, server) to request.
+    host: [u8; 256],
+    host_len: usize,
+    offer: (Ip, Ip),
+    dns_id: u16,
+    dns_port: u16,
 }
 
 impl Fetch {
@@ -1019,7 +1174,7 @@ impl Fetch {
     }
 
     pub fn connected(&self) -> bool {
-        self.phase != Phase::Connecting
+        matches!(self.phase, Phase::Talking | Phase::Finished)
     }
 }
 
@@ -1270,6 +1425,30 @@ mod tests {
     }
 
     #[test]
+    fn dhcp_messages_and_replies() {
+        let mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+        let mut msg = [0u8; 300];
+        let n = dhcp_message(&mut msg, 0x534c_3456, 3, mac, Some(([10, 0, 2, 15], [10, 0, 2, 2])));
+        assert_eq!(&msg[240..243], &[53, 1, 3]);
+        assert_eq!(&msg[243..249], &[50, 4, 10, 0, 2, 15]);
+        assert_eq!(msg[n - 1], 255);
+        // The server's answer: the same message turned into an ack.
+        let mut reply = msg;
+        reply[0] = 2;
+        reply[16..20].copy_from_slice(&[10, 0, 2, 15]);
+        reply[242] = 5;
+        let opts = [1, 4, 255, 255, 255, 0, 3, 4, 10, 0, 2, 2, 6, 4, 10, 0, 2, 3, 255];
+        reply[243..243 + opts.len()].copy_from_slice(&opts);
+        let lease = dhcp_reply(&reply, 0x534c_3456, 5).unwrap();
+        assert_eq!(lease.0, [10, 0, 2, 15]);
+        assert_eq!(lease.2, [255, 255, 255, 0]);
+        assert_eq!(lease.3, [10, 0, 2, 2]);
+        assert_eq!(lease.4, [10, 0, 2, 3]);
+        assert!(dhcp_reply(&reply, 0x534c_3456, 2).is_none(), "an ack is not an offer");
+        assert!(dhcp_reply(&reply, 1, 5).is_none(), "another transaction");
+    }
+
+    #[test]
     fn dns_queries_and_answers_round_trip() {
         let mut q = [0u8; 64];
         let n = dns_query(b"frogfind.com", 0x1234, &mut q).unwrap();
@@ -1458,9 +1637,12 @@ mod tests {
             sent_body: false,
         };
         let mut stack = std::boxed::Box::new(Stack::new(fake));
+        // The fake answers DNS and TCP but not DHCP: start with QEMU's
+        // usual layout, as a DHCP timeout would leave it.
+        stack.apply_lease(None);
         let mut out = [0u8; 4096];
         let mut f = stack.begin(b"http://example.com/index.html").unwrap();
-        assert!(!f.connected(), "only the SYN has gone out");
+        assert!(!f.connected(), "only the DNS query has gone out");
         let mut slices = 0;
         let response = loop {
             slices += 1;
