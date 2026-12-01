@@ -65,6 +65,8 @@ pub struct DockView {
     pub clock: Option<Time>,
     /// What shows through the glass.
     pub wallpaper: canvas::Wallpaper,
+    /// The task tile under the pointer, which shows its full title.
+    pub hover: Option<usize>,
 }
 
 /// The smoke the Dock's glass is tinted with, and how strongly.
@@ -138,6 +140,18 @@ pub fn task(screen: Rect, slot: usize, count: usize) -> Rect {
     let room = clock(screen).x.saturating_sub(start + 8);
     let width = (room / count.max(1) as u32).min(TASK_MAX);
     Rect::new(start + slot as u32 * width, bar(screen).y + 4, width.saturating_sub(4), HEIGHT - 8)
+}
+
+/// The tooltip under (or above, for a bottom Dock) task `slot`, sized to
+/// `title` in the interface font.
+pub fn tooltip(screen: Rect, slot: usize, count: usize, title: &[u8]) -> Rect {
+    let tile = task(screen, slot, count);
+    let w = (super::sans::REGULAR.width(title) + 16).min(screen.w);
+    let h = 22;
+    let x = (tile.x + tile.w / 2).saturating_sub(w / 2).min(screen.w.saturating_sub(w));
+    let bar = bar(screen);
+    let y = if bar.y == 0 { bar.bottom() + 4 } else { bar.y.saturating_sub(h + 4) };
+    Rect::new(x, y, w, h)
 }
 
 pub fn menu(screen: Rect) -> Rect {
@@ -231,6 +245,17 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
             } else {
                 painter.fill(Rect::new(rect.x + rect.w / 2 - 1, pip_y, 3, 2), GLASS_DIM);
             }
+        }
+
+        // The hovered task's full title, on smoked glass outside the bar.
+        if let Some(program) = view.hover.and_then(|slot| view.tasks.iter().flatten().nth(slot)) {
+            let slot = view.hover.unwrap();
+            let title = program.title().as_bytes();
+            let tip = tooltip(screen, slot, count, title);
+            let (top, bottom) = (Color(40, 42, 56), Color(22, 24, 34));
+            theme::rounded(painter, tip, Color(110, 114, 132), top, bottom);
+            let back = theme::rounded_back(tip, top, bottom);
+            painter.label(Rect::new(tip.x + 8, tip.y + (tip.h - SMALL.h) / 2 + 1, tip.w - 12, SMALL.h), title, &SMALL, GLASS_INK, None, false, &back);
         }
 
         // The tray: a recessed well with the clock.

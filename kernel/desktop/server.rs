@@ -139,6 +139,8 @@ pub struct Server {
     drag: Option<Drag>,
     /// The title bar control under the pointer, drawn lit.
     hot: Option<(Program, Hit)>,
+    /// The Dock task tile under the pointer (for its tooltip).
+    dock_hover: Option<usize>,
     /// The desktop's right-click menu, when open.
     context: Option<Context>,
     /// The open launcher menu and its selected entry.
@@ -167,6 +169,7 @@ impl Server {
             buttons: Buttons::default(),
             drag: None,
             hot: None,
+            dock_hover: None,
             context: None,
             menu: None,
             clock: None,
@@ -331,6 +334,7 @@ impl Server {
         let secondary = motion.buttons.right && !self.buttons.right;
         self.buttons = motion.buttons;
         self.update_hot();
+        self.update_dock_hover(x, y);
         if self.context.is_some() {
             self.context_motion(x, y, pressed || secondary, services, &mut fx);
             return fx;
@@ -431,6 +435,7 @@ impl Server {
             focused: self.focused(),
             clock: self.clock,
             wallpaper: self.apps.wallpaper,
+            hover: self.dock_hover,
         };
         dock::draw(&mut painter, self.screen, &style, &view);
         if let Some(context) = self.context {
@@ -744,6 +749,24 @@ impl Server {
             }
         }
         self.hot = hot;
+    }
+
+    /// Track which Dock task the pointer rests on; repaint the old and new
+    /// tooltips when it changes.
+    fn update_dock_hover(&mut self, x: u32, y: u32) {
+        let tasks = self.tasks();
+        let count = tasks.iter().flatten().count();
+        let hover = (0..count).find(|&slot| dock::task(self.screen, slot, count).contains(x, y)).filter(|_| self.menu.is_none());
+        if hover == self.dock_hover {
+            return;
+        }
+        for slot in [self.dock_hover, hover].into_iter().flatten() {
+            if let Some(program) = tasks.iter().flatten().nth(slot) {
+                self.damage.add(dock::tooltip(self.screen, slot, count, program.title().as_bytes()));
+                self.damage.add(dock::task(self.screen, slot, count));
+            }
+        }
+        self.dock_hover = hover;
     }
 
     /// Follow the pointer with the bottom-right corner of window `index`.
@@ -1235,5 +1258,23 @@ mod tests {
             .iter()
             .fold(Rect::new(0, 0, 0, 0), |all, r| all.union(*r));
         assert_eq!(cover, Rect::new(0, 0, 330, 110));
+    }
+
+    #[test]
+    fn resting_on_a_dock_task_shows_its_full_title() {
+        let screen = Rect::new(0, 0, 1024, 768);
+        let services = Services::default();
+        let mut desk = Server::new(screen, true);
+        desk.open(Program::Media, &services);
+        desk.open(Program::Files, &services);
+        let tile = dock::task(screen, 1, 2);
+        let (cx, cy) = desk.cursor;
+        desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default() }, &services);
+        assert_eq!(desk.dock_hover, Some(1));
+        let tip = dock::tooltip(screen, 1, 2, Program::Media.title().as_bytes());
+        assert!(tip.y >= dock::bar(screen).bottom(), "below a top Dock");
+        assert!(desk.damage.rects().iter().any(|r| r.intersect(tip) == tip), "the tooltip area is repainted");
+        desk.motion(Motion { dx: 0, dy: 300, buttons: Default::default() }, &services);
+        assert_eq!(desk.dock_hover, None);
     }
 }
