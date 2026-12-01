@@ -189,6 +189,8 @@ pub struct Response {
     pub location: [u8; 256],
     pub location_len: usize,
     pub html: bool,
+    /// The reply filled the whole buffer, so the body was probably cut off.
+    pub truncated: bool,
 }
 
 fn header<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
@@ -272,12 +274,14 @@ pub fn parse_response(buf: &mut [u8], len: usize) -> Option<Response> {
         buf.copy_within(body..len, 0);
         len - body
     };
+    let truncated = len >= buf.len();
     Some(Response {
         status,
         body_len,
         location,
         location_len,
         html,
+        truncated,
     })
 }
 

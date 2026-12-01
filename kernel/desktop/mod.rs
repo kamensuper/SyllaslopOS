@@ -58,6 +58,7 @@ pub fn run(
     let mut desk = Server::new(frame.bounds(), pointer);
     // SAFETY: CPL0, interrupts masked; nothing else uses the PIT or port 0x61.
     let clock = unsafe { Clock::calibrate() };
+    init_ram(boot);
     let game = load_doom(boot);
     match &game {
         Ok(_) => serial.write(b"SYLLASLOPOS: doom ready\r\n"),
@@ -65,6 +66,7 @@ pub fn run(
             let _ = write!(serial, "SYLLASLOPOS: doom unavailable: {problem}\r\n");
         }
     }
+    let _ = write!(serial, "SYLLASLOPOS: ram arena {} KiB free\r\n", crate::arena::ram().remaining() / 1024);
     desk.attach_doom(game);
     desk.open(Program::Terminal, &services);
     let terminal = desk.terminal_mut();
@@ -138,8 +140,28 @@ pub fn run(
     }
 }
 
-/// Find the WAD GRUB loaded as the `doom` module and give the game the
-/// largest stretch of free RAM above the kernel, the WAD and the boot data.
+/// Give the kernel's arena the largest stretch of free RAM above the
+/// kernel image, the WAD module and the boot information.
+fn init_ram(boot: Option<&BootInfo<'static>>) {
+    const ALIGN: u64 = 2 << 20;
+    extern "C" {
+        static __kernel_end: u8;
+    }
+    let Some(boot) = boot else { return };
+    // SAFETY: only the symbol's address is taken; the linker defines it.
+    let kernel_end = unsafe { core::ptr::addr_of!(__kernel_end) as u64 } - crate::paging::KERNEL_BASE;
+    let module_end = boot.module("doom").map_or(0, |m| m.end);
+    let floor = kernel_end.max(module_end).max(boot.end()).max(ALIGN).div_ceil(ALIGN) * ALIGN;
+    if let Some((start, end)) = boot.free_span(floor, MAPPED_RAM) {
+        // SAFETY: the span is usable RAM inside the identity map, above the
+        // kernel image, the module and the boot information; nothing else
+        // in the kernel allocates physical memory, and this runs once.
+        unsafe { crate::arena::init_ram(start as usize, end as usize) };
+    }
+}
+
+/// Find the WAD GRUB loaded as the `doom` module and build the game's
+/// tables in the kernel's arena.
 fn load_doom(boot: Option<&BootInfo<'static>>) -> Result<Game, &'static str> {
     const ALIGN: u64 = 2 << 20;
     let boot = boot.ok_or("there is no boot information")?;
@@ -149,20 +171,15 @@ fn load_doom(boot: Option<&BootInfo<'static>>) -> Result<Game, &'static str> {
     if module.start < ALIGN {
         return Err("the WAD overlaps the kernel");
     }
-    let floor = module.end.max(boot.end()).max(ALIGN).div_ceil(ALIGN) * ALIGN;
-    let (start, end) = boot
-        .free_span(floor, MAPPED_RAM)
-        .ok_or("there is no free memory above the WAD")?;
+    if crate::arena::ram().remaining() == 0 {
+        return Err("there is no free memory above the WAD");
+    }
     // SAFETY: GRUB loaded the module into RAM inside the identity-mapped
     // window and nothing writes it; it stays for the kernel's lifetime.
     let data = unsafe {
         core::slice::from_raw_parts(module.start as *const u8, (module.end - module.start) as usize)
     };
-    // SAFETY: the span is usable RAM inside the identity map, above the
-    // kernel image, the module and the boot information; nothing else in
-    // the kernel allocates physical memory.
-    let mut arena = unsafe { Arena::new(start as usize, end as usize) };
-    Game::new(data, &mut arena)
+    Game::new(data, crate::arena::ram())
 }
 
 /// The keys DOOM reads as held: arrows or WASD move, Alt or , and .

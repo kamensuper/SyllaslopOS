@@ -18,6 +18,10 @@ const SCROLL: u32 = 14;
 const MARGIN_X: u32 = 12;
 const MARGIN_Y: u32 = 8;
 const HISTORY: usize = 16;
+/// The largest download (and network reply) Wander keeps: a buffer carved
+/// once from the kernel's RAM arena. Pages themselves are still cut to
+/// web::SOURCE (192 KiB) for layout.
+pub const DOWNLOAD_MAX: usize = 8 << 20;
 
 pub struct Browser {
     page: Option<&'static mut Page>,
@@ -37,6 +41,9 @@ pub struct Browser {
     focus: Option<usize>,
     /// Save the next load to /Downloads instead of showing it.
     download_next: bool,
+    /// DOWNLOAD_MAX bytes from the RAM arena, taken on first need. None if
+    /// the arena could not spare it: then replies use the page buffer.
+    big: Option<&'static mut [u8]>,
     /// The page width the last window size called for.
     width: u32,
     /// The viewport height, for paging and clamping the scroll.
@@ -95,6 +102,7 @@ impl Browser {
             status_len: 0,
             focus: None,
             download_next: false,
+            big: None,
             width: 720,
             view_h: 400,
         }
@@ -167,6 +175,11 @@ impl Browser {
     pub fn go(&mut self, url: &[u8], remember: bool) {
         let force_download = core::mem::take(&mut self.download_next);
         self.focus = None;
+        let local = starts(trim(url), b"about:") || starts(trim(url), b"file://");
+        if self.big.is_none() && (force_download || !local) {
+            self.big = crate::arena::ram().slice::<u8>(DOWNLOAD_MAX);
+        }
+        let big = &mut self.big;
         let mut target = [0u8; 256];
         let mut len = {
             let url = trim(url);
@@ -192,8 +205,9 @@ impl Browser {
             self.depth += 1;
         }
         let mut problem: Option<(&[u8], &[u8])> = None;
-        // Bytes of page.source to save to /Downloads instead of showing.
-        let mut download: Option<usize> = None;
+        // Bytes to save to /Downloads instead of showing, and whether they
+        // are in the big buffer (else in page.source).
+        let mut download: Option<(usize, bool)> = None;
         page.forget_fields();
         page.images.clear();
         for _ in 0..5 {
@@ -207,7 +221,11 @@ impl Browser {
             }
             if starts(url, b"file://") {
                 // A page on the FAT32 disk: file:///Sites/index.html.
-                let source = &mut page.source;
+                let into_big = force_download && big.is_some();
+                let source: &mut [u8] = match big.as_deref_mut() {
+                    Some(buffer) if into_big => buffer,
+                    _ => &mut page.source,
+                };
                 let path = &url[7..];
                 let path = &path[..path.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(path.len())];
                 let read = storage::with_fs(|fs| {
@@ -215,37 +233,60 @@ impl Browser {
                     if entry.dir {
                         return Err("That address is a folder, not a page.");
                     }
+                    if force_download && entry.size as usize > source.len() {
+                        return Err("The file is larger than Wander can download (8 MiB).");
+                    }
                     let size = (entry.size as usize).min(source.len());
                     fs.read(&entry, 0, &mut source[..size]).map_err(|e| e.message())
                 });
                 match read {
+                    Some(Ok(n)) if force_download => download = Some((n, into_big)),
                     Some(Ok(n)) => {
                         page.source_len = n;
                         page.width = 0;
-                        if force_download {
-                            download = Some(n);
-                        }
                     }
                     Some(Err(message)) => problem = Some((b"Could not open the file", message.as_bytes())),
                     None => problem = Some((b"Could not open the file", b"There is no disk to read from.")),
                 }
                 break;
             }
-            match net::get(url, &mut page.source) {
-                Ok(response) if (300..400).contains(&response.status) && response.location_len > 0 => {
+            let fetched = match big.as_deref_mut() {
+                Some(buffer) => net::get(url, buffer).map(|r| (r, true)),
+                None => net::get(url, &mut page.source).map(|r| (r, false)),
+            };
+            match fetched {
+                Ok((response, _)) if (300..400).contains(&response.status) && response.location_len > 0 => {
                     let mut next = [0u8; 256];
                     let n = web::resolve(url, &response.location[..response.location_len], &mut next);
                     target = next;
                     len = n;
                     continue;
                 }
-                Ok(response) if response.status < 400 && (force_download || !response.html) => {
-                    // Not a page (or a download link): save it, don't show it.
-                    download = Some(response.body_len);
+                Ok((response, in_big)) if response.status < 400 && (force_download || !response.html) => {
+                    // Not a page (or a download link): save it, don't show it,
+                    // unless the reply filled the buffer and was cut off.
+                    if response.truncated {
+                        problem = Some((
+                            b"Download too large",
+                            if in_big {
+                                b"The file is larger than Wander can download (8 MiB), so it was not saved."
+                            } else {
+                                b"The file is larger than the 192 KiB page buffer (no memory was free for a bigger one), so it was not saved."
+                            },
+                        ));
+                    } else {
+                        download = Some((response.body_len, in_big));
+                    }
                     break;
                 }
-                Ok(response) => {
-                    page.source_len = response.body_len;
+                Ok((response, in_big)) => {
+                    if in_big {
+                        let n = response.body_len.min(page.source.len());
+                        page.source[..n].copy_from_slice(&big.as_deref().unwrap_or(&[])[..n]);
+                        page.source_len = n;
+                    } else {
+                        page.source_len = response.body_len;
+                    }
                     page.width = 0;
                     if response.status >= 400 {
                         let mut copy_head = [0u8; 2048];
@@ -270,8 +311,12 @@ impl Browser {
         let url_now = target;
         let mut saved = [0u8; 120];
         let mut saved_len = 0;
-        if let Some(n) = download {
-            match save_download(&url_now[..len], &page.source[..n]) {
+        if let Some((n, in_big)) = download {
+            let data: &[u8] = match big.as_deref() {
+                Some(buffer) if in_big => &buffer[..n],
+                _ => &page.source[..n],
+            };
+            match save_download(&url_now[..len], data) {
                 Ok((name, name_len)) => {
                     let name = &name[..name_len];
                     let mut html = [0u8; 1024];
@@ -901,6 +946,33 @@ mod tests {
         // Back returns to the page with the link.
         b.key(Key::Backspace);
         assert!(b.page.as_deref().unwrap().url().ends_with(b"dl.html"));
+    }
+
+    #[test]
+    fn downloads_bigger_than_a_page_arrive_whole() {
+        let big: std::vec::Vec<u8> = (0..600_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        storage::with_fs(|fs| {
+            let sites = fs.open(b"/Sites").unwrap();
+            fs.write_file(sites.cluster, b"big.bin", &big).unwrap();
+            fs.write_file(sites.cluster, b"bigdl.html", b"<p><a href='big.bin' download>Get the archive</a></p>").unwrap();
+        });
+        assert!(big.len() > web::SOURCE);
+        let mut b = Browser::new();
+        b.opened();
+        let c = Rect::new(0, 0, 700, 480);
+        b.resized(c);
+        b.go(b"file:///Sites/bigdl.html", true);
+        click_text(&mut b, c, "archive");
+        assert_eq!(status(&b), "Saved to /Downloads/big.bin (600000 bytes)");
+        let saved = storage::with_fs(|fs| {
+            let e = fs.open(b"/Downloads/big.bin").unwrap();
+            let mut back = std::vec![0u8; e.size as usize];
+            let n = fs.read(&e, 0, &mut back).unwrap();
+            back.truncate(n);
+            back
+        })
+        .unwrap();
+        assert!(saved == big, "the saved copy matches byte for byte");
     }
 
     #[test]
