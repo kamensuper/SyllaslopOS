@@ -13,6 +13,17 @@ fn main(args: syl::Args) -> i32 {
     // SAFETY: none of this is safe; that is the point.
     unsafe {
         match how {
+            b"win" => {
+                // A program with a window faults: the window must go too.
+                let w = syl::win_create(120, 60, b"crash");
+                let px = [0x00cc0000u32; 120 * 60];
+                if w >= 0 {
+                    syl::win_blit(w as u64, &px);
+                    syl::sleep_ms(500);
+                }
+                let v = core::ptr::read_volatile(core::ptr::null::<u64>());
+                println!("read {v}?!");
+            }
             b"null" => {
                 let v = core::ptr::read_volatile(core::ptr::null::<u64>());
                 println!("read {v}?!");

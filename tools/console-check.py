@@ -411,6 +411,25 @@ def programs(guest):
     run(b"/bin/cat ci-copy.txt | /bin/wc", b"     11      70     462")
     guest.screen("programs")
 
+    # A program with its own window: calc draws it, takes keys, and ends
+    # when the window closes (Alt+F4).
+    run(b"/bin/calc &", b"SLC DESKTOP open program")
+    guest.ps2("12\n")
+    time.sleep(1.0)
+    guest.screen("calc")
+    start = len(guest.serial_log)
+    guest.key("alt-f4")
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    time.sleep(1.0)
+    # A program that faults with a window open: the window goes, the
+    # desktop stays.
+    start = len(guest.serial_log)
+    guest.serial(b"crash win\r")
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    time.sleep(1.0)
+    run(b"echo alive", b"\r\nalive\r\n")
+
 
 def wander(guest):
     """Open Wander from the launcher and load real pages over QEMU's user
