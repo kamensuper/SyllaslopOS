@@ -4,6 +4,10 @@
 pub mod sha2;
 pub mod hmac;
 pub mod x25519;
+pub mod chacha;
+pub mod aes;
+#[cfg(test)]
+mod aead_tests;
 
 /// Compare two byte strings without an early exit, so the time taken does
 /// not reveal where they first differ.
