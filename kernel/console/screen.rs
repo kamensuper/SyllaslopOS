@@ -292,7 +292,22 @@ fn output(
     for (line_number, &(index, offset)) in display.iter().enumerate() {
         let line = state.row(usize::from(index)).unwrap();
         let offset = usize::from(offset);
-        let bytes = &line.bytes()[offset..(offset + cols).min(line.bytes().len())];
+        let raw = &line.bytes()[offset..(offset + cols).min(line.bytes().len())];
+        // The text-mode screen has no colours for SGR escapes: drop them.
+        let mut plain = [0u8; 256];
+        let mut n = 0;
+        let mut skipping = false;
+        for &b in raw {
+            if b == 0x1b {
+                skipping = true;
+            } else if skipping {
+                skipping = !b.is_ascii_alphabetic();
+            } else if n < plain.len() {
+                plain[n] = b;
+                n += 1;
+            }
+        }
+        let bytes = &plain[..n];
         let selected = state.view.searchable() && usize::from(index) == state.selected;
         let y = area.y + line_number as u32 * row_height;
         let fore = if selected {

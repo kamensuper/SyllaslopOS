@@ -5,6 +5,15 @@ use crate::io::{inb, outb};
 const PIT_HZ: u64 = 1_193_182;
 const CALIBRATE_MS: u64 = 10;
 
+/// The clock calibrated at boot, for code that has no handle to it.
+static mut GLOBAL: Option<Clock> = None;
+
+/// Milliseconds since calibration, or None before it (and on the host).
+pub fn now_ms() -> Option<u64> {
+    // SAFETY: set once by `calibrate` on the one CPU; read-only afterwards.
+    unsafe { (*core::ptr::addr_of!(GLOBAL)).map(|clock| clock.now_ms()) }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
     start: u64,
@@ -35,7 +44,10 @@ impl Clock {
         }
         let end = rdtsc();
         outb(0x61, gate);
-        Self::from_counts(begin, end, rdtsc())
+        let clock = Self::from_counts(begin, end, rdtsc());
+        // SAFETY: written once here, before anything reads it; one CPU.
+        unsafe { *core::ptr::addr_of_mut!(GLOBAL) = Some(clock) };
+        clock
     }
 
     fn from_counts(begin: u64, end: u64, start: u64) -> Self {

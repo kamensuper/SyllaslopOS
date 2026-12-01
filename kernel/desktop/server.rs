@@ -3,22 +3,25 @@
 //! server repaints damaged rectangles back to front.
 use core::fmt;
 
-use super::apps::{Apps, Program, Reply};
+use super::apps::{Apps, Program, Reply, Win};
 use super::canvas::{self, Painter, Style, Surface};
-use super::decorator::{Decorator, Hit, CLASSIC};
+use super::decorator::{Decorator, Hit, MERIDIAN};
 use super::dock::{self, DockView, Item};
 use super::icons;
 use crate::console::{Change, Console, Services};
 use crate::graphics::Rect;
 use crate::input::{Buttons, Key, Motion};
-use crate::rtc::Time;
+use crate::time::DateTime;
 
-const WINDOWS: usize = Program::ALL.len();
+/// Windows open at once (several Terminals count separately).
+const WINDOWS: usize = 24;
 const DAMAGE: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Window {
     pub program: Program,
+    /// Which of the program's windows this is (0 for the first).
+    pub inst: u8,
     /// The outer frame, decorations included, in screen pixels.
     pub frame: Rect,
     /// Minimised to its Dock button.
@@ -27,11 +30,26 @@ pub struct Window {
     pub restore: Option<Rect>,
 }
 
+impl Window {
+    pub fn win(&self) -> Win {
+        Win { program: self.program, inst: self.inst }
+    }
+}
+
+/// The open desktop context menu.
+#[derive(Clone, Copy, Debug)]
+struct Context {
+    frame: Rect,
+    selected: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Drag {
-    program: Program,
-    /// Pointer offset from the frame's top-left corner when the drag began.
+    program: Win,
+    /// For a move, the pointer's offset from the frame's top-left corner
+    /// when the drag began; for a resize, its offset from the bottom-right.
     grab: (u32, u32),
+    resize: bool,
 }
 
 /// A window-system event worth reporting outside the screen.
@@ -128,9 +146,27 @@ pub struct Server {
     pointer_enabled: bool,
     buttons: Buttons,
     drag: Option<Drag>,
+    /// A text selection being dragged out in this program's window.
+    selecting: Option<Win>,
+    /// A program window holding the pointer after a press in its content,
+    /// and the button (1 left, 2 right): it gets moves while that button
+    /// is held, then the release.
+    grab: Option<(Win, u32)>,
+    /// The cursor blink phase last drawn (see `blink`).
+    blink_on: bool,
+    /// The title bar control under the pointer, drawn lit.
+    hot: Option<(Win, Hit)>,
+    /// The Dock task tile under the pointer (for its tooltip).
+    dock_hover: Option<usize>,
+    /// The pointer rests on the clock (for its tooltip).
+    clock_hover: bool,
+    /// The open month calendar: (year, month).
+    calendar: Option<(i32, u8)>,
+    /// The desktop's right-click menu, when open.
+    context: Option<Context>,
     /// The open launcher menu and its selected entry.
     menu: Option<usize>,
-    clock: Option<Time>,
+    clock: Option<DateTime>,
     /// The selected desktop icon.
     selected_icon: Option<usize>,
     damage: Damage,
@@ -144,6 +180,7 @@ impl Server {
             screen,
             stack: [Window {
                 program: Program::Terminal,
+                inst: 0,
                 frame: Rect::new(0, 0, 0, 0),
                 hidden: false,
                 restore: None,
@@ -153,11 +190,19 @@ impl Server {
             pointer_enabled,
             buttons: Buttons::default(),
             drag: None,
+            selecting: None,
+            grab: None,
+            blink_on: true,
+            hot: None,
+            dock_hover: None,
+            clock_hover: false,
+            calendar: None,
+            context: None,
             menu: None,
             clock: None,
             selected_icon: None,
             damage: Damage::new(),
-            decorator: &CLASSIC,
+            decorator: &MERIDIAN,
             apps: Apps::new(),
         }
     }
@@ -185,6 +230,11 @@ impl Server {
 
     pub fn is_open(&self, program: Program) -> bool {
         self.index(program).is_some()
+    }
+
+    /// The focused window, with its instance.
+    pub fn focused_win(&self) -> Option<Win> {
+        self.windows().last().filter(|window| !window.hidden).map(Window::win)
     }
 
     pub fn menu(&self) -> Option<usize> {
@@ -248,6 +298,15 @@ impl Server {
     /// open menu, then the focused window.
     pub fn key(&mut self, key: Key, services: &Services) -> Effects {
         let mut fx = Effects::default();
+        if self.calendar.is_some() {
+            match key {
+                Key::Escape => self.toggle_calendar(),
+                Key::Left | Key::PageUp => self.step_calendar(-1),
+                Key::Right | Key::PageDown => self.step_calendar(1),
+                _ => {}
+            }
+            return fx;
+        }
         match (key, self.menu) {
             (Key::Menu, menu) => {
                 let next = if menu.is_some() { None } else { Some(0) };
@@ -270,12 +329,12 @@ impl Server {
                 }
             }
             (Key::CloseWindow, None) => {
-                if let Some(top) = self.focused() {
+                if let Some(top) = self.focused_win() {
                     self.close(top, &mut fx);
                 }
             }
             (key, None) => {
-                if let Some(top) = self.focused() {
+                if let Some(top) = self.focused_win() {
                     self.deliver(top, key, services, &mut fx);
                 }
             }
@@ -290,7 +349,7 @@ impl Server {
         if !self.is_open(Program::Terminal) {
             self.open_into(Program::Terminal, services, &mut fx);
         }
-        self.deliver(Program::Terminal, key, services, &mut fx);
+        self.deliver(Win::first(Program::Terminal), key, services, &mut fx);
         fx
     }
 
@@ -313,7 +372,76 @@ impl Server {
             }
         }
         let pressed = motion.buttons.left && !self.buttons.left;
+        let secondary = motion.buttons.right && !self.buttons.right;
         self.buttons = motion.buttons;
+        self.update_hot();
+        self.update_dock_hover(x, y);
+        if self.context.is_some() {
+            self.context_motion(x, y, pressed || secondary, services, &mut fx);
+            return fx;
+        }
+        if motion.wheel != 0 {
+            self.wheel(x, y, motion.wheel, services, &mut fx);
+        }
+        if let Some((win, button)) = self.grab {
+            use crate::user::window;
+            match self.index_win(win) {
+                Some(index) => {
+                    let content = self.decorator.content(self.stack[index].frame);
+                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
+                    let slot = usize::from(win.inst);
+                    let held = if button == 2 { motion.buttons.right } else { motion.buttons.left };
+                    if !held {
+                        window::push(slot, window::Event { kind: window::EV_UP, a, b, c: button });
+                        self.grab = None;
+                    } else if (x, y) != (old_x, old_y) {
+                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: button });
+                    }
+                    if held {
+                        return fx;
+                    }
+                }
+                None => self.grab = None,
+            }
+        }
+        // Over a program window's content: hover moves (c = 0), and the
+        // right button goes to the program instead of the desktop menu.
+        if self.grab.is_none() && self.drag.is_none() {
+            use crate::user::window;
+            let top = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
+            if let Some(w) = top.filter(|w| w.program == Program::User) {
+                let content = self.decorator.content(w.frame);
+                if content.contains(x, y) {
+                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
+                    let slot = usize::from(w.inst);
+                    if secondary {
+                        self.raise(w.program, &mut fx);
+                        window::push(slot, window::Event { kind: window::EV_DOWN, a, b, c: 2 });
+                        self.grab = Some((w.win(), 2));
+                        return fx;
+                    }
+                    if !motion.buttons.left && !motion.buttons.right && (x, y) != (old_x, old_y) {
+                        window::push(slot, window::Event { kind: window::EV_MOVE, a, b, c: 0 });
+                    }
+                }
+            }
+        }
+        if let Some(program) = self.selecting {
+            if motion.buttons.left {
+                if let Some(index) = self.index_win(program) {
+                    let content = self.decorator.content(self.stack[index].frame);
+                    if self.apps.select_to(program, content, x, y) {
+                        self.damage_content(program);
+                    }
+                }
+                return fx;
+            }
+            self.selecting = None;
+        }
+        if secondary && self.drag.is_none() {
+            self.open_context(x, y);
+            return fx;
+        }
         match self.drag {
             Some(drag) if motion.buttons.left => self.drag_to(drag),
             Some(_) => self.drag = None,
@@ -323,24 +451,56 @@ impl Server {
         fx
     }
 
-    /// A clock reading. `None` means the RTC was mid-update, so the last
-    /// time stays on show. The Dock shows minutes and the Clock seconds.
-    pub fn tick(&mut self, time: Option<Time>) {
-        let Some(time) = time else {
+    /// The wheel scrolls the window under the pointer.
+    fn wheel(&mut self, x: u32, y: u32, notches: i32, services: &Services, fx: &mut Effects) {
+        let window = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
+        if let Some(window) = window {
+            let reply = self.apps.wheel(window.win(), notches);
+            self.apply(window.win(), reply, services, fx);
+        }
+    }
+
+    /// Blink the Terminal's cursor: call often with the time in ms.
+    pub fn blink(&mut self, now_ms: u64) {
+        let Some(win) = self.focused_win().filter(|w| w.program == Program::Terminal) else {
             return;
         };
+        let on = self.apps.cursor_on(win.inst, now_ms);
+        if on != self.blink_on {
+            self.blink_on = on;
+            {
+                if let Some(rect) = self.apps.cursor_rect(win.inst) {
+                    self.damage.add(rect);
+                }
+            }
+        }
+    }
+
+    /// A clock reading in UNIX seconds (`time::now`). `None` means it could
+    /// not be read, so the last time stays on show. The Dock is repainted
+    /// when its text changes (minutes, or seconds when shown); the Clock
+    /// every second.
+    pub fn tick(&mut self, unix: Option<i64>) {
+        let Some(unix) = unix else {
+            return;
+        };
+        let prefs = super::prefs::get();
+        let time = crate::time::at(unix, prefs.offset());
         let previous = self.clock.replace(time);
         if previous == Some(time) {
             return;
         }
-        if previous.map(|t| (t.hour, t.minute)) != Some((time.hour, time.minute)) {
+        let shown = |t: DateTime| (t.year, t.month, t.day, t.hour, t.minute, if prefs.seconds { t.second } else { 0 }, t.offset);
+        if previous.map(shown) != Some(shown(time)) {
             self.damage.add(dock::clock(self.screen));
         }
-        if self
-            .index(Program::Clock)
-            .is_some_and(|index| !self.stack[index].hidden)
-        {
-            self.damage_content(Program::Clock);
+        if previous.map(|t| (t.year, t.month, t.day, t.offset)) != Some((time.year, time.month, time.day, time.offset)) {
+            if self.calendar.is_some() {
+                self.damage.add(dock::calendar_frame(self.screen));
+            }
+            if self.clock_hover {
+                self.damage_clock_tip();
+            }
         }
     }
 
@@ -361,7 +521,7 @@ impl Server {
             return;
         }
         let mut painter = Painter::new(surface, clip);
-        let style = Style::new(self.apps.terminal.theme);
+        let style = self.apps.style();
         let wallpaper = self.apps.wallpaper;
         // Every program fills its whole content area, so a clip inside the
         // content of a window hides everything below that window.
@@ -371,43 +531,73 @@ impl Server {
             .rposition(|w| !w.hidden && self.decorator.content(w.frame).intersect(clip) == clip);
         if covering.is_none() {
             canvas::backdrop(&mut painter, self.screen, wallpaper);
-            icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+            if super::prefs::get().icons {
+                icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+            }
         }
+        let work = self.work_area();
         for (index, window) in self.windows().iter().enumerate().skip(covering.unwrap_or(0)) {
-            if window.hidden || !painter.visible(window.frame) {
+            if window.hidden || !painter.visible(shadowed(window.frame)) {
                 continue;
             }
             let focused = index + 1 == self.depth;
+            shadow(&mut painter.clipped(work), window.frame, focused);
+            // A program's window carries the title the program gave.
+            let title = match window.program {
+                Program::User => core::str::from_utf8(crate::user::window::title(usize::from(window.inst)))
+                    .ok()
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("Program"),
+                p => p.title(),
+            };
             self.decorator.draw(
                 &mut painter,
                 window.frame,
-                window.program.title(),
+                title,
                 focused,
+                self.hot
+                    .filter(|&(program, _)| program == window.program)
+                    .map(|(_, hit)| hit),
                 &style,
             );
             let content = self.decorator.content(window.frame);
             let mut inside = painter.clipped(content);
             if !inside.clip.is_empty() {
                 self.apps
-                    .draw(window.program, &mut inside, content, &style, self.clock);
+                    .draw(window.win(), &mut inside, content, &style, self.clock);
             }
+            self.decorator.grip(&mut painter, window.frame, focused);
         }
         let view = DockView {
             menu: self.menu,
-            tasks: self.tasks(),
+            tasks: self.tasks().map(|t| t.map(|w| w.program)),
             focused: self.focused(),
             clock: self.clock,
+            wallpaper: self.apps.wallpaper,
+            hover: self.dock_hover,
+            clock_hover: self.clock_hover,
         };
         dock::draw(&mut painter, self.screen, &style, &view);
+        if let Some(context) = self.context {
+            dock::draw_context(&mut painter, context.frame, context.selected, &style);
+        }
+        if let Some((year, month)) = self.calendar {
+            dock::draw_calendar(&mut painter, dock::calendar_frame(self.screen), year, month, self.clock, &style);
+        }
         if self.pointer_enabled {
             canvas::cursor(&mut painter, self.cursor);
         }
     }
 
+    /// The first window of `program`.
     fn index(&self, program: Program) -> Option<usize> {
         self.windows()
             .iter()
             .position(|window| window.program == program)
+    }
+
+    fn index_win(&self, win: Win) -> Option<usize> {
+        self.windows().iter().position(|window| window.win() == win)
     }
 
     /// The frame of the visible top window.
@@ -420,16 +610,11 @@ impl Server {
 
     /// The screen below the Dock, where windows live.
     fn work_area(&self) -> Rect {
-        Rect::new(
-            0,
-            dock::HEIGHT,
-            self.screen.w,
-            self.screen.h.saturating_sub(dock::HEIGHT),
-        )
+        dock::work(self.screen)
     }
 
-    fn damage_content(&mut self, program: Program) {
-        if let Some(index) = self.index(program) {
+    fn damage_content(&mut self, program: impl Into<Win>) {
+        if let Some(index) = self.index_win(program.into()) {
             let content = self.decorator.content(self.stack[index].frame);
             self.damage.add(content);
         }
@@ -439,40 +624,89 @@ impl Server {
         self.damage.add(dock::bar(self.screen));
     }
 
+    /// Open `program`; if it is already open, raise its first window, or
+    /// with `new` (the launcher, icons, the desktop menu) open another
+    /// window when the program allows several.
     fn open_into(&mut self, program: Program, services: &Services, fx: &mut Effects) {
-        if self.is_open(program) {
-            self.raise(program, fx);
+        self.open_window(program, false, services, fx)
+    }
+
+    fn open_window(&mut self, program: Program, new: bool, services: &Services, fx: &mut Effects) {
+        // Clock, Calculator, Image Viewer, Text Editor, Files, System
+        // Monitor and About are ring-3 programs (/bin/clock, /bin/calc,
+        // /bin/view, /bin/edit, /bin/files, /bin/monitor, /bin/about):
+        // each launch starts one, and its window arrives through the
+        // program-window path.
+        let program_file: Option<(&[u8], &[u8])> = match program {
+            Program::Clock => Some((b"/bin/clock", b"clock")),
+            Program::Calculator => Some((b"/bin/calc", b"calc")),
+            Program::Viewer => Some((b"/bin/view", b"view")),
+            Program::Editor => Some((b"/bin/edit", b"edit")),
+            Program::Files => Some((b"/bin/files", b"files")),
+            Program::Monitor => Some((b"/bin/monitor", b"monitor")),
+            Program::About => Some((b"/bin/about", b"about")),
+            _ => None,
+        };
+        if let Some((file, name)) = program_file {
+            use crate::console::unix::{resolve, Path};
+            if let Some(path) = resolve(&Path::ROOT, file) {
+                let _ = crate::user::launch(&path, &[name]);
+            }
             return;
         }
+        if let Some(index) = self.index(program) {
+            if !(new && program.multi()) {
+                let win = self.stack[index].win();
+                self.raise(win, fx);
+                return;
+            }
+        }
         if self.depth == WINDOWS {
+            return;
+        }
+        // The lowest free instance number for this program.
+        let Some(inst) = (0..program.max_windows())
+            .find(|&i| self.index_win(Win { program, inst: i }).is_none())
+        else {
+            return;
+        };
+        if inst > 0 && !program.multi() {
             return;
         }
         let area = self.work_area();
         let (w, h) = program.size();
         let (w, h) = (w.min(area.w), h.min(area.h));
         let (x, y) = program.place(area, w, h);
+        // Later windows of the same program cascade down and right.
+        let step = 28 * u32::from(inst);
+        let x = (x + step).min(area.right().saturating_sub(w));
+        let y = (y + step).min(area.bottom().saturating_sub(h));
         let frame = Rect::new(x, y, w, h);
+        let win = Win { program, inst };
         // The previous top window loses its focused title colours.
         if let Some(previous) = self.top_frame() {
-            self.damage.add(previous);
+            self.damage.add(shadowed(previous));
         }
         self.stack[self.depth] = Window {
             program,
+            inst,
             frame,
             hidden: false,
             restore: None,
         };
         self.depth += 1;
-        self.apps.opened(program, services);
-        self.damage.add(frame);
+        self.apps.opened(win, services);
+        self.apps.resized(win, self.decorator.content(frame));
+        self.damage.add(shadowed(frame));
         self.damage_dock();
         fx.notice = Some(Notice::Opened(program));
     }
 
     /// Bring `program` to the top, restoring it if it was minimised. Only a
     /// real change of focus is reported.
-    fn raise(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn raise(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let top = self.depth - 1;
@@ -484,18 +718,19 @@ impl Server {
         window.hidden = false;
         self.stack.copy_within(index + 1..self.depth, index);
         self.stack[top] = window;
-        self.damage.add(window.frame);
+        self.damage.add(shadowed(window.frame));
         if let Some(previous) = previous {
-            self.damage.add(previous);
+            self.damage.add(shadowed(previous));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Focused(program));
+        fx.notice = Some(Notice::Focused(program.program));
     }
 
     /// Hide `program` to its Dock button; it moves to the bottom of the
     /// stack and the next window takes focus.
-    fn minimize(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn minimize(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let mut window = self.stack[index];
@@ -508,18 +743,19 @@ impl Server {
         if self.drag.is_some_and(|drag| drag.program == program) {
             self.drag = None;
         }
-        self.damage.add(window.frame);
+        self.damage.add(shadowed(window.frame));
         if let Some(top) = self.top_frame() {
-            self.damage.add(top);
+            self.damage.add(shadowed(top));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Hidden(program));
+        fx.notice = Some(Notice::Hidden(program.program));
     }
 
     /// Fill the work area with `program`'s window, or return it to the
     /// frame it had before.
-    fn zoom(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn zoom(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let area = self.work_area();
@@ -533,13 +769,19 @@ impl Server {
             }
         }
         let new = window.frame;
-        self.damage.add(old);
-        self.damage.add(new);
-        fx.notice = Some(Notice::Zoomed(program));
+        self.damage.add(shadowed(old));
+        self.damage.add(shadowed(new));
+        self.apps.resized(program, self.decorator.content(new));
+        fx.notice = Some(Notice::Zoomed(program.program));
     }
 
-    fn close(&mut self, program: Program, fx: &mut Effects) {
-        let Some(index) = self.index(program) else {
+    fn close(&mut self, program: impl Into<Win>, fx: &mut Effects) {
+        let program: Win = program.into();
+        self.apps.closed(program);
+        if program == Program::Media {
+            self.apps.media.stop();
+        }
+        let Some(index) = self.index_win(program) else {
             return;
         };
         let frame = self.stack[index].frame;
@@ -548,13 +790,13 @@ impl Server {
         if self.drag.is_some_and(|drag| drag.program == program) {
             self.drag = None;
         }
-        self.damage.add(frame);
+        self.damage.add(shadowed(frame));
         // The new top window gains the focused title colours.
         if let Some(top) = self.top_frame() {
-            self.damage.add(top);
+            self.damage.add(shadowed(top));
         }
         self.damage_dock();
-        fx.notice = Some(Notice::Closed(program));
+        fx.notice = Some(Notice::Closed(program.program));
     }
 
     fn set_menu(&mut self, menu: Option<usize>, fx: &mut Effects) {
@@ -570,18 +812,18 @@ impl Server {
     fn activate(&mut self, index: usize, services: &Services, fx: &mut Effects) {
         self.set_menu(None, fx);
         match dock::MENU[index] {
-            Item::Launch(program) => self.open_into(program, services, fx),
+            Item::Launch(program) => self.open_window(program, true, services, fx),
             Item::Reboot => fx.reboot = true,
             Item::Halt => fx.halt = true,
         }
     }
 
-    fn deliver(&mut self, program: Program, key: Key, services: &Services, fx: &mut Effects) {
+    fn deliver(&mut self, program: Win, key: Key, services: &Services, fx: &mut Effects) {
         let reply = self.apps.key(program, key, services);
-        self.apply(program, reply, fx);
+        self.apply(program, reply, services, fx);
     }
 
-    fn apply(&mut self, program: Program, reply: Reply, fx: &mut Effects) {
+    fn apply(&mut self, program: Win, reply: Reply, services: &Services, fx: &mut Effects) {
         match reply {
             Reply::Ignored => {}
             Reply::Redraw => self.damage_content(program),
@@ -590,22 +832,40 @@ impl Server {
                     Change::None => {}
                     // Theme and zoom restyle the whole desktop.
                     Change::Full => self.invalidate(),
-                    _ => self.damage_content(Program::Terminal),
+                    _ => self.damage_content(program),
                 }
-                fx.terminal = Some(change);
+                // Serial mirrors the first Terminal only.
+                if program.inst == 0 {
+                    fx.terminal = Some(change);
+                }
             }
             Reply::Restyle => self.invalidate(),
             Reply::Close => self.close(program, fx),
+            Reply::Open(other) => {
+                self.damage_content(program);
+                if self.is_open(other) {
+                    self.damage_content(other);
+                }
+                self.open_into(other, services, fx);
+            }
+            Reply::OpenNew(other) => {
+                self.damage_content(program);
+                self.open_window(other, true, services, fx);
+            }
         }
     }
 
     fn drag_to(&mut self, drag: Drag) {
-        let Some(index) = self.index(drag.program) else {
+        let Some(index) = self.index_win(drag.program) else {
             self.drag = None;
             return;
         };
         let old = self.stack[index].frame;
         let area = self.work_area();
+        if drag.resize {
+            self.resize_to(index, drag);
+            return;
+        }
         let x = self.cursor.0.saturating_sub(drag.grab.0).clamp(
             area.x,
             area.right().saturating_sub(old.w).max(area.x),
@@ -617,12 +877,286 @@ impl Server {
         if (x, y) != (old.x, old.y) {
             let frame = Rect::new(x, y, old.w, old.h);
             self.stack[index].frame = frame;
-            self.damage.add(old);
-            self.damage.add(frame);
+            self.damage.add(shadowed(old));
+            self.damage.add(shadowed(frame));
+        }
+    }
+
+    /// Keep music playing; repaint the player while it is open.
+    /// Give running programs their share of the CPU and show their output;
+    /// open, repaint and close the windows they asked for. True when the
+    /// first Terminal (the one COM1 mirrors) changed.
+    pub fn pump_programs(&mut self, services: &Services, fx: &mut Effects) -> bool {
+        use crate::user::window;
+        super::apps::serve_reports(services);
+        let changed = self.apps.pump_programs();
+        for inst in 0..super::apps::TERMINALS as u8 {
+            if changed & (1 << inst) != 0 {
+                self.damage_content(Win { program: Program::Terminal, inst });
+            }
+        }
+        while let Some(slot) = window::take_new() {
+            self.open_user(slot as u8, services, fx);
+        }
+        while let Some(slot) = window::take_gone() {
+            self.close(Win { program: Program::User, inst: slot as u8 }, fx);
+        }
+        // /bin/files asked for documents to be opened.
+        while let Some((path, n)) = window::take_open() {
+            let reply = self.apps.open_document(&path[..n]);
+            self.apply(Win { program: Program::Files, inst: 0 }, reply, services, fx);
+        }
+        // /bin/view asked for its picture as the wallpaper.
+        if let Some((path, n)) = window::take_wallpaper() {
+            if self.apps.picture_wallpaper(&path[..n]) {
+                self.invalidate();
+            }
+        }
+        for slot in 0..window::MAX as u8 {
+            if window::take_dirty(usize::from(slot)) {
+                self.damage_content(Win { program: Program::User, inst: slot });
+            }
+        }
+        changed & 1 != 0
+    }
+
+    /// Open the window a program asked for: its content is the size it
+    /// gave, the frame adds the decorations.
+    fn open_user(&mut self, slot: u8, services: &Services, fx: &mut Effects) {
+        let win = Win { program: Program::User, inst: slot };
+        if self.depth == WINDOWS || self.index_win(win).is_some() {
+            return;
+        }
+        let (cw, ch) = crate::user::window::size(usize::from(slot));
+        let probe = Rect::new(0, 0, 1000, 1000);
+        let inner = self.decorator.content(probe);
+        let area = self.work_area();
+        let w = (cw + probe.w - inner.w).min(area.w);
+        let h = (ch + probe.h - inner.h).min(area.h);
+        let (x, y) = Program::User.place(area, w, h);
+        let step = 28 * u32::from(slot);
+        let x = (x + step).min(area.right().saturating_sub(w));
+        let y = (y + step).min(area.bottom().saturating_sub(h));
+        let frame = Rect::new(x, y, w, h);
+        if let Some(previous) = self.top_frame() {
+            self.damage.add(shadowed(previous));
+        }
+        self.stack[self.depth] = Window { program: Program::User, inst: slot, frame, hidden: false, restore: None };
+        self.depth += 1;
+        self.apps.opened(win, services);
+        self.damage.add(shadowed(frame));
+        self.damage_dock();
+        fx.notice = Some(Notice::Opened(Program::User));
+    }
+
+    pub fn pump_media(&mut self) {
+        if self.apps.media.pump() && self.is_open(Program::Media) {
+            self.damage_content(Program::Media);
+        }
+    }
+
+    /// Run Wander's deferred page load (after its "Loading" status has been
+    /// drawn), then repaint it.
+    pub fn pump_browser(&mut self) {
+        let changed = self.apps.pump_browsers();
+        for inst in 0..super::apps::EXTRA as u8 {
+            let win = Win { program: Program::Browser, inst };
+            if changed & (1 << inst) != 0 && self.index_win(win).is_some() {
+                self.damage_content(win);
+            }
+        }
+    }
+
+    /// A background time sync ended: tell the Terminals (bit per window)
+    /// that asked. True if Terminal 0 got a line (for COM1).
+    pub fn time_synced(&mut self, result: Result<i64, &'static str>, waiters: u32) -> bool {
+        for inst in 0..super::apps::TERMINALS as u8 {
+            if waiters & (1 << inst) == 0 {
+                continue;
+            }
+            if let Some(c) = self.apps.console(inst) {
+                crate::console::sync_result(c, result);
+                self.damage_content(Win { program: Program::Terminal, inst });
+            }
+        }
+        // The Date & Time panel shows the new state.
+        self.invalidate();
+        waiters & 1 != 0
+    }
+
+    /// Wander's line about its last finished load, for the serial log.
+    pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
+        self.apps.take_wander_report()
+    }
+
+    /// A right click on bare desktop opens the context menu there.
+    fn open_context(&mut self, x: u32, y: u32) {
+        let on_window = self
+            .windows()
+            .iter()
+            .any(|window| !window.hidden && window.frame.contains(x, y));
+        if self.menu.is_some() || on_window || dock::bar(self.screen).contains(x, y) {
+            return;
+        }
+        self.select_icon(None);
+        let frame = dock::context_frame(self.screen, x, y);
+        self.context = Some(Context {
+            frame,
+            selected: None,
+        });
+        self.damage.add(shadowed(frame));
+    }
+
+    /// With the context menu open, the pointer selects its rows; any click
+    /// closes it, and a click on a row opens that program.
+    fn context_motion(&mut self, x: u32, y: u32, clicked: bool, services: &Services, fx: &mut Effects) {
+        let Some(mut context) = self.context else {
+            return;
+        };
+        let item = (0..dock::CONTEXT.len()).find(|&i| dock::context_item(context.frame, i).contains(x, y));
+        if item != context.selected {
+            context.selected = item;
+            self.context = Some(context);
+            self.damage.add(context.frame);
+        }
+        if clicked {
+            self.context = None;
+            self.damage.add(context.frame);
+            if let Some(index) = item {
+                self.open_into(dock::CONTEXT[index], services, fx);
+            }
+        }
+    }
+
+    /// Track which title bar control is under the pointer and repaint the
+    /// title bars whose highlight changes. Nothing is lit during a drag or
+    /// while the launcher menu is open.
+    fn update_hot(&mut self) {
+        let (x, y) = self.cursor;
+        let hot = if self.drag.is_some() || self.menu.is_some() || self.context.is_some() {
+            None
+        } else {
+            self.windows()
+                .iter()
+                .rev()
+                .find(|window| !window.hidden && window.frame.contains(x, y))
+                .and_then(|window| match self.decorator.hit(window.frame, x, y) {
+                    hit @ (Hit::Close | Hit::Zoom | Hit::Minimize) => Some((window.win(), hit)),
+                    _ => None,
+                })
+        };
+        if hot == self.hot {
+            return;
+        }
+        for (program, _) in [self.hot, hot].into_iter().flatten() {
+            if let Some(index) = self.index_win(program) {
+                let frame = self.stack[index].frame;
+                let top = self.decorator.content(frame).y.saturating_sub(frame.y);
+                self.damage.add(Rect::new(frame.x, frame.y, frame.w, top));
+            }
+        }
+        self.hot = hot;
+    }
+
+    /// Track which Dock task the pointer rests on; repaint the old and new
+    /// tooltips when it changes.
+    fn update_dock_hover(&mut self, x: u32, y: u32) {
+        let on_clock = dock::clock(self.screen).contains(x, y) && self.menu.is_none() && self.calendar.is_none();
+        if on_clock != self.clock_hover {
+            self.clock_hover = on_clock;
+            self.damage_clock_tip();
+        }
+        let tasks = self.tasks();
+        let count = tasks.iter().flatten().count();
+        let hover = (0..count).find(|&slot| dock::task(self.screen, slot, count).contains(x, y)).filter(|_| self.menu.is_none());
+        if hover == self.dock_hover {
+            return;
+        }
+        for slot in [self.dock_hover, hover].into_iter().flatten() {
+            if let Some(program) = tasks.iter().flatten().nth(slot) {
+                self.damage.add(dock::tooltip(self.screen, slot, count, program.title().as_bytes()));
+                self.damage.add(dock::task(self.screen, slot, count));
+            }
+        }
+        self.dock_hover = hover;
+    }
+
+    /// Repaint where the clock's tooltip is (or was).
+    fn damage_clock_tip(&mut self) {
+        if let Some(time) = self.clock {
+            let mut buf = [0u8; 64];
+            let n = dock::clock_tip_text(&time, &mut buf);
+            self.damage.add(dock::clock_tooltip(self.screen, &buf[..n]));
+            // The Dock paints its tooltips only when the bar is repainted.
+            self.damage.add(dock::clock(self.screen));
+        }
+    }
+
+    /// Open the calendar on the current month, or close it.
+    fn toggle_calendar(&mut self) {
+        let frame = dock::calendar_frame(self.screen);
+        self.calendar = match self.calendar {
+            Some(_) => None,
+            None => Some(self.clock.map_or((2026, 1), |t| (t.year, t.month))),
+        };
+        if self.clock_hover {
+            self.clock_hover = false;
+            self.damage_clock_tip();
+        }
+        self.damage.add(frame);
+    }
+
+    fn step_calendar(&mut self, step: i32) {
+        if let Some((year, month)) = self.calendar {
+            self.calendar = Some(dock::step_month(year, month, step));
+            self.damage.add(dock::calendar_frame(self.screen));
+        }
+    }
+
+    /// A click while the calendar is open: its arrows change the month, a
+    /// click inside does nothing else, and any other click closes it.
+    /// Returns true when the click was used up.
+    fn calendar_press(&mut self, x: u32, y: u32) -> bool {
+        if self.calendar.is_none() {
+            return false;
+        }
+        let frame = dock::calendar_frame(self.screen);
+        if dock::calendar_prev(frame).contains(x, y) {
+            self.step_calendar(-1);
+        } else if dock::calendar_next(frame).contains(x, y) {
+            self.step_calendar(1);
+        } else if !frame.contains(x, y) {
+            self.toggle_calendar();
+        }
+        true
+    }
+
+    /// Follow the pointer with the bottom-right corner of window `index`.
+    /// A window never shrinks below its program's preferred size, so every
+    /// layout keeps the room it was designed for, and never leaves the work
+    /// area. Resizing a zoomed window makes the new size its own.
+    fn resize_to(&mut self, index: usize, drag: Drag) {
+        let old = self.stack[index].frame;
+        let area = self.work_area();
+        let (min_w, min_h) = drag.program.size();
+        let right_max = area.right().max(old.x + 1);
+        let bottom_max = area.bottom().max(old.y + 1);
+        let right = (self.cursor.0 + drag.grab.0).clamp((old.x + min_w).min(right_max), right_max);
+        let bottom = (self.cursor.1 + drag.grab.1).clamp((old.y + min_h).min(bottom_max), bottom_max);
+        let frame = Rect::new(old.x, old.y, right - old.x, bottom - old.y);
+        if frame != old {
+            self.stack[index].frame = frame;
+            self.stack[index].restore = None;
+            self.damage.add(shadowed(old));
+            self.damage.add(shadowed(frame));
+            self.apps.resized(drag.program, self.decorator.content(frame));
         }
     }
 
     fn press(&mut self, x: u32, y: u32, services: &Services, fx: &mut Effects) {
+        if self.calendar_press(x, y) {
+            return;
+        }
         if self.menu.is_some() {
             let entry = (0..dock::MENU.len()).find(|&i| dock::menu_item(self.screen, i).contains(x, y));
             match entry {
@@ -634,10 +1168,12 @@ impl Server {
         if dock::bar(self.screen).contains(x, y) {
             if dock::launcher(self.screen).contains(x, y) {
                 self.set_menu(Some(0), fx);
+            } else if dock::clock(self.screen).contains(x, y) {
+                self.toggle_calendar();
             } else if let Some(program) = self.task_at(x, y) {
                 // A task button raises its window, or hides it if it is
                 // already in front.
-                if self.focused() == Some(program) {
+                if self.focused_win() == Some(program) {
                     self.minimize(program, fx);
                 } else {
                     self.raise(program, fx);
@@ -656,21 +1192,38 @@ impl Server {
             return;
         };
         self.select_icon(None);
-        self.raise(window.program, fx);
+        // window.win(), not window.program: a second window of a program
+        // (a second program window, a second Terminal) must raise itself,
+        // not the program's first window.
+        self.raise(window.win(), fx);
         match self.decorator.hit(window.frame, x, y) {
-            Hit::Close => self.close(window.program, fx),
-            Hit::Zoom => self.zoom(window.program, fx),
-            Hit::Minimize => self.minimize(window.program, fx),
+            Hit::Close => self.close(window.win(), fx),
+            Hit::Zoom => self.zoom(window.win(), fx),
+            Hit::Minimize => self.minimize(window.win(), fx),
             Hit::Title => {
                 self.drag = Some(Drag {
-                    program: window.program,
+                    program: window.win(),
                     grab: (x - window.frame.x, y - window.frame.y),
+                    resize: false,
+                });
+            }
+            Hit::Resize => {
+                self.drag = Some(Drag {
+                    program: window.win(),
+                    grab: (window.frame.right() - x, window.frame.bottom() - y),
+                    resize: true,
                 });
             }
             Hit::Content => {
                 let content = self.decorator.content(window.frame);
-                let reply = self.apps.click(window.program, content, x, y, services);
-                self.apply(window.program, reply, fx);
+                if self.apps.select_start(window.win(), content, x, y) {
+                    self.selecting = Some(window.win());
+                }
+                let reply = self.apps.click(window.win(), content, x, y, services);
+                self.apply(window.win(), reply, services, fx);
+                if window.program == Program::User {
+                    self.grab = Some((window.win(), 1));
+                }
             }
             Hit::Border | Hit::Outside => {}
         }
@@ -679,9 +1232,10 @@ impl Server {
     /// A click on the desktop selects an icon; a click on the selected icon
     /// opens its program.
     fn press_desktop(&mut self, x: u32, y: u32, services: &Services, fx: &mut Effects) {
-        match icons::hit(self.screen, x, y) {
+        let hit = if super::prefs::get().icons { icons::hit(self.screen, x, y) } else { None };
+        match hit {
             Some(index) if self.selected_icon == Some(index) => {
-                self.open_into(icons::DESKTOP[index], services, fx);
+                self.open_window(icons::DESKTOP[index], true, services, fx);
             }
             hit => self.select_icon(hit),
         }
@@ -698,19 +1252,24 @@ impl Server {
     }
 
     /// Open programs in Dock order, which is launcher order, not focus.
-    fn tasks(&self) -> [Option<Program>; WINDOWS] {
+    /// Open windows in Dock order: launcher order, then each program's
+    /// windows by number.
+    fn tasks(&self) -> [Option<Win>; WINDOWS] {
         let mut tasks = [None; WINDOWS];
-        for (slot, program) in Program::ALL
-            .into_iter()
-            .filter(|&program| self.is_open(program))
-            .enumerate()
-        {
-            tasks[slot] = Some(program);
+        let mut slot = 0;
+        for program in Program::ALL {
+            for inst in 0..super::apps::TERMINALS as u8 {
+                let win = Win { program, inst };
+                if slot < WINDOWS && self.index_win(win).is_some() {
+                    tasks[slot] = Some(win);
+                    slot += 1;
+                }
+            }
         }
         tasks
     }
 
-    fn task_at(&self, x: u32, y: u32) -> Option<Program> {
+    fn task_at(&self, x: u32, y: u32) -> Option<Win> {
         let tasks = self.tasks();
         let count = tasks.iter().flatten().count();
         tasks
@@ -719,6 +1278,41 @@ impl Server {
             .enumerate()
             .find(|(slot, _)| dock::task(self.screen, *slot, count).contains(x, y))
             .map(|(_, &program)| program)
+    }
+}
+
+/// How far a window's shadow reaches beyond its right and bottom edges.
+pub const SHADOW: u32 = 6;
+
+/// A window's frame plus the shadow it casts.
+pub fn shadowed(frame: Rect) -> Rect {
+    Rect::new(frame.x, frame.y, frame.w + SHADOW, frame.h + SHADOW)
+}
+
+/// A soft drop shadow down and to the right of `frame`, stippled so it
+/// darkens whatever is underneath without reading the framebuffer back:
+/// dense next to the window, sparse at the edge. The focused window casts
+/// a slightly deeper one.
+fn shadow(painter: &mut Painter<'_>, frame: Rect, focused: bool) {
+    let tone = if focused { crate::graphics::Color(6, 6, 10) } else { crate::graphics::Color(18, 18, 24) };
+    let dense = |d: u32, x: u32, y: u32| match d {
+        0 | 1 => (x + y) % 2 == 0,
+        2 | 3 => x % 2 == 0 && y % 2 == 0,
+        _ => (x + 2 * y) % 4 == 0 && y % 2 == 0,
+    };
+    for d in 0..SHADOW {
+        let x = frame.right() + d;
+        for y in frame.y + SHADOW..frame.bottom() + d {
+            if dense(d, x, y) {
+                painter.plot(x, y, tone);
+            }
+        }
+        let y = frame.bottom() + d;
+        for x in frame.x + SHADOW..frame.right() + d + 1 {
+            if dense(d, x, y) {
+                painter.plot(x, y, tone);
+            }
+        }
     }
 }
 
@@ -758,6 +1352,7 @@ mod tests {
                 left,
                 ..Buttons::default()
             },
+            wheel: 0,
         }
     }
 
@@ -780,22 +1375,31 @@ mod tests {
         let mut desk = Server::new(SCREEN, true);
         let opened = desk.open(Program::Terminal, &services);
         assert_eq!(opened.notice, Some(Notice::Opened(Program::Terminal)));
-        desk.open(Program::Monitor, &services);
-        assert_eq!(desk.focused(), Some(Program::Monitor));
+        desk.open(Program::Media, &services);
+        assert_eq!(desk.focused(), Some(Program::Media));
         let again = desk.open(Program::Terminal, &services);
         assert_eq!(again.notice, Some(Notice::Focused(Program::Terminal)));
         // Raising the window that already has focus reports nothing.
         assert_eq!(desk.open(Program::Terminal, &services).notice, None);
         assert_eq!(desk.windows().len(), 2);
         let next = desk.key(Key::NextWindow, &services);
-        assert_eq!(next.notice, Some(Notice::Focused(Program::Monitor)));
+        assert_eq!(next.notice, Some(Notice::Focused(Program::Media)));
         let closed = desk.key(Key::CloseWindow, &services);
-        assert_eq!(closed.notice, Some(Notice::Closed(Program::Monitor)));
+        assert_eq!(closed.notice, Some(Notice::Closed(Program::Media)));
         assert_eq!(desk.focused(), Some(Program::Terminal));
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        assert_eq!(desk.windows().len(), Program::ALL.len());
+        // Clock, Calculator, Image Viewer, Text Editor, Files, System
+        // Monitor and About are ring-3 programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 7);
+        assert!(desk.index(Program::Clock).is_none());
+        assert!(desk.index(Program::Calculator).is_none());
+        assert!(desk.index(Program::Viewer).is_none());
+        assert!(desk.index(Program::Editor).is_none());
+        assert!(desk.index(Program::Files).is_none());
+        assert!(desk.index(Program::Monitor).is_none());
+        assert!(desk.index(Program::About).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }
@@ -826,32 +1430,87 @@ mod tests {
         desk.open(Program::Terminal, &services);
         assert_eq!(desk.key(Key::Menu, &services).notice, Some(Notice::Menu(true)));
         assert_eq!(desk.key(Key::Down, &services).notice, None);
+        // System Monitor is /bin/monitor: Enter starts it, no kernel window.
         let launched = desk.key(Key::Enter, &services);
-        assert_eq!(launched.notice, Some(Notice::Opened(Program::Monitor)));
+        assert_eq!(launched.notice, Some(Notice::Menu(false)));
         assert_eq!(desk.menu(), None);
+        assert_eq!(desk.windows().len(), 1);
 
         let launcher = dock::launcher(SCREEN);
         point(&mut desk, &services, launcher.x + 16, launcher.y + 10);
         assert_eq!(click(&mut desk, &services).notice, Some(Notice::Menu(true)));
         let about = dock::menu_item(SCREEN, 5);
         point(&mut desk, &services, about.x + 28, about.y + 14);
-        assert_eq!(
-            click(&mut desk, &services).notice,
-            Some(Notice::Opened(Program::About))
-        );
-        assert_eq!(desk.focused(), Some(Program::About));
+        // About is /bin/about: the click starts it and closes the menu.
+        click(&mut desk, &services);
+        assert_eq!(desk.menu(), None);
+        assert_eq!(desk.windows().len(), 1);
         // The same pointer path the QEMU check takes.
         assert_eq!((launcher.x + 16, launcher.y + 10), (20, 14));
         assert_eq!((about.x + 28, about.y + 14), (60, 170));
-        let frame = desk.windows().last().unwrap().frame;
-        assert_eq!((frame.x, frame.y), (302, 256));
+        // A program window of About's old frame size lands where About did.
+        let area = desk.work_area();
+        assert_eq!(Program::User.place(area, 420, 290), (302, 256));
+    }
+
+    #[test]
+    fn right_clicking_the_desktop_offers_programs() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        let right = |down: bool| Motion {
+            dx: 0,
+            dy: 0,
+            buttons: Buttons {
+                right: down,
+                ..Buttons::default()
+            },
+            wheel: 0,
+        };
+        point(&mut desk, &services, 600, 400);
+        desk.motion(right(true), &services);
+        desk.motion(right(false), &services);
+        let frame = dock::context_frame(SCREEN, 600, 400);
+        let about = dock::context_item(frame, 5);
+        point(&mut desk, &services, about.x + 30, about.y + 10);
+        click(&mut desk, &services);
+        assert_eq!(desk.windows().len(), 0, "About is /bin/about");
+        // A click away closes it without opening anything.
+        point(&mut desk, &services, 600, 400);
+        desk.motion(right(true), &services);
+        desk.motion(right(false), &services);
+        point(&mut desk, &services, 5, SCREEN.h - 5);
+        assert_eq!(click(&mut desk, &services).notice, None);
+        assert_eq!(desk.windows().len(), 0);
+    }
+
+    #[test]
+    fn the_corner_grip_resizes_within_limits() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        desk.open(Program::Media, &services);
+        let frame = desk.windows()[0].frame;
+        point(&mut desk, &services, frame.right() - 5, frame.bottom() - 5);
+        desk.motion(moved(0, 0, true), &services);
+        desk.motion(moved(-60, 40, true), &services);
+        desk.motion(moved(0, 0, false), &services);
+        let grown = desk.windows()[0].frame;
+        assert_eq!((grown.x, grown.y), (frame.x, frame.y));
+        assert_eq!(grown.w, frame.w, "never narrower than the preferred size");
+        assert_eq!(grown.h, (frame.h + 40).min(desk.work_area().bottom() - frame.y));
+        point(&mut desk, &services, grown.right() - 5, grown.bottom() - 5);
+        desk.motion(moved(0, 0, true), &services);
+        desk.motion(moved(5000, 5000, true), &services);
+        desk.motion(moved(0, 0, false), &services);
+        let big = desk.windows()[0].frame;
+        assert_eq!(big.right(), desk.work_area().right());
+        assert_eq!(big.bottom(), desk.work_area().bottom());
     }
 
     #[test]
     fn title_buttons_zoom_minimise_and_close() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::About, &services);
+        desk.open(Program::Media, &services);
         let frame = desk.windows()[0].frame;
         point(&mut desk, &services, frame.x + 100, frame.y + 10);
         desk.motion(moved(0, 0, true), &services);
@@ -863,26 +1522,26 @@ mod tests {
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 15, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
         let zoomed = desk.windows()[0].frame;
         assert_eq!(zoomed, desk.work_area());
         point(&mut desk, &services, zoomed.right() - 15, zoomed.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 34, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
         assert_eq!(desk.focused(), None);
         let task = dock::task(SCREEN, 0, 1);
         point(&mut desk, &services, task.x + 10, task.y + 10);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::About)));
-        assert_eq!(desk.focused(), Some(Program::About));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::Media)));
+        assert_eq!(desk.focused(), Some(Program::Media));
         // A second click on the focused task button hides it again.
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::About)));
-        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
+        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::Media)));
 
         point(&mut desk, &services, dragged.x + 12, dragged.y + 12);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::About)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::Media)));
         assert!(desk.windows().is_empty());
     }
 
@@ -894,10 +1553,9 @@ mod tests {
         point(&mut desk, &services, icon.x + 16, icon.y + 16);
         assert_eq!(click(&mut desk, &services).notice, None);
         assert_eq!(desk.selected_icon(), Some(2));
-        assert_eq!(
-            click(&mut desk, &services).notice,
-            Some(Notice::Opened(Program::Calculator))
-        );
+        // Calculator is /bin/calc: the click starts it, no kernel window.
+        assert_eq!(click(&mut desk, &services).notice, None);
+        assert!(desk.index(Program::Calculator).is_none());
         point(&mut desk, &services, 600, 700);
         click(&mut desk, &services);
         assert_eq!(desk.selected_icon(), None);
@@ -907,21 +1565,15 @@ mod tests {
     fn calculator_and_appearance_work_through_the_server() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::Calculator, &services);
-        for key in [Key::Char(b'6'), Key::Char(b'*'), Key::Char(b'7'), Key::Enter] {
-            desk.key(key, &services);
-        }
-        assert_eq!(desk.apps.calculator().result(), Some(Ok(42)));
-
         desk.open(Program::Appearance, &services);
         let frame = desk.windows().last().unwrap().frame;
-        let content = CLASSIC.content(frame);
-        let amber = accessories::scheme_row(content, 1);
+        let content = MERIDIAN.content(frame);
+        let amber = accessories::scheme_row(accessories::appearance_body(content), 1);
         point(&mut desk, &services, amber.x + 4, amber.y + 4);
         let effects = click(&mut desk, &services);
         assert_eq!(effects.terminal, Some(Change::Full));
         assert_eq!(desk.terminal().theme, SCHEMES[1]);
-        let teal = accessories::wallpaper_row(content, 2);
+        let teal = accessories::wallpaper_row(accessories::appearance_body(content), 2);
         point(&mut desk, &services, teal.x + 4, teal.y + 4);
         click(&mut desk, &services);
         assert_eq!(desk.apps.wallpaper, Wallpaper::Teal);
@@ -935,11 +1587,7 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        desk.tick(Some(Time {
-            hour: 10,
-            minute: 9,
-            second: 30,
-        }));
+        desk.tick(Some(crate::time::days_from_civil(2026, 12, 1) * 86_400 + 7 * 3600 + 9 * 60 + 30));
         desk.key(Key::Menu, &services);
         for clip in [
             Rect::new(100, 20, 300, 200),
@@ -959,20 +1607,64 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_shows_a_tooltip_and_opens_a_calendar() {
+        let services = Services::default();
+        let mut desk = Server::new(SCREEN, true);
+        let unix = crate::time::days_from_civil(2026, 12, 1) * 86_400 + 9 * 3600;
+        desk.tick(Some(unix));
+        let tray = dock::clock(SCREEN);
+        let (cx, cy) = (tray.x + tray.w / 2, tray.y + tray.h / 2);
+        desk.update_dock_hover(cx, cy);
+        assert!(desk.clock_hover, "resting on the clock shows its tooltip");
+        {
+            let mut tip_buf = [0u8; 64];
+            let n = dock::clock_tip_text(&desk.clock.unwrap(), &mut tip_buf);
+            let tip = dock::clock_tooltip(SCREEN, &tip_buf[..n]);
+            let mut surface = Recorder::default();
+            // Repainting only the tooltip's area (as the damage list does)
+            // must still draw it, though the bar is outside that area.
+            desk.paint(&mut surface, tip);
+            let inside = surface.touched.iter().filter(|r| r.intersect(tip) == **r && !r.is_empty()).count();
+            assert!(inside > 0, "the tooltip is drawn on its own");
+        }
+        let mut buf = [0u8; 64];
+        let n = dock::clock_tip_text(&desk.clock.unwrap(), &mut buf);
+        assert_eq!(&buf[..n], b"Tuesday, 1 December 2026  UTC+3");
+        // A click opens December 2026; the arrows and keys change month.
+        let mut fx = Effects::default();
+        desk.press(cx, cy, &services, &mut fx);
+        assert_eq!(desk.calendar, Some((2026, 12)));
+        assert!(!desk.clock_hover, "the tooltip gives way to the calendar");
+        let frame = dock::calendar_frame(SCREEN);
+        let next = dock::calendar_next(frame);
+        desk.press(next.x + 4, next.y + 4, &services, &mut fx);
+        assert_eq!(desk.calendar, Some((2027, 1)));
+        desk.key(Key::Left, &services);
+        desk.key(Key::Left, &services);
+        assert_eq!(desk.calendar, Some((2026, 11)));
+        // A click inside keeps it; Escape or a click outside closes it.
+        desk.press(frame.x + 20, frame.bottom() - 6, &services, &mut fx);
+        assert!(desk.calendar.is_some());
+        desk.key(Key::Escape, &services);
+        assert_eq!(desk.calendar, None);
+        desk.press(cx, cy, &services, &mut fx);
+        desk.press(10, SCREEN.h - 10, &services, &mut fx);
+        assert_eq!(desk.calendar, None);
+    }
+
+    #[test]
     fn a_skipped_clock_reading_keeps_the_last_time() {
         let mut desk = Server::new(SCREEN, true);
         desk.tick(None);
         assert!(!desk.has_damage());
         assert_eq!(desk.clock, None);
-        let time = Time {
-            hour: 9,
-            minute: 41,
-            second: 0,
-        };
-        desk.tick(Some(time));
+        // 2026-12-01 08:58 UTC is 11:58 in the default zone (UTC+3).
+        let unix = crate::time::days_from_civil(2026, 12, 1) * 86_400 + 8 * 3600 + 58 * 60;
+        desk.tick(Some(unix));
         assert!(desk.has_damage());
         desk.tick(None);
-        assert_eq!(desk.clock, Some(time));
+        let shown = desk.clock.unwrap();
+        assert_eq!((shown.hour, shown.minute, shown.offset), (11, 58, 180));
     }
 
     #[test]
@@ -991,5 +1683,23 @@ mod tests {
             .iter()
             .fold(Rect::new(0, 0, 0, 0), |all, r| all.union(*r));
         assert_eq!(cover, Rect::new(0, 0, 330, 110));
+    }
+
+    #[test]
+    fn resting_on_a_dock_task_shows_its_full_title() {
+        let screen = Rect::new(0, 0, 1024, 768);
+        let services = Services::default();
+        let mut desk = Server::new(screen, true);
+        desk.open(Program::Media, &services);
+        desk.open(Program::Terminal, &services);
+        let tile = dock::task(screen, 1, 2);
+        let (cx, cy) = desk.cursor;
+        desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default(), wheel: 0 }, &services);
+        assert_eq!(desk.dock_hover, Some(1));
+        let tip = dock::tooltip(screen, 1, 2, Program::Media.title().as_bytes());
+        assert!(tip.y >= dock::bar(screen).bottom(), "below a top Dock");
+        assert!(desk.damage.rects().iter().any(|r| r.intersect(tip) == tip), "the tooltip area is repainted");
+        desk.motion(Motion { dx: 0, dy: 300, buttons: Default::default(), wheel: 0 }, &services);
+        assert_eq!(desk.dock_hover, None);
     }
 }

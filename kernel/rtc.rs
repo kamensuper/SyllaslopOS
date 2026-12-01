@@ -35,6 +35,33 @@ pub fn now() -> Option<Time> {
     }
 }
 
+/// The date and time as UNIX seconds (UTC, as a VM's CMOS clock keeps it).
+/// Needed to check certificate validity.
+pub fn unix_now() -> Option<i64> {
+    let time = now()?;
+    // SAFETY: as in `now`: reads of the RTC date registers.
+    let (day, month, year, century, status_b) = unsafe {
+        let read = |register: u8| {
+            outb(INDEX, register);
+            inb(DATA)
+        };
+        (read(0x07), read(0x08), read(0x09), read(0x32), read(0x0b))
+    };
+    let binary = status_b & 0x04 != 0;
+    let (d, m, y) = (field(day, binary)?, field(month, binary)?, field(year, binary)? as i64);
+    let c = field(century, binary).filter(|c| (19..=21).contains(c)).unwrap_or(20) as i64;
+    if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
+        return None;
+    }
+    let (y, m, d) = (c * 100 + y, m as i64, d as i64);
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    Some(days * 86400 + time.hour as i64 * 3600 + time.minute as i64 * 60 + time.second as i64)
+}
+
 /// One register under the binary (or else BCD) encoding.
 fn field(raw: u8, binary: bool) -> Option<u8> {
     if binary {

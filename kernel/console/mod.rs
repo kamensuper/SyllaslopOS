@@ -1,7 +1,9 @@
 mod commands;
+pub use commands::sync_result;
 mod numbers;
 mod screen;
 mod state;
+pub mod unix;
 
 use crate::bootinfo::BootInfo;
 use crate::graphics::Framebuffer;
@@ -15,7 +17,7 @@ use screen::Screen;
 // Calculator.
 pub(crate) use commands::{run as execute, Services, VERSION};
 pub(crate) use numbers::evaluate;
-pub(crate) use state::{Change, Console, Line, Theme, Tone, View};
+pub(crate) use state::{Change, Console, Line, Tap, Theme, Tone, View, SCROLLBACK};
 
 pub fn run(
     mut serial: Com1,

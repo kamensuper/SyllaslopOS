@@ -8,7 +8,7 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline)
+KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/user/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
@@ -22,17 +22,35 @@ ANNOTATE = $(PYTHON) tools/ci-annotate.py
 
 ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
+DISK := $(BUILD)/disk.img
 IMAGE_DATE := 2025010100000000
 QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
-	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic none \
+	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic user,model=e1000 \
+	-drive file="$(DISK)",format=raw,if=ide,index=0 -device AC97,audiodev=snd -audiodev none,id=snd \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(BUILD):
 	mkdir -p $@
+
+# Rebake the desktop icons after changing assets/icons (output is committed).
+icons:
+	$(PYTHON) tools/bake-icons.py
+
+# Rebake the photographic wallpapers after changing assets/wallpapers (needs Pillow; output is committed).
+wallpapers:
+	$(PYTHON) tools/bake-wallpapers.py
+
+# Rebake the interface font from assets/fonts (needs Pillow; output is committed).
+font:
+	$(PYTHON) tools/bake-font.py
+
+# Rebake the trusted roots from assets/roots/cacert.pem (needs Python cryptography; output is committed).
+roots:
+	$(PYTHON) tools/bake-roots.py
 
 # Never fails the build: offline, the desktop explains that DOOM has no data.
 wad:
@@ -51,7 +69,46 @@ $(KERNEL): $(BUILD)/boot.o $(BUILD)/libkernel.a arch/x86_64/linker.ld Makefile
 		--build-id=none --strip-debug --fatal-warnings -z max-page-size=0x1000 -o $@ $(filter %.o %.a,$^)
 	$(GRUB_FILE) --is-x86-multiboot2 $@
 
-$(ISO): $(KERNEL) boot/grub/grub.cfg Makefile | wad
+# The FAT32 data disk. Rebuilt only when missing, so files saved inside
+# SyllaslopOS survive rebuilds of the kernel; `make disk` starts over.
+$(BUILD)/mkdisk: tools/mkdisk.rs kernel/storage/fat.rs kernel/storage/sample.rs
+	mkdir -p "$(BUILD)"
+	rustc --edition=2021 -O -o "$@" tools/mkdisk.rs
+
+$(DISK): | $(BUILD)/mkdisk
+	"$(BUILD)/mkdisk" "$(DISK)"
+
+# Programs for ring 3 (user/bin/*.rs, see user/syl.rs), built for the bare
+# x86-64 target and linked into the user window by user/link.ld.
+USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.rs))
+
+# Built for x86_64-unknown-linux-gnu, not -none: its precompiled core uses
+# SSE, which ring 3 has (the kernel saves each program's registers).
+# no_std; syl.rs supplies mem* and the linker is the toolchain's rust-lld.
+USER_TARGET := x86_64-unknown-linux-gnu
+USER_LLD := $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(shell $(RUSTC) -vV | sed -n 's/^host: //p')/bin/rust-lld
+
+$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
+	mkdir -p "$(BUILD)/bin"
+	$(RUSTC) --edition=2021 --crate-name $* --target $(USER_TARGET) -C opt-level=2 \
+		-C panic=abort -C relocation-model=static -C strip=symbols \
+		-C linker=$(USER_LLD) -C linker-flavor=ld.lld -C link-arg=-static \
+		-C link-arg=-Tuser/link.ld -C link-arg=--gc-sections -o $@ $<
+
+.PHONY: programs
+programs: $(USER_PROGRAMS)
+
+# Put the programs in /bin on the disk (also on a disk kept from before).
+$(BUILD)/bin.stamp: $(USER_PROGRAMS) $(BUILD)/mkdisk | $(DISK)
+	"$(BUILD)/mkdisk" --install "$(DISK)" "$(BUILD)/bin"
+	touch "$@"
+
+.PHONY: disk
+disk:
+	rm -f "$(DISK)"
+	$(MAKE) "$(DISK)"
+
+$(ISO): $(KERNEL) $(DISK) $(BUILD)/bin.stamp boot/grub/grub.cfg Makefile | wad
 	@set -eu; stage=$$(mktemp -d "$(BUILD)/iso.XXXXXX"); \
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \
@@ -108,10 +165,13 @@ test-faults: $(ISO)
 
 # The desktop image boots the `desktop` GRUB entry. The check drives the real
 # PS/2 keyboard and mouse and COM1 and captures the scanout.
+# The second run gives the guest two CPUs, so programs also run on an AP.
 test-desktop:
 	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop all
 	$(ANNOTATE) --title desktop-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop" --iso "$(BUILD)/desktop/syllaslopos.iso" \
-		--desktop --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+	$(ANNOTATE) --title desktop-check-smp2 -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop-smp2" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
 
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio

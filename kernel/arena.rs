@@ -1,6 +1,9 @@
 //! A bump allocator over one stretch of otherwise unused RAM. The kernel
 //! has no heap; large, long-lived tables (the game's level data and
-//! texture cache) are carved from here once and never freed.
+//! texture cache, Wander's download buffer) are carved from here once and
+//! never freed. `ram()` is the kernel's one arena, set up at boot by
+//! `init_ram` over the largest free span above the kernel, its modules
+//! and the boot information.
 
 use core::mem::{align_of, size_of};
 
@@ -82,6 +85,50 @@ impl Arena {
             Some(core::slice::from_raw_parts_mut(pointer.cast::<T>(), len))
         }
     }
+}
+
+#[cfg(target_os = "none")]
+static mut RAM: Arena = Arena::empty();
+
+/// The kernel's arena over free RAM (empty until `init_ram`).
+#[cfg(target_os = "none")]
+pub fn ram() -> &'static mut Arena {
+    // SAFETY: the kernel runs on one core and never re-enters an
+    // allocation; every caller takes what it needs and returns.
+    unsafe { &mut *core::ptr::addr_of_mut!(RAM) }
+}
+
+/// # Safety
+/// As for `Arena::new`; call once, before anything allocates.
+#[cfg(target_os = "none")]
+pub unsafe fn init_ram(start: usize, end: usize) {
+    *ram() = unsafe { Arena::new(start, end) };
+}
+
+/// On the host the arena makes itself (see `ram`).
+///
+/// # Safety
+/// Always safe on the host; kept unsafe to match the kernel's signature.
+#[cfg(not(target_os = "none"))]
+pub unsafe fn init_ram(_start: usize, _end: usize) {}
+
+/// On the host each test thread gets its own 32 MiB arena, made on first use.
+#[cfg(not(target_os = "none"))]
+pub fn ram() -> &'static mut Arena {
+    std::thread_local! {
+        static RAM: core::cell::Cell<*mut Arena> = const { core::cell::Cell::new(core::ptr::null_mut()) };
+    }
+    RAM.with(|cell| {
+        if cell.get().is_null() {
+            let memory = std::vec::Vec::leak(std::vec![0u8; 32 << 20]);
+            let start = memory.as_mut_ptr() as usize;
+            // SAFETY: the leaked buffer belongs to this thread's arena alone.
+            let arena = unsafe { Arena::new(start, start + memory.len()) };
+            cell.set(std::boxed::Box::leak(std::boxed::Box::new(arena)));
+        }
+        // SAFETY: one arena per thread, leaked, handed out only on this thread.
+        unsafe { &mut *cell.get() }
+    })
 }
 
 #[cfg(test)]

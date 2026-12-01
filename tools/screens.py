@@ -89,7 +89,8 @@ def publish(name, ppm):
     the link as a check-run notice."""
     if os.environ.get("GITHUB_EVENT_NAME") != "pull_request" or not PUBLISH.exists():
         return
-    if name not in PUBLISH.read_text().split():
+    listed = [word for line in PUBLISH.read_text().splitlines() if not line.lstrip().startswith("#") for word in line.split()]
+    if name not in listed:
         return
     data = png(ppm)
     errors = []

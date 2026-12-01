@@ -1,6 +1,7 @@
 use core::arch::{asm, x86_64::__cpuid};
 
 use super::state::{Change, Console, Theme, Tone, View};
+use super::unix;
 use crate::bootinfo::{BootInfo, Memory, Video};
 
 pub const VERSION: &str = "0.3.0";
@@ -343,22 +344,376 @@ pub static REGISTRY: &[Command] = &[
         Need::Base,
         halt,
     ),
+    cmd(
+        "date",
+        "date",
+        "Show the local date, time and time zone",
+        Args::None,
+        Need::Base,
+        date,
+    ),
+    cmd(
+        "tz",
+        "tz [utc | +3 | -3:30]",
+        "Show or set the time zone (a fixed offset from UTC)",
+        Args::Text,
+        Need::Base,
+        tz,
+    ),
+    cmd(
+        "cal",
+        "cal [month [year]]",
+        "Show a month calendar (weeks start on Monday)",
+        Args::Text,
+        Need::Base,
+        cal,
+    ),
+    cmd(
+        "timesync",
+        "timesync",
+        "Set the clock from internet time (pool.ntp.org)",
+        Args::None,
+        Need::Base,
+        sync,
+    ),
+    cmd(
+        "pwd",
+        "pwd",
+        "Print the working folder",
+        Args::Text,
+        Need::Base,
+        unix::pwd,
+    ),
+    cmd(
+        "cd",
+        "cd [folder]",
+        "Change the working folder (no folder: the top)",
+        Args::Text,
+        Need::Base,
+        unix::cd,
+    ),
+    cmd(
+        "ls",
+        "ls [-l] [path ...]",
+        "List a folder; -l shows sizes",
+        Args::Text,
+        Need::Base,
+        unix::ls,
+    ),
+    cmd(
+        "cat",
+        "cat [-n] [file ...]",
+        "Print files; -n numbers the lines",
+        Args::Text,
+        Need::Base,
+        unix::cat,
+    ),
+    cmd(
+        "head",
+        "head [-n lines] [file ...]",
+        "Print the first lines of files (10)",
+        Args::Text,
+        Need::Base,
+        unix::head,
+    ),
+    cmd(
+        "tail",
+        "tail [-n lines] [file]",
+        "Print the last lines of a file (10)",
+        Args::Text,
+        Need::Base,
+        unix::tail,
+    ),
+    cmd(
+        "wc",
+        "wc [-l] [-w] [-c] [file ...]",
+        "Count lines, words and bytes",
+        Args::Text,
+        Need::Base,
+        unix::wc,
+    ),
+    cmd(
+        "grep",
+        "grep [-i] [-v] [-n] [-c] text [file ...]",
+        "Print lines containing text",
+        Args::Text,
+        Need::Base,
+        unix::grep,
+    ),
+    cmd(
+        "cp",
+        "cp file destination",
+        "Copy a file (into a folder, or to a new name)",
+        Args::Text,
+        Need::Base,
+        unix::cp,
+    ),
+    cmd(
+        "mv",
+        "mv file destination",
+        "Move or rename a file",
+        Args::Text,
+        Need::Base,
+        unix::mv,
+    ),
+    cmd(
+        "rm",
+        "rm file ...",
+        "Delete files",
+        Args::Text,
+        Need::Base,
+        unix::rm,
+    ),
+    cmd(
+        "rmdir",
+        "rmdir folder ...",
+        "Delete empty folders",
+        Args::Text,
+        Need::Base,
+        unix::rmdir,
+    ),
+    cmd(
+        "mkdir",
+        "mkdir [-p] folder ...",
+        "Make folders; -p makes the missing parents too",
+        Args::Text,
+        Need::Base,
+        unix::mkdir,
+    ),
+    cmd(
+        "touch",
+        "touch file ...",
+        "Create empty files that do not exist yet",
+        Args::Text,
+        Need::Base,
+        unix::touch,
+    ),
+    cmd(
+        "cmp",
+        "cmp file1 file2",
+        "Compare two files byte by byte",
+        Args::Text,
+        Need::Base,
+        unix::cmp,
+    ),
+    cmd(
+        "stat",
+        "stat path",
+        "Show a file's type, size and first cluster",
+        Args::Text,
+        Need::Base,
+        unix::stat,
+    ),
+    cmd(
+        "df",
+        "df",
+        "Show disk size and free space",
+        Args::Text,
+        Need::Base,
+        unix::df,
+    ),
+    cmd(
+        "find",
+        "find [folder] [-name pattern]",
+        "List files below a folder; * and ? wildcards",
+        Args::Text,
+        Need::Base,
+        unix::find,
+    ),
+    cmd(
+        "hexdump",
+        "hexdump [-n bytes] file",
+        "Show a file's bytes in hex (first 256)",
+        Args::Text,
+        Need::Base,
+        unix::hexdump,
+    ),
+    cmd(
+        "uname",
+        "uname [-a | -s | -n | -r | -m]",
+        "Print the system name and version",
+        Args::Text,
+        Need::Base,
+        unix::uname,
+    ),
+    cmd(
+        "whoami",
+        "whoami",
+        "Print the user name",
+        Args::Text,
+        Need::Base,
+        unix::whoami,
+    ),
+    cmd(
+        "hostname",
+        "hostname",
+        "Print the machine name",
+        Args::Text,
+        Need::Base,
+        unix::hostname,
+    ),
+    cmd(
+        "sort",
+        "sort [-r] [-n] [-u] [file]",
+        "Sort lines; -r reverse, -n by number, -u drop repeats",
+        Args::Text,
+        Need::Base,
+        unix::sort,
+    ),
+    cmd(
+        "uniq",
+        "uniq [-c] [file]",
+        "Drop repeated neighbouring lines; -c counts them",
+        Args::Text,
+        Need::Base,
+        unix::uniq,
+    ),
+    cmd(
+        "tr",
+        "tr [-d] set1 [set2]",
+        "Swap or delete characters in piped text (a-z ranges)",
+        Args::Text,
+        Need::Base,
+        unix::tr,
+    ),
+    cmd(
+        "cut",
+        "cut -d char -f list [file]",
+        "Pick fields (or -c characters) from each line",
+        Args::Text,
+        Need::Base,
+        unix::cut,
+    ),
+    cmd(
+        "sed",
+        "sed [-n] script [file]",
+        "Edit lines: s/old/new/[g], Np, Nd, /text/p, /text/d",
+        Args::Text,
+        Need::Base,
+        unix::sed,
+    ),
+    cmd(
+        "rev",
+        "rev [file]",
+        "Reverse each line",
+        Args::Text,
+        Need::Base,
+        unix::rev,
+    ),
+    cmd(
+        "tee",
+        "tee [-a] file",
+        "Save piped text to a file and pass it on",
+        Args::Text,
+        Need::Base,
+        unix::tee,
+    ),
+    cmd(
+        "seq",
+        "seq [first [step]] last",
+        "Count from first to last",
+        Args::Text,
+        Need::Base,
+        unix::seq,
+    ),
+    cmd(
+        "yes",
+        "yes [text]",
+        "Repeat a line (1000 times here)",
+        Args::Text,
+        Need::Base,
+        unix::yes,
+    ),
+    cmd(
+        "basename",
+        "basename path [suffix]",
+        "Print the last part of a path",
+        Args::Text,
+        Need::Base,
+        unix::basename,
+    ),
+    cmd(
+        "dirname",
+        "dirname path",
+        "Print the folder part of a path",
+        Args::Text,
+        Need::Base,
+        unix::dirname,
+    ),
+    cmd(
+        "true",
+        "true",
+        "Do nothing, successfully (for && and ||)",
+        Args::Text,
+        Need::Base,
+        unix::r#true,
+    ),
+    cmd(
+        "false",
+        "false",
+        "Do nothing, and fail (for && and ||)",
+        Args::Text,
+        Need::Base,
+        unix::r#false,
+    ),
+    cmd(
+        "sleep",
+        "sleep seconds",
+        "Wait up to 10 seconds",
+        Args::Text,
+        Need::Base,
+        unix::sleep,
+    ),
+    cmd(
+        "run",
+        "run program [arguments ...]",
+        "Run a program from the disk in ring 3 (or just type its name)",
+        Args::Text,
+        Need::Base,
+        unix::run,
+    ),
+    cmd(
+        "ps",
+        "ps",
+        "List running programs",
+        Args::Text,
+        Need::Base,
+        unix::ps,
+    ),
+    cmd(
+        "kill",
+        "kill pid",
+        "Stop a running program",
+        Args::Text,
+        Need::Base,
+        unix::kill,
+    ),
 ];
 
+/// Whether `name` is a built-in command (these come before /bin).
+pub(super) fn is_builtin(name: &str) -> bool {
+    REGISTRY.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+/// Run a command line: one command, or a shell line with pipes,
+/// redirection and `;` / `&&` / `||` (see `unix::shell`).
 pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {
+    if unix::is_shell(text) {
+        return unix::shell(console, services, text);
+    }
+    console.failed = false;
+    run_single(console, services, text)
+}
+
+pub(super) fn run_single(console: &mut Console, services: &Services, text: &str) -> Change {
     let end = text.find(' ').unwrap_or(text.len());
     let (name, rest) = text.split_at(end);
     let argument = rest.trim_ascii();
     let Some(command) = REGISTRY.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else {
-        let detail = match name {
-            "ls" | "cd" | "cat" | "pwd" | "mkdir" => {
-                "Filesystem commands need a mounted filesystem."
-            }
-            "ps" | "kill" | "tasks" => "Process commands need a scheduler and userspace.",
-            _ => "Use help to see available commands.",
-        };
-        console.log(Tone::Error, format_args!("Unknown command: {name}"));
-        console.log(Tone::Muted, format_args!("{detail}"));
+        if unix::is_program(&console.cwd, name) {
+            return unix::run(console, services, text);
+        }
+        console.log(Tone::Error, format_args!("slc: {name}: command not found"));
         return Change::Report;
     };
     let valid = match command.args {
@@ -384,6 +739,7 @@ pub fn run(console: &mut Console, services: &Services, text: &str) -> Change {
         console.log(Tone::Error, format_args!("{reason}"));
         return Change::Report;
     }
+    console.current = command.name;
     (command.handler)(console, services, argument)
 }
 
@@ -511,6 +867,11 @@ fn cpu(console: &mut Console, services: &Services, _: &str) -> Change {
         ),
     );
     console.detail(Tone::Text, format_args!("Mode        x86-64 long mode"));
+    console.detail(
+        Tone::Text,
+        format_args!("CPUs        {} running of {} listed (programs run on CPUs 1+, CPU 0 serves their calls)", crate::smp::online(), crate::smp::listed()),
+    );
+
     console.detail(
         Tone::Text,
         format_args!(
@@ -754,6 +1115,157 @@ fn keys(console: &mut Console, _: &Services, _: &str) -> Change {
     Change::Report
 }
 
+/// "+3", "-3:30", "5:45", "utc", "0" -> minutes east of UTC, on a
+/// 15-minute step inside UTC-12..UTC+14.
+pub fn parse_offset(text: &str) -> Option<i32> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("utc") || text.eq_ignore_ascii_case("gmt") {
+        return Some(0);
+    }
+    let text = text.strip_prefix("UTC").or_else(|| text.strip_prefix("utc")).unwrap_or(text);
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'-' => (-1, &text[1..]),
+        b'+' => (1, &text[1..]),
+        _ => (1, text),
+    };
+    let (hours, minutes) = match rest.split_once(':') {
+        Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
+        None => (rest.parse::<i32>().ok()?, 0),
+    };
+    if !(0..=14).contains(&hours) || ![0, 15, 30, 45].contains(&minutes) {
+        return None;
+    }
+    let offset = sign * (hours * 60 + minutes);
+    (crate::time::MIN_OFFSET..=crate::time::MAX_OFFSET).contains(&offset).then_some(offset)
+}
+
+/// The lines of a month calendar: a title, the weekday header, then the
+/// weeks (Monday first). `today` (a day of this month) is marked with '*'.
+pub fn cal_lines(year: i32, month: u8, today: Option<u8>, mut emit: impl FnMut(&str)) {
+    let mut buf = [0u8; 32];
+    let mut title = crate::time::Out::new(&mut buf);
+    let _ = core::fmt::Write::write_fmt(&mut title, format_args!("{} {}", crate::time::MONTHS_LONG[(month as usize + 11) % 12], year));
+    let title = core::str::from_utf8(title.text()).unwrap_or("");
+    let mut head = [b' '; 32];
+    let pad = (20usize.saturating_sub(title.len())) / 2;
+    head[pad..pad + title.len()].copy_from_slice(title.as_bytes());
+    emit(core::str::from_utf8(&head[..pad + title.len()]).unwrap_or(""));
+    emit("Mo Tu We Th Fr Sa Su");
+    let first = crate::time::weekday(crate::time::days_from_civil(year, month, 1)) as usize;
+    let mut line = [b' '; 21];
+    let mut col = first;
+    for day in 1..=crate::time::month_len(year, month) {
+        let at = col * 3;
+        if day >= 10 {
+            line[at] = b'0' + day / 10;
+        }
+        line[at + 1] = b'0' + day % 10;
+        line[at + 2] = if today == Some(day) { b'*' } else { b' ' };
+        col += 1;
+        if col == 7 || day == crate::time::month_len(year, month) {
+            let end = line.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+            emit(core::str::from_utf8(&line[..end]).unwrap_or(""));
+            line = [b' '; 21];
+            col = 0;
+        }
+    }
+}
+
+fn text_of<'a>(out: &'a crate::time::Out<'_>) -> &'a str {
+    core::str::from_utf8(out.text()).unwrap_or("?")
+}
+
+fn date(console: &mut Console, _: &Services, _: &str) -> Change {
+    let p = crate::desktop::prefs::get();
+    let Some(t) = crate::time::local(p.offset()) else {
+        console.log(Tone::Error, format_args!("The clock cannot be read yet."));
+        return Change::Report;
+    };
+    let mut buf = [0u8; 96];
+    let mut out = crate::time::Out::new(&mut buf);
+    let _ = crate::time::write_long_date(&mut out, &t);
+    let _ = core::fmt::Write::write_str(&mut out, ", ");
+    let _ = crate::time::write_time(&mut out, &t, p.hour12, true);
+    let _ = core::fmt::Write::write_str(&mut out, "  ");
+    let _ = crate::time::write_zone(&mut out, t.offset);
+    console.log(Tone::Text, format_args!("{}", text_of(&out)));
+    match (crate::time::since_sync(), crate::time::sync_error()) {
+        (Some(ms), _) => console.log(Tone::Muted, format_args!("Synced {} min ago from pool.ntp.org.", ms / 60_000)),
+        (None, Some(problem)) => console.log(Tone::Muted, format_args!("Not synced: {problem}")),
+        (None, None) => console.log(Tone::Muted, format_args!("Not synced: using the PC clock. Try timesync.")),
+    }
+    Change::Report
+}
+
+fn tz(console: &mut Console, _: &Services, args: &str) -> Change {
+    let mut p = crate::desktop::prefs::get();
+    if !args.is_empty() {
+        let Some(offset) = parse_offset(args) else {
+            console.log(Tone::Error, format_args!("Not a time zone: {args}"));
+            console.log(Tone::Muted, format_args!("Use utc, +3, -3:30 or +5:45 (UTC-12 to UTC+14, 15-minute steps)."));
+            return Change::Report;
+        };
+        p.set_offset(offset);
+        crate::desktop::prefs::save(p);
+    }
+    let mut buf = [0u8; 16];
+    let mut out = crate::time::Out::new(&mut buf);
+    let _ = crate::time::write_zone(&mut out, p.offset());
+    let verb = if args.is_empty() { "Time zone" } else { "Time zone set to" };
+    console.log(Tone::Text, format_args!("{verb} {} (a fixed offset; no summer time).", text_of(&out)));
+    Change::Report
+}
+
+fn cal(console: &mut Console, _: &Services, args: &str) -> Change {
+    let now = crate::time::local(crate::desktop::prefs::get().offset());
+    let mut words = args.split_ascii_whitespace();
+    let month = match words.next() {
+        Some(m) => m.parse::<u8>().ok().filter(|m| (1..=12).contains(m)),
+        None => now.map(|t| t.month),
+    };
+    let year = match words.next() {
+        Some(y) => y.parse::<i32>().ok().filter(|y| (1..=9999).contains(y)),
+        None => now.map(|t| t.year).or(Some(2026)),
+    };
+    let (Some(month), Some(year), None) = (month, year, words.next()) else {
+        console.log(Tone::Error, format_args!("Usage: cal [month [year]]"));
+        return Change::Report;
+    };
+    let today = now.filter(|t| (t.year, t.month) == (year, month)).map(|t| t.day);
+    cal_lines(year, month, today, |line| console.log(Tone::Text, format_args!("{line}")));
+    Change::Report
+}
+
+fn sync(console: &mut Console, _: &Services, _: &str) -> Change {
+    if crate::user::is_async() {
+        // The desktop: sync in the background; the result comes later.
+        crate::time::start_sync();
+        if crate::time::syncing() {
+            crate::time::wait_for_sync(console.owner);
+            console.log(Tone::Muted, format_args!("Syncing with pool.ntp.org in the background..."));
+        }
+        return Change::Report;
+    }
+    sync_result(console, crate::time::sync());
+    Change::Report
+}
+
+/// Print how a sync went.
+pub fn sync_result(console: &mut Console, result: Result<i64, &'static str>) {
+    match result {
+        Ok(unix) => {
+            let t = crate::time::at(unix, crate::desktop::prefs::get().offset());
+            let mut buf = [0u8; 64];
+            let mut out = crate::time::Out::new(&mut buf);
+            let _ = crate::time::write_long_date(&mut out, &t);
+            let _ = core::fmt::Write::write_str(&mut out, ", ");
+            let _ = crate::time::write_time(&mut out, &t, false, true);
+            console.log(Tone::Text, format_args!("Clock set from pool.ntp.org: {}", text_of(&out)));
+        }
+        Err(problem) => console.log(Tone::Error, format_args!("Could not sync: {problem}")),
+    }
+}
+
 fn uptime(console: &mut Console, _: &Services, _: &str) -> Change {
     console.log(
         Tone::Muted,
@@ -855,17 +1367,44 @@ mod tests {
         }
         let mut console = Console::new();
         let system = Services::default();
-        assert_eq!(run(&mut console, &system, "ls"), Change::Report);
-        assert!(console
-            .row(1)
-            .unwrap()
-            .text()
-            .contains("mounted filesystem"));
+        assert_eq!(run(&mut console, &system, "frobnicate"), Change::Report);
+        assert_eq!(console.row(0).unwrap().text(), "slc: frobnicate: command not found");
         run(&mut console, &system, "cpu extra");
-        assert_eq!(console.row(2).unwrap().text(), "Usage: cpu");
+        assert_eq!(console.row(1).unwrap().text(), "Usage: cpu");
         run(&mut console, &system, "memory");
-        assert!(console.row(3).unwrap().text().contains("unavailable"));
+        assert!(console.row(2).unwrap().text().contains("unavailable"));
         run(&mut console, &system, "echo two  spaces");
-        assert_eq!(console.row(4).unwrap().text(), "two  spaces");
+        assert_eq!(console.row(3).unwrap().text(), "two  spaces");
     }
+
+    #[test]
+    fn time_zone_offsets_parse() {
+        assert_eq!(parse_offset("utc"), Some(0));
+        assert_eq!(parse_offset("+3"), Some(180));
+        assert_eq!(parse_offset("3"), Some(180));
+        assert_eq!(parse_offset("-3:30"), Some(-210));
+        assert_eq!(parse_offset("UTC+5:45"), Some(345));
+        assert_eq!(parse_offset("+14"), Some(840));
+        assert_eq!(parse_offset("-12"), Some(-720));
+        assert_eq!(parse_offset("-13"), None);
+        assert_eq!(parse_offset("+3:20"), None, "only quarter hours");
+        assert_eq!(parse_offset("moscow"), None);
+        assert_eq!(parse_offset(""), None);
+    }
+
+    #[test]
+    fn cal_draws_a_month_from_monday() {
+        let mut lines = std::vec::Vec::new();
+        cal_lines(2026, 12, Some(1), |l| lines.push(std::string::String::from(l)));
+        assert_eq!(lines[0].trim(), "December 2026");
+        assert_eq!(lines[1], "Mo Tu We Th Fr Sa Su");
+        assert_eq!(lines[2], "    1* 2  3  4  5  6");
+        assert_eq!(lines[6], "28 29 30 31");
+        assert_eq!(lines.len(), 7);
+        let mut march = std::vec::Vec::new();
+        cal_lines(2026, 3, None, |l| march.push(std::string::String::from(l)));
+        assert_eq!(march[2], "                   1", "1 March 2026 is a Sunday");
+        assert_eq!(march.len(), 2 + 6, "six weeks");
+    }
+
 }

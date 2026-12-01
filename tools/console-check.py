@@ -81,7 +81,10 @@ class Guest:
 
     def ps2(self, text):
         for char in text:
-            key = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus"}.get(char, char)
+            key = {
+                " ": "spc", "\n": "ret", "\t": "tab", "-": "minus",
+                ".": "dot", "/": "slash", ":": "shift-semicolon",
+            }.get(char, char)
             self.key(key)
 
     def key(self, key, delay=0.045, hold=25):
@@ -257,7 +260,7 @@ def recovery(guest):
     for command, marker in [
         (b"sysinfo\r", b"SYSTEM OVERVIEW"),
         (b"\x1dhelp cpu\r", b"Read processor information"),
-        (b"\x1dfoo\r", b"Unknown command: foo"),
+        (b"\x1dfoo\r", b"slc: foo: command not found"),
         (b"echo recovery\r", b"\r\nrecovery\r\n"),
         (b"base 0xff\r", b"bin  0b11111111"),
         (b"\x12recovery\r", b"slc> echo recovery"),
@@ -299,6 +302,8 @@ def desktop(guest, resolution):
     guest.wait_for(b"\r\ntyped\r\n", start)
     assert home != guest.screen("terminal"), "the Terminal window did not redraw"
 
+    programs(guest)
+
     # Ctrl+Esc opens the launcher and the keyboard picks System Monitor.
     start = len(guest.serial_log)
     guest.key("ctrl-esc")
@@ -307,7 +312,8 @@ def desktop(guest, resolution):
     guest.key("down")
     start = len(guest.serial_log)
     guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open monitor", start)
+    # System Monitor is /bin/monitor: a program window opens.
+    guest.wait_for(b"SLC DESKTOP open program", start)
     guest.screen("monitor")
 
     # Alt+Tab brings the Terminal forward again.
@@ -325,34 +331,26 @@ def desktop(guest, resolution):
     guest.mouse(40, 156)
     start = len(guest.serial_log)
     guest.click()
-    guest.wait_for(b"SLC DESKTOP open about", start)
+    # About is /bin/about; its frame keeps the old 420 x 290 size.
+    guest.wait_for(b"SLC DESKTOP open program", start)
     about = guest.screen("about")
 
-    # Drag About by its title bar from (450, 270) to (570, 350), which
-    # moves its frame from (302, 256) to (422, 336).
-    guest.mouse(390, 100)
+    # About is the second program window (System Monitor holds the
+    # first), so it cascades 28 px from (302, 256) to (330, 284). Drag it
+    # by its title bar from (478, 298) to (598, 378), which moves its
+    # frame to (450, 364).
+    guest.mouse(418, 128)
     guest.button(True)
     guest.mouse(120, 80)
     guest.button(False)
     assert about != guest.screen("dragged"), "dragging did not move the window"
 
-    # The zoom button at the right end of the title bar fills the area
-    # below the Dock, and pressed again restores the frame.
-    guest.mouse(257, 0)
+    # About is a program window, and program windows do not resize, so
+    # there is no zoom step. Its close box is at (457, 371, 16, 16).
+    guest.mouse(-134, 0)
     start = len(guest.serial_log)
     guest.click()
-    guest.wait_for(b"SLC DESKTOP zoom about", start)
-    guest.screen("zoomed")
-    guest.mouse(182, -301)
-    start = len(guest.serial_log)
-    guest.click()
-    guest.wait_for(b"SLC DESKTOP zoom about", start)
-
-    # Its close box is at (429, 343, 16, 16).
-    guest.mouse(-573, 301)
-    start = len(guest.serial_log)
-    guest.click()
-    guest.wait_for(b"SLC DESKTOP close about", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
     guest.screen("closed")
 
     # Open the accessories from the launcher and use the Calculator.
@@ -364,7 +362,9 @@ def desktop(guest, resolution):
             guest.key("down")
         start = len(guest.serial_log)
         guest.key("ret")
-        guest.wait_for(b"SLC DESKTOP open " + name, start)
+        # Clock and Calculator are /bin/clock and /bin/calc: a program
+        # window opens for each.
+        guest.wait_for(b"SLC DESKTOP open " + (b"program" if name in (b"clock", b"calculator") else name), start)
         if name == b"calculator":
             guest.ps2("6")
             guest.key("shift-8")
@@ -381,10 +381,91 @@ def desktop(guest, resolution):
     guest.wait_for(b"SLC DESKTOP menu closed", start)
 
     doom(guest)
+    wander(guest)
 
     start = len(guest.serial_log)
     guest.serial(b"echo after\r")
     guest.wait_for(b"\r\nafter\r\n", start)
+
+
+def programs(guest):
+    """Ring-3 programs from the Terminal (over COM1): output, a crash the
+    system survives, a file written by a program and a pipe between two
+    programs running at once. Each command waits for the one before it
+    to end, or its line would go to that program's input."""
+    def run(command, needle, timeout=TIMEOUT):
+        start = len(guest.serial_log)
+        guest.serial(command + b"\r")
+        guest.wait_for(needle, start, timeout=timeout)
+        time.sleep(1.0)
+
+    run(b"hello", b"Hello from ring 3.")
+    run(b"crash null", b"crash: ")
+    run(b"echo alive", b"\r\nalive\r\n")
+    run(b"/bin/cp README.TXT ci-copy.txt", b"\r\n")
+    run(b"/bin/cat ci-copy.txt | /bin/wc", b"     11      70     462")
+    # x87/SSE in ring 3: the same value the host computes.
+    run(b"/bin/fpu 20000", b"fpu 20000: ok 11.455648328", timeout=max(TIMEOUT, 60))
+    guest.screen("programs")
+
+    # A program with its own window: calc draws it, takes keys, and ends
+    # when the window closes (Alt+F4).
+    run(b"/bin/calc &", b"SLC DESKTOP open program")
+    guest.ps2("12\n")
+    time.sleep(1.0)
+    guest.screen("calc")
+    start = len(guest.serial_log)
+    guest.key("alt-f4")
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    time.sleep(1.0)
+    # A program that faults with a window open: the window goes, the
+    # desktop stays.
+    start = len(guest.serial_log)
+    guest.serial(b"crash win\r")
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    time.sleep(1.0)
+    run(b"echo alive", b"\r\nalive\r\n")
+    # A program starting programs: /bin/sh spawns echo and waits for it.
+    guest.serial(b"/bin/sh\r")
+    time.sleep(2.0)
+    # The child's line follows sh's "$ " prompt (no newline) on one line.
+    run(b"echo from sh", b"$ from sh\r\n")
+    # sh joins its children with a kernel pipe.
+    run(b"echo ci pipe | upper", b"$ CI PIPE\r\n")
+    run(b"exit", b"exit\r\n")
+    run(b"echo after sh", b"\r\nafter sh\r\n")
+
+
+def wander(guest):
+    """Open Wander from the launcher and load real pages over QEMU's user
+    network. The live fetches depend on the runner's internet, so their
+    results are printed, not asserted."""
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    for _ in range(7):
+        guest.key("down")
+    start = len(guest.serial_log)
+    guest.key("ret")
+    guest.wait_for(b"SLC DESKTOP open browser", start)
+    guest.wait_for(b"SLC DESKTOP wander done about:home", start, timeout=30)
+    for name, url in [("wander-http", "http://example.com/"), ("wander-https", "https://example.com/")]:
+        start = len(guest.serial_log)
+        guest.key("tab")
+        guest.ps2(url + "\n")
+        try:
+            guest.wait_for(b"SLC DESKTOP wander ", start, timeout=120)
+            time.sleep(0.3)
+            text = ANSI.sub(b"", guest.serial_log[start:]).decode("ascii", "replace")
+            line = next(l for l in text.splitlines() if "SLC DESKTOP wander " in l)
+            print(f"live {name}: {line.split('SLC DESKTOP wander ', 1)[1]}", flush=True)
+        except RuntimeError as error:
+            print(f"live {name}: no result ({error})", flush=True)
+        guest.screen(name)
+    start = len(guest.serial_log)
+    guest.key("alt-f4")
+    guest.wait_for(b"SLC DESKTOP close browser", start)
 
 
 def doom(guest):
@@ -460,15 +541,22 @@ def main():
     parser.add_argument("--resolution")
     parser.add_argument("--fault", choices=sorted(FAULTS))
     parser.add_argument("--desktop", action="store_true", help="drive the windowed desktop")
+    parser.add_argument("--disk", type=Path, help="FAT32 data disk (with /bin), attached read-only to the image")
     parser.add_argument("--qemu", nargs=argparse.REMAINDER, required=True)
     options = parser.parse_args()
     folder = options.output.resolve()
     folder.mkdir(parents=True, exist_ok=True)
     command = options.qemu + [
         "-machine", "pc-i440fx-7.2", "-accel", "tcg", "-cpu", "qemu64", "-m", "128M",
-        "-boot", "d", "-cdrom", str(options.iso.resolve()), "-nic", "none", "-no-reboot",
+        "-boot", "d", "-cdrom", str(options.iso.resolve()),
+        # The desktop check loads live pages in Wander; the others need no card.
+        "-nic", "user,model=e1000" if options.desktop else "none", "-no-reboot",
         "-display", "none", "-monitor", "none", "-serial", "pty", "-qmp", "stdio", "-S",
     ]
+    if options.disk:
+        # snapshot=on: the guest may write (programs make files) without
+        # touching the image the build made.
+        command += ["-drive", f"file={options.disk.resolve()},format=raw,if=ide,index=0,snapshot=on"]
     print(shlex.join(command), flush=True)
     guest = Guest(command, folder)
     try:

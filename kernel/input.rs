@@ -3,6 +3,8 @@ use crate::io::{inb, outb};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
     Char(u8),
+    /// Ctrl+D: end of input for a running program.
+    Eof,
     Enter,
     Tab,
     Backspace,
@@ -31,6 +33,16 @@ pub enum Key {
     /// Alt+F4: close the focused window.
     CloseWindow,
     Function(u8),
+    /// Ctrl+C: copy to the clipboard (the console treats it as Erase).
+    Copy,
+    /// Ctrl+X: cut to the clipboard.
+    Cut,
+    /// Ctrl+V: paste from the clipboard.
+    Paste,
+    /// Ctrl+O: open a file.
+    Open,
+    /// Ctrl+S: save (as).
+    Save,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -46,6 +58,8 @@ pub struct Motion {
     pub dx: i32,
     pub dy: i32,
     pub buttons: Buttons,
+    /// Wheel notches, positive toward the user (scroll down).
+    pub wheel: i32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,12 +120,24 @@ impl Keyboard {
             command(0xa8)
                 && read_config().is_some_and(|config| write_config(config & !0x22))
                 && auxiliary(0xf6)
-                && auxiliary(0xf4)
         };
-        if ready {
-            self.mouse = Some(Packets::default());
+        if !ready {
+            return false;
         }
-        ready
+        // IntelliMouse: the sample rates 200, 100, 80 in a row switch a
+        // wheel mouse to 4-byte packets, after which it reports ID 3.
+        // SAFETY: as above.
+        let wheel = unsafe {
+            [200u8, 100, 80].iter().all(|&rate| auxiliary(0xf3) && auxiliary(rate))
+                && auxiliary(0xf2)
+                && aux_byte() == Some(3)
+        };
+        // SAFETY: as above.
+        if !unsafe { auxiliary(0xf4) } {
+            return false;
+        }
+        self.mouse = Some(Packets { wheel, ..Packets::default() });
+        true
     }
 
     pub fn poll(&mut self) -> Option<Key> {
@@ -195,12 +221,22 @@ unsafe fn auxiliary(byte: u8) -> bool {
     })
 }
 
-/// Reassembles 3-byte PS/2 mouse packets. A first byte without the
-/// always-one bit 3 is dropped, which resynchronizes a torn stream.
+/// Read one byte from the auxiliary device.
+unsafe fn aux_byte() -> Option<u8> {
+    (0..WAIT_LIMIT).find_map(|_| {
+        let status = inb(STATUS);
+        (status & 1 != 0 && status & AUX_DATA != 0).then(|| inb(DATA))
+    })
+}
+
+/// Reassembles PS/2 mouse packets: 3 bytes, or 4 with a wheel. A first
+/// byte without the always-one bit 3 is dropped, which resynchronizes a
+/// torn stream.
 #[derive(Default)]
 struct Packets {
-    bytes: [u8; 3],
+    bytes: [u8; 4],
     len: usize,
+    wheel: bool,
 }
 
 impl Packets {
@@ -210,11 +246,13 @@ impl Packets {
         }
         self.bytes[self.len] = byte;
         self.len += 1;
-        if self.len < 3 {
+        if self.len < 3 + usize::from(self.wheel) {
             return None;
         }
         self.len = 0;
-        let [flags, x, y] = self.bytes;
+        let [flags, x, y, z] = self.bytes;
+        // The low nibble of the fourth byte is a signed 4-bit count.
+        let wheel = if self.wheel { i32::from(((z & 0x0f) as i8) << 4 >> 4) } else { 0 };
         if flags & 0xc0 != 0 {
             return None;
         }
@@ -227,6 +265,7 @@ impl Packets {
                 right: flags & 2 != 0,
                 middle: flags & 4 != 0,
             },
+            wheel,
         })
     }
 }
@@ -365,7 +404,13 @@ impl Set1 {
                 b'l' => Some(Key::Clear),
                 b'p' => Some(Key::Palette),
                 b'r' => Some(Key::SearchHistory),
-                b'u' | b'c' => Some(Key::Erase),
+                b'u' => Some(Key::Erase),
+                b'd' => Some(Key::Eof),
+                b'c' => Some(Key::Copy),
+                b'x' => Some(Key::Cut),
+                b'v' => Some(Key::Paste),
+                b'o' => Some(Key::Open),
+                b's' => Some(Key::Save),
                 _ => None,
             };
         }
@@ -453,7 +498,15 @@ impl SerialKeys {
             0x10 => Some(Key::Palette),
             0x12 => Some(Key::SearchHistory),
             0x17 => Some(Key::EraseWord),
-            0x03 | 0x15 => Some(Key::Erase),
+            // Ctrl+C is Copy, as from the keyboard: it copies a Terminal
+            // selection, and otherwise abandons the line.
+            0x03 => Some(Key::Copy),
+            0x15 => Some(Key::Erase),
+            0x04 => Some(Key::Eof),
+            0x16 => Some(Key::Paste),
+            0x0f => Some(Key::Open),
+            0x13 => Some(Key::Save),
+            0x18 => Some(Key::Cut),
             0x1d => Some(Key::Escape),
             b' '..=b'~' => Some(Key::Char(byte)),
             _ => None,
@@ -581,6 +634,17 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_x_v_reach_the_clipboard() {
+        let mut keys = Set1::default();
+        assert_eq!(keys.feed(0x1d), None);
+        assert_eq!(keys.feed(0x2e), Some(Key::Copy));
+        assert_eq!(keys.feed(0x2d), Some(Key::Cut));
+        assert_eq!(keys.feed(0x2f), Some(Key::Paste));
+        assert_eq!(keys.feed(0x9d), None);
+        assert_eq!(keys.feed(0x2e), Some(Key::Char(b'c')));
+    }
+
+    #[test]
     fn desktop_chords_reach_the_window_manager() {
         let mut keys = Set1::default();
         assert_eq!(keys.feed(0x1d), None);
@@ -598,6 +662,17 @@ mod tests {
     }
 
     #[test]
+    fn wheel_packets_carry_a_signed_count() {
+        let mut packets = Packets { wheel: true, ..Packets::default() };
+        let mut feed = |bytes: &[u8]| bytes.iter().find_map(|&b| packets.feed(b));
+        assert_eq!(feed(&[0x08, 0, 0]), None);
+        assert_eq!(feed(&[0x01]).map(|m| m.wheel), Some(1));
+        assert_eq!(feed(&[0x08, 0, 0, 0x0f]).map(|m| m.wheel), Some(-1));
+        assert_eq!(feed(&[0x08, 0, 0, 0x0e]).map(|m| m.wheel), Some(-2));
+        assert_eq!(feed(&[0x09, 1, 0, 0x00]).map(|m| (m.wheel, m.dx, m.buttons.left)), Some((0, 1, true)));
+    }
+
+    #[test]
     fn packets_decode_motion_buttons_and_resync() {
         let mut packets = Packets::default();
         let mut feed = |bytes: &[u8]| bytes.iter().find_map(|&b| packets.feed(b));
@@ -611,7 +686,7 @@ mod tests {
                 buttons: Buttons {
                     left: true,
                     ..Buttons::default()
-                },
+                }, wheel: 0,
             })
         );
         // Sign bits: left 5, down 2 on screen.
@@ -621,6 +696,7 @@ mod tests {
                 dx: -5,
                 dy: 2,
                 buttons: Buttons::default(),
+                wheel: 0,
             })
         );
         // Overflowed packets are discarded.
@@ -634,7 +710,7 @@ mod tests {
                     left: false,
                     right: true,
                     middle: true,
-                },
+                }, wheel: 0,
             })
         );
     }

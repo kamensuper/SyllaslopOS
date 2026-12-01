@@ -2,7 +2,11 @@
 #![no_main]
 
 mod arena;
+mod audio;
 mod bootinfo;
+mod clipboard;
+mod codec;
+mod crypto;
 mod console;
 mod crash;
 mod desktop;
@@ -11,10 +15,16 @@ mod graphics;
 mod input;
 mod interrupts;
 mod io;
+mod net;
 mod paging;
 mod rtc;
+mod time;
+mod user;
 mod serial;
+mod smp;
+mod storage;
 mod timer;
+mod web;
 
 use core::arch::asm;
 use core::fmt::Write;
@@ -64,6 +74,11 @@ pub extern "C" fn kernel_main(magic: u32, info_phys: u64) -> ! {
     // immutable physical blob, and the identity map above the null guard is
     // still live.
     let boot = unsafe { bootinfo::BootInfo::read(info_phys) };
+    // The other CPUs come up and park (docs/smp.md). Their trampoline
+    // page must not hold the boot information.
+    if !(0x7_0000..0x7_1000).contains(&(info_phys & !0xfff)) {
+        smp::start(boot.as_ref(), &mut serial);
+    }
     let framebuffer = boot
         .as_ref()
         .filter(|info| !info.serial_only())
