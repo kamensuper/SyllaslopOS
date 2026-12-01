@@ -672,6 +672,22 @@ pub static REGISTRY: &[Command] = &[
         Need::Base,
         unix::run,
     ),
+    cmd(
+        "ps",
+        "ps",
+        "List running programs",
+        Args::Text,
+        Need::Base,
+        unix::ps,
+    ),
+    cmd(
+        "kill",
+        "kill pid",
+        "Stop a running program",
+        Args::Text,
+        Need::Base,
+        unix::kill,
+    ),
 ];
 
 /// Run a command line: one command, or a shell line with pipes,
@@ -1327,8 +1343,8 @@ mod tests {
         }
         let mut console = Console::new();
         let system = Services::default();
-        assert_eq!(run(&mut console, &system, "ps"), Change::Report);
-        assert_eq!(console.row(0).unwrap().text(), "slc: ps: command not found");
+        assert_eq!(run(&mut console, &system, "frobnicate"), Change::Report);
+        assert_eq!(console.row(0).unwrap().text(), "slc: frobnicate: command not found");
         run(&mut console, &system, "cpu extra");
         assert_eq!(console.row(1).unwrap().text(), "Usage: cpu");
         run(&mut console, &system, "memory");

@@ -11,7 +11,15 @@ pub mod memory;
 mod process;
 
 #[cfg(target_os = "none")]
-pub use process::{fault, run};
+pub use process::{eof, fault, hz, input, is_async, kill, kill_owned, list, pump, run, set_async, spawn};
+
+/// What `pump` reports to the Terminals.
+pub enum Event<'a> {
+    /// Program `pid` of Terminal window `owner` wrote `bytes`.
+    Output { owner: u8, pid: u32, bytes: &'a [u8] },
+    /// Program `pid` ended.
+    Ended { owner: u8, pid: u32, name: &'a [u8], outcome: Outcome, message: &'a [u8], background: bool },
+}
 
 use crate::console::unix::Path;
 
@@ -68,6 +76,31 @@ pub mod errno {
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
 }
+
+#[cfg(not(target_os = "none"))]
+mod host {
+    use super::{Event, Path};
+    pub fn is_async() -> bool {
+        false
+    }
+    pub fn set_async() {}
+    pub fn spawn(_: Path, _: &Path, _: &[&[u8]], _: u8, _: bool) -> Result<u32, &'static str> {
+        Err("programs run only inside SyllaslopOS")
+    }
+    pub fn pump(_: u64, _: &mut dyn FnMut(Event<'_>)) {}
+    pub fn input(_: u32, _: &[u8]) {}
+    pub fn eof(_: u32) {}
+    pub fn kill(_: u32) -> bool {
+        false
+    }
+    pub fn kill_owned(_: u8) {}
+    pub fn list(_: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {}
+    pub fn hz() -> u32 {
+        250
+    }
+}
+#[cfg(not(target_os = "none"))]
+pub use host::*;
 
 /// Programs only run inside SyllaslopOS.
 #[cfg(not(target_os = "none"))]

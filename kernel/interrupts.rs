@@ -364,6 +364,15 @@ unsafe fn wrmsr(msr: u32, value: u64) {
     asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags));
 }
 
+/// Point IDT `vector` at `handler` (an interrupt gate, DPL 0).
+///
+/// # Safety
+/// `handler` must be an interrupt entry that ends with IRETQ.
+pub unsafe fn set_gate(vector: usize, handler: u64) {
+    let tables = &mut *TABLES.0.get();
+    tables.idt[vector] = Gate::new(handler, 0);
+}
+
 /// The stack the CPU switches to when ring 3 is interrupted.
 ///
 /// # Safety

@@ -432,6 +432,7 @@ impl Apps {
         if let Some(console) = self.more[i].as_deref_mut() {
             console.theme = self.terminal.theme;
             console.zoom = self.terminal.zoom;
+            console.owner = inst;
         }
         self.sel[i] = None;
     }
@@ -504,6 +505,43 @@ impl Apps {
 
     pub fn cursor_rect(&self, inst: u8) -> Option<Rect> {
         self.cursor_at.get(usize::from(inst))?.get()
+    }
+
+    /// Run the programs for a while; returns the Terminal windows (a bit
+    /// per window) whose text changed.
+    pub fn pump_programs(&mut self) -> u32 {
+        let mut changed = 0u32;
+        let me = self as *mut Self;
+        crate::user::pump(8, &mut |event| {
+            // SAFETY: `pump` calls back one event at a time; nothing else
+            // holds `self` meanwhile.
+            let apps = unsafe { &mut *me };
+            match event {
+                crate::user::Event::Output { owner, bytes, .. } => {
+                    changed |= 1 << owner.min(31);
+                    if let Some(c) = apps.console(owner) {
+                        c.program_output(bytes);
+                    }
+                }
+                crate::user::Event::Ended { owner, pid, name, outcome, message, background } => {
+                    changed |= 1 << owner.min(31);
+                    if let Some(c) = apps.console(owner) {
+                        c.program_ended(pid, name, outcome, message, background);
+                    }
+                }
+            }
+        });
+        changed
+    }
+
+    /// A window closed: a Terminal's programs end with it.
+    pub fn closed(&mut self, win: Win) {
+        if win.program == Program::Terminal {
+            crate::user::kill_owned(win.inst);
+            if let Some(c) = self.console(win.inst) {
+                c.fg = None;
+            }
+        }
     }
 
     pub fn opened(&mut self, win: Win, services: &Services) {
@@ -615,6 +653,16 @@ impl Apps {
                 let Some(console) = self.console(win.inst) else {
                     return Reply::Ignored;
                 };
+                // A running program gets the keys (Ctrl+C stops it).
+                if let Some(pid) = console.fg {
+                    if let (Some(sel), Key::Copy) = (sel, key) {
+                        let mut buf = [0u8; 4096];
+                        let n = selected_text(console, &style, sel, &mut buf);
+                        crate::clipboard::set(&buf[..n]);
+                        return Reply::Redraw;
+                    }
+                    return Reply::Console(console.foreground_key(pid, key));
+                }
                 // Ctrl+C copies a selection; without one it interrupts.
                 if let Some(sel) = sel {
                     if key == Key::Copy {
@@ -1152,12 +1200,17 @@ struct Layout {
 /// The line being typed, styled, with where the typing starts and the cursor.
 fn prompt_line(console: &Console) -> (Styled, usize, usize) {
     let mut prompt = Styled::new();
-    prompt.prompt(console.cwd.bytes());
+    // While a program runs, the line is its input: no shell prompt.
+    if console.fg.is_none() {
+        prompt.prompt(console.cwd.bytes());
+    }
     let typed_at = prompt.len;
     prompt.put(console.prompt.bytes(), TERM_FG);
     let cursor = typed_at + console.prompt.cursor;
-    if let Some(suffix) = console.suggestion() {
-        prompt.put(suffix, GHOST);
+    if console.fg.is_none() {
+        if let Some(suffix) = console.suggestion() {
+            prompt.put(suffix, GHOST);
+        }
     }
     (prompt, typed_at, cursor)
 }

@@ -202,7 +202,7 @@ impl Edit {
         self.cursor = self.len;
     }
 
-    fn apply(&mut self, key: Key) -> bool {
+    pub fn apply(&mut self, key: Key) -> bool {
         match key {
             Key::Char(byte @ b' '..=b'~') if self.len < INPUT => {
                 self.bytes
@@ -374,6 +374,13 @@ pub struct Console {
     pub tap: Option<Tap>,
     /// The command running now, for error messages ("cat: x: ...").
     pub current: &'static str,
+    /// The program running in the foreground, which gets typed lines.
+    pub fg: Option<u32>,
+    /// Which Terminal window this console is (programs report to it).
+    pub owner: u8,
+    /// A program's unfinished output line.
+    out_line: [u8; 256],
+    out_len: usize,
     /// Characters per line where the console is shown (the Terminal
     /// updates it as it draws), so `ls` can lay out columns.
     pub width: core::cell::Cell<usize>,
@@ -411,6 +418,10 @@ impl Console {
             tap: None,
             current: "slc",
             width: core::cell::Cell::new(96),
+            fg: None,
+            owner: 0,
+            out_line: [0; 256],
+            out_len: 0,
         }
     }
 
@@ -597,6 +608,72 @@ impl Console {
         }
         self.echo(text, "");
         commands::run(self, services, text)
+    }
+
+    /// Text a program wrote: whole lines go to the log.
+    pub fn program_output(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' || self.out_len == self.out_line.len() {
+                let n = self.out_len;
+                let line = self.out_line;
+                self.log(Tone::Text, format_args!("{}", super::unix::Text(&line[..n])));
+                self.out_len = 0;
+                if b == b'\n' {
+                    continue;
+                }
+            }
+            if b != b'\r' {
+                self.out_line[self.out_len] = b;
+                self.out_len += 1;
+            }
+        }
+    }
+
+    /// Program `pid` ended: finish its last line and report how.
+    pub fn program_ended(&mut self, pid: u32, name: &[u8], outcome: crate::user::Outcome, message: &[u8], background: bool) {
+        if self.out_len > 0 {
+            self.program_output(b"\n");
+        }
+        let name = core::str::from_utf8(name).unwrap_or("?");
+        if outcome == crate::user::Outcome::Faulted {
+            self.log(Tone::Error, format_args!("{name}: {}", super::unix::Text(message)));
+        }
+        if self.fg == Some(pid) {
+            self.fg = None;
+            self.failed = outcome != crate::user::Outcome::Exited(0);
+        } else if background {
+            self.log(Tone::Text, format_args!("[{pid}]+  Done    {name}"));
+        }
+    }
+
+    /// A key while a foreground program runs: Enter sends the line to it,
+    /// Ctrl+C stops it, Ctrl+D ends its input; other keys edit the line.
+    pub fn foreground_key(&mut self, pid: u32, key: Key) -> Change {
+        match key {
+            Key::Copy => {
+                crate::user::kill(pid);
+                self.prompt = Edit::EMPTY;
+                if self.out_len > 0 {
+                    self.program_output(b"\n");
+                }
+                self.log(Tone::Text, format_args!("^C"));
+                self.fg = None;
+                self.failed = true;
+            }
+            Key::Enter => {
+                let edit = self.prompt;
+                self.prompt = Edit::EMPTY;
+                self.log(Tone::Text, format_args!("{}", edit.text()));
+                crate::user::input(pid, edit.text().as_bytes());
+                crate::user::input(pid, b"\n");
+            }
+            Key::Eof => crate::user::eof(pid),
+            key => {
+                self.prompt.apply(key);
+            }
+        }
+        self.scroll = 0;
+        Change::Report
     }
 
     /// The completion hint under the prompt, if any.

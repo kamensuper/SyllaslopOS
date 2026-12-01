@@ -705,6 +705,7 @@ impl Server {
 
     fn close(&mut self, program: impl Into<Win>, fx: &mut Effects) {
         let program: Win = program.into();
+        self.apps.closed(program);
         if program == Program::Media {
             self.apps.media.stop();
         }
@@ -806,6 +807,16 @@ impl Server {
     }
 
     /// Keep music playing; repaint the player while it is open.
+    /// Give running programs their share of the CPU and show their output.
+    pub fn pump_programs(&mut self) {
+        let changed = self.apps.pump_programs();
+        for inst in 0..super::apps::TERMINALS as u8 {
+            if changed & (1 << inst) != 0 {
+                self.damage_content(Win { program: Program::Terminal, inst });
+            }
+        }
+    }
+
     pub fn pump_media(&mut self) {
         if self.apps.media.pump() && self.is_open(Program::Media) {
             self.damage_content(Program::Media);

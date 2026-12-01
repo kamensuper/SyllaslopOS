@@ -65,20 +65,39 @@ kernel reads or writes through it.
 
 ## Control flow
 
-The kernel stays single-threaded. `user::run` saves its stack pointer and
-enters the program with IRETQ. The program comes back to `run` in three
-ways, all by restoring that stack pointer:
+The kernel stays single-threaded and runs with interrupts masked. Up to
+8 programs live in a process table; they share one kernel stack, because
+no program's kernel work outlives its return to the kernel loop. Entering
+a program saves the kernel stack pointer and IRETQs to ring 3 with IF=1.
+A program comes back in one of these ways, always by restoring that
+stack pointer:
 
-- `exit`;
-- a fault in ring 3 (the exception handler sees CS & 3 == 3);
-- a system call that must wait (the 4 KiB output buffer is full): the
-  program is parked at its SYSCALL instruction and resumed after `run`
-  hands the output to the Terminal.
+- `exit`, or a fault in ring 3 (the exception handler sees CS & 3 == 3);
+- the timer: the PICs are remapped to vectors 32-47 with only IRQ0
+  unmasked and PIT channel 0 runs at 250 Hz, so after at most 4 ms the
+  tick saves the program's registers and parks it;
+- a system call that must wait: output buffer full (parked at its
+  SYSCALL, to retry), `read` from the Terminal with nothing typed (parked
+  until input), or `sleep` (parked until the time, with the call done).
+
+In the desktop, `Server::pump_programs` runs every runnable program round
+robin for about 8 ms per frame and hands each program's output and its end
+to the Terminal window that started it. A program typed at the prompt runs
+in that Terminal's foreground: Enter sends the line to its standard input,
+Ctrl+D ends that input, Ctrl+C stops it. `cmd &` runs it in the
+background. `ps` lists programs and `kill PID` stops one. Closing a
+Terminal stops its programs.
+
+Programs in a pipeline, or in the text console, still run to the end
+before the next stage (`user::run`).
+
+There is one CPU in QEMU, so "at the same time" means time-shared, as on
+any single-core machine.
 
 ## Not yet
 
-- No timer preemption: a program that loops forever keeps the CPU.
-- One program at a time; no `fork`, no `ps`/`kill`.
-- No keyboard input to programs, no writing files.
+- Writing files from programs.
+- Pipes between two running programs (pipelines buffer stage by stage).
+- More than one CPU.
 - Programs are soft-float (`x86_64-unknown-none`); SSE is not enabled for
   ring 3.

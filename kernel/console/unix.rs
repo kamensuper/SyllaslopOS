@@ -2646,9 +2646,30 @@ pub fn is_program(name: &str) -> bool {
     matches!(storage::with_fs(|fs| canonical(fs, &p)), Some(Ok((_, e))) if !e.dir)
 }
 
-/// Run a program with `words[0]` as its name.
+/// Run a program with `words[0]` as its name. In the desktop it runs
+/// alongside everything else: in the foreground of this Terminal, or in
+/// the background with a final `&`. In a pipeline, or in the text
+/// console, it runs to the end first.
 pub fn exec(c: &mut Console, words: &[&str]) -> Change {
     let name = words[0];
+    let background = words.len() > 1 && words[words.len() - 1] == "&";
+    let words = if background { &words[..words.len() - 1] } else { words };
+    if crate::user::is_async() && c.capture.is_none() {
+        let Some(path) = program_path(c, name) else {
+            too_long(c, name);
+            return Change::Report;
+        };
+        let mut argv: [&[u8]; ARGS] = [b""; ARGS];
+        for (i, w) in words.iter().enumerate() {
+            argv[i] = w.as_bytes();
+        }
+        match crate::user::spawn(c.cwd, &path, &argv[..words.len()], c.owner, background) {
+            Err(e) => c.log(Tone::Error, format_args!("slc: {name}: {e}")),
+            Ok(pid) if background => c.log(Tone::Text, format_args!("[{pid}] {pid}")),
+            Ok(pid) => c.fg = Some(pid),
+        }
+        return Change::Report;
+    }
     let Some(path) = program_path(c, name) else {
         too_long(c, name);
         return Change::Report;
@@ -2688,6 +2709,44 @@ pub fn exec(c: &mut Console, words: &[&str]) -> Change {
                 c.log(Tone::Error, format_args!("{name}: {}", Text(ran.message())));
             }
         },
+    }
+    Change::Report
+}
+
+pub fn ps(c: &mut Console, _: &Services, args: &str) -> Change {
+    if !args.is_empty() {
+        return usage(c, "ps");
+    }
+    c.log(Tone::Text, format_args!("  PID TTY      STAT     TIME CMD"));
+    let hz = u64::from(crate::user::hz());
+    let mut lines = [(0u32, ' ', 0u64, [0u8; 32], 0usize, 0u8); 8];
+    let mut n = 0;
+    crate::user::list(&mut |pid, stat, ticks, name, owner| {
+        if n < lines.len() {
+            let mut buf = [0u8; 32];
+            let k = name.len().min(32);
+            buf[..k].copy_from_slice(&name[..k]);
+            lines[n] = (pid, stat, ticks, buf, k, owner);
+            n += 1;
+        }
+    });
+    for &(pid, stat, ticks, name, k, owner) in &lines[..n] {
+        let secs = ticks / hz.max(1);
+        c.log(
+            Tone::Text,
+            format_args!("{pid:>5} pts/{owner:<4} {stat:<4} {:>2}:{:02}:{:02} {}", secs / 3600, secs / 60 % 60, secs % 60, Text(&name[..k])),
+        );
+    }
+    Change::Report
+}
+
+pub fn kill(c: &mut Console, _: &Services, args: &str) -> Change {
+    let args = args.trim_start_matches("-9").trim();
+    let Ok(pid) = args.parse::<u32>() else {
+        return usage(c, "kill pid");
+    };
+    if !crate::user::kill(pid) {
+        c.log(Tone::Error, format_args!("kill: ({pid}) - No such process"));
     }
     Change::Report
 }

@@ -32,9 +32,13 @@ const POOL_FRAMES: usize = 4096;
 const KSTACK: usize = 64 * 1024;
 const OUT: usize = 4096;
 const FILES: usize = 8;
+/// Bytes of typed input a program can have waiting.
+const IN: usize = 1024;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
 const PARKED: u64 = 0;
+/// `read` has nothing yet: park until input comes.
+const WAIT_INPUT: i64 = i64::MIN;
 const EXITED: u64 = 1;
 const FAULTED: u64 = 2;
 
@@ -116,6 +120,50 @@ syllaslop_user_enter:
     add rsp, 16
     iretq
 
+.global syllaslop_irq0
+syllaslop_irq0:
+    push 0
+    push 32
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi, rsp
+    cld
+    call syllaslop_irq
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+.global syllaslop_irq_ignore
+syllaslop_irq_ignore:
+    iretq
+
 .global syllaslop_user_leave
 syllaslop_user_leave:
     mov rsp, rdi
@@ -132,6 +180,8 @@ syllaslop_user_leave:
 );
 
 extern "C" {
+    fn syllaslop_irq0();
+    fn syllaslop_irq_ignore();
     fn syllaslop_user_enter(frame: *const Frame, saved: *mut u64) -> u64;
     fn syllaslop_user_leave(saved: u64, value: u64) -> !;
 }
@@ -150,8 +200,28 @@ static mut KERNEL_STACK: KernelStack = KernelStack([0; KSTACK]);
 static mut FRAMES: Frames = Frames::empty();
 static mut POOL_READY: bool = false;
 static mut NEXT_PID: u32 = 1;
-static mut RUNNING: bool = false;
-static mut PROC: Process = Process::EMPTY;
+/// Programs that can exist at once.
+pub const MAX: usize = 8;
+static mut PROCS: [Process; MAX] = [const { Process::EMPTY }; MAX];
+/// The slot of the program running now (valid while it runs).
+static mut CURRENT: usize = 0;
+/// The PIT interrupts ring 3 (see `init_preemption`).
+static mut PREEMPT: bool = false;
+/// Programs run in the background of the desktop loop (`pump`) rather
+/// than to completion in `run`.
+static mut ASYNC: bool = false;
+/// Timer ticks per second while a program runs.
+const HZ: u32 = 250;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Free,
+    Runnable,
+    /// Waiting for Terminal input.
+    Input,
+    /// Asleep until this many ms since boot.
+    Sleeping(u64),
+}
 
 #[derive(Clone, Copy)]
 struct File {
@@ -160,6 +230,17 @@ struct File {
 }
 
 struct Process {
+    state: State,
+    /// The Terminal window it belongs to (255: none, run synchronously).
+    owner: u8,
+    background: bool,
+    name: [u8; 32],
+    name_len: usize,
+    input: [u8; IN],
+    in_len: usize,
+    eof: bool,
+    /// Timer slices used.
+    ticks: u64,
     pid: u32,
     space: Space,
     frame: Frame,
@@ -176,6 +257,15 @@ struct Process {
 
 impl Process {
     const EMPTY: Self = Self {
+        state: State::Free,
+        owner: 255,
+        background: false,
+        name: [0; 32],
+        name_len: 0,
+        input: [0; IN],
+        in_len: 0,
+        eof: false,
+        ticks: 0,
         pid: 0,
         space: Space::NONE,
         frame: Frame::ZERO,
@@ -253,8 +343,9 @@ unsafe fn enter(p: &mut Process) -> u64 {
     interrupts::set_kernel_stack(top);
     p.frame.cs = u64::from(USER_CODE);
     p.frame.ss = u64::from(USER_DATA);
-    // Arithmetic flags and DF only: no IOPL, no interrupts yet.
-    p.frame.rflags = (p.frame.rflags & 0xcd5) | 0x2;
+    // Arithmetic flags and DF only, no IOPL; IF so the timer can take
+    // the CPU back.
+    p.frame.rflags = (p.frame.rflags & 0xcd5) | 0x2 | if PREEMPT { 0x200 } else { 0 };
     let why = syllaslop_user_enter(&p.frame, addr_of_mut!(KERNEL_RSP));
     install(0);
     why
@@ -264,9 +355,15 @@ unsafe fn leave(why: u64) -> ! {
     syllaslop_user_leave(KERNEL_RSP, why)
 }
 
+fn procs() -> &'static mut [Process; MAX] {
+    // SAFETY: one CPU, and only kernel code touches the table.
+    unsafe { &mut *addr_of_mut!(PROCS) }
+}
+
+/// The program running now.
 fn proc() -> &'static mut Process {
-    // SAFETY: one program at a time, and only kernel code touches it.
-    unsafe { &mut *addr_of_mut!(PROC) }
+    // SAFETY: as above; CURRENT is set before every entry to ring 3.
+    unsafe { &mut procs()[CURRENT] }
 }
 
 /// A fault in ring 3 ends the program, not the kernel.
@@ -295,6 +392,54 @@ pub fn fault(frame: &Frame) -> ! {
     unsafe { leave(FAULTED) }
 }
 
+/// The PIT tick. From ring 3 it ends the program's slice: the program is
+/// parked where it was and the kernel loop carries on.
+#[no_mangle]
+extern "C" fn syllaslop_irq(frame: &mut Frame) {
+    // SAFETY: end of interrupt for the master PIC, which we programmed.
+    unsafe { crate::io::outb(0x20, 0x20) };
+    if frame.cs & 3 == 3 {
+        let p = proc();
+        p.frame = *frame;
+        p.ticks += 1;
+        // SAFETY: on the program's kernel stack, entered from `pump`/`run`.
+        unsafe { leave(PARKED) }
+    }
+}
+
+/// Remap the PICs to vectors 32-47 with only IRQ0 unmasked, and run PIT
+/// channel 0 at HZ. Interrupts stay masked in the kernel (IF=0 there);
+/// only ring 3 runs with IF=1, so the tick can only cut a program short.
+fn init_preemption() {
+    // SAFETY: one CPU, interrupts masked; these ports belong to the PICs
+    // and PIT channel 0, which nothing else uses (timer.rs uses channel 2).
+    unsafe {
+        if PREEMPT {
+            return;
+        }
+        use crate::io::outb;
+        outb(0x20, 0x11);
+        outb(0xa0, 0x11);
+        outb(0x21, 0x20);
+        outb(0xa1, 0x28);
+        outb(0x21, 4);
+        outb(0xa1, 2);
+        outb(0x21, 1);
+        outb(0xa1, 1);
+        outb(0x21, 0xfe);
+        outb(0xa1, 0xff);
+        let divisor = (1_193_182 / HZ) as u16;
+        outb(0x43, 0x34);
+        outb(0x40, divisor as u8);
+        outb(0x40, (divisor >> 8) as u8);
+        interrupts::set_gate(32, syllaslop_irq0 as usize as u64);
+        for vector in 33..48 {
+            interrupts::set_gate(vector, syllaslop_irq_ignore as usize as u64);
+        }
+        PREEMPT = true;
+    }
+}
+
 /// Park the program at its SYSCALL instruction, so it runs again on resume.
 fn park(p: &mut Process, frame: &Frame) -> ! {
     p.frame = *frame;
@@ -313,7 +458,14 @@ extern "C" fn syllaslop_syscall(frame: &mut Frame) {
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
     match f.rax {
-        nr::READ => read(p, a, b, c),
+        nr::READ => {
+            let r = read(p, a, b, c);
+            if r == WAIT_INPUT {
+                p.state = State::Input;
+                park(p, f);
+            }
+            r
+        }
         nr::WRITE => {
             if a == 1 || a == 2 {
                 if !p.space.check(b, c, false) {
@@ -364,6 +516,16 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
         nr::YIELD => 0,
         nr::SLEEP => {
             let ms = a.min(10_000);
+            // In the desktop the program sleeps without holding the CPU.
+            if p.owner != 255 {
+                if let Some(now) = crate::timer::now_ms() {
+                    p.state = State::Sleeping(now + ms);
+                    p.frame = *f;
+                    p.frame.rax = 0;
+                    // SAFETY: top of the system call handler.
+                    unsafe { leave(PARKED) }
+                }
+            }
             if let Some(start) = crate::timer::now_ms() {
                 while crate::timer::now_ms().is_some_and(|now| now - start < ms) {
                     core::hint::spin_loop();
@@ -456,7 +618,21 @@ fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
 
 fn read(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
     if fd == 0 {
-        return 0; // no input yet: end of file
+        if p.in_len > 0 {
+            let n = (len as usize).min(p.in_len);
+            if !p.space.check(va, n as u64, true) {
+                return -EFAULT;
+            }
+            let (head, _) = p.input.split_at(n);
+            p.space.write(va, head);
+            p.input.copy_within(n..p.in_len, 0);
+            p.in_len -= n;
+            return n as i64;
+        }
+        if p.eof || p.owner == 255 {
+            return 0; // end of input
+        }
+        return WAIT_INPUT;
     }
     if !p.space.check(va, len, true) {
         return -EFAULT;
@@ -562,21 +738,21 @@ fn load(p: &mut Process, f: &mut Frames, program: &Path, args: &[&[u8]]) -> Resu
     Ok(())
 }
 
-/// Run the program at `program` with `args` (args[0] is its name) until
-/// it ends, passing what it writes to `sink`.
-pub fn run(cwd: Path, program: &Path, args: &[&[u8]], sink: &mut dyn FnMut(&[u8])) -> Result<Ran, &'static str> {
-    // SAFETY: one CPU; RUNNING keeps runs from nesting.
-    unsafe {
-        if RUNNING {
-            return Err("another program is running");
-        }
-    }
-    let f = frames().ok_or("there is no memory for programs")?;
-    let p = proc();
+/// Set up a program in a free slot; returns its slot.
+fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool) -> Result<usize, &'static str> {
+    let f = frames().ok_or("no memory for programs")?;
+    let slot = procs().iter().position(|p| p.state == State::Free).ok_or("too many programs running")?;
+    let p = &mut procs()[slot];
     *p = Process::EMPTY;
-    p.space = Space::new(f).ok_or("not enough memory")?;
+    p.space = Space::new(f).ok_or("out of memory")?;
     p.cwd = cwd;
-    // SAFETY: as above.
+    p.owner = owner;
+    p.background = background;
+    let name = args.first().copied().unwrap_or(b"?");
+    let n = name.len().min(32);
+    p.name[..n].copy_from_slice(&name[..n]);
+    p.name_len = n;
+    // SAFETY: one CPU.
     p.pid = unsafe {
         let pid = NEXT_PID;
         NEXT_PID += 1;
@@ -584,27 +760,178 @@ pub fn run(cwd: Path, program: &Path, args: &[&[u8]], sink: &mut dyn FnMut(&[u8]
     };
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
+        p.state = State::Free;
         return Err(e);
     }
+    p.state = State::Runnable;
+    Ok(slot)
+}
+
+fn release(slot: usize) {
+    let p = &mut procs()[slot];
+    if let Some(f) = frames() {
+        p.space.destroy(f);
+    }
+    p.files = [None; FILES];
+    p.state = State::Free;
+}
+
+/// Run slot `slot` until it exits, faults or parks. Returns why.
+fn step(slot: usize) -> u64 {
     // SAFETY: interrupts are masked in the kernel; `enter` returns here.
-    let outcome = unsafe {
-        RUNNING = true;
-        let outcome = loop {
-            let why = enter(p);
+    unsafe {
+        CURRENT = slot;
+        enter(&mut procs()[slot])
+    }
+}
+
+/// Programs run in the background of the desktop from now on.
+pub fn set_async() {
+    // SAFETY: one CPU.
+    unsafe { ASYNC = true };
+}
+
+pub fn is_async() -> bool {
+    // SAFETY: one CPU.
+    unsafe { ASYNC }
+}
+
+/// Start a program owned by Terminal window `owner`; it runs in `pump`.
+pub fn spawn(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool) -> Result<u32, &'static str> {
+    init_preemption();
+    let slot = create(cwd, program, args, owner, background)?;
+    Ok(procs()[slot].pid)
+}
+
+/// Give the programs about `budget_ms` of CPU, round robin, and report
+/// their output and their ends.
+pub fn pump(budget_ms: u64, sink: &mut dyn FnMut(super::Event<'_>)) {
+    let start = crate::timer::now_ms();
+    let mut turn = 0;
+    loop {
+        let mut ran = false;
+        for slot in 0..MAX {
+            let now = crate::timer::now_ms().unwrap_or(0);
+            let p = &mut procs()[slot];
+            match p.state {
+                State::Free => continue,
+                State::Sleeping(wake) if now >= wake => p.state = State::Runnable,
+                State::Input if p.in_len > 0 || p.eof => p.state = State::Runnable,
+                State::Runnable => {}
+                _ => continue,
+            }
+            if p.owner == 255 {
+                continue; // run synchronously by `run`
+            }
+            ran = true;
+            let why = step(slot);
+            let p = &mut procs()[slot];
             if p.out_len > 0 {
-                sink(&p.out[..p.out_len]);
+                sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: &p.out[..p.out_len] });
                 p.out_len = 0;
             }
-            match why {
+            let outcome = match why {
                 PARKED => continue,
-                EXITED => break Outcome::Exited(p.code),
-                _ => break Outcome::Faulted,
-            }
+                EXITED => Outcome::Exited(p.code),
+                _ => Outcome::Faulted,
+            };
+            sink(super::Event::Ended {
+                owner: p.owner,
+                pid: p.pid,
+                name: &p.name[..p.name_len],
+                outcome,
+                message: &p.message[..p.message_len],
+                background: p.background,
+            });
+            release(slot);
+        }
+        turn += 1;
+        let spent = match (start, crate::timer::now_ms()) {
+            (Some(a), Some(b)) => b - a,
+            _ => budget_ms,
         };
-        RUNNING = false;
-        outcome
+        if !ran || spent >= budget_ms || turn > 64 {
+            return;
+        }
+    }
+}
+
+/// Typed input for program `pid` (Enter adds the newline).
+pub fn input(pid: u32, bytes: &[u8]) {
+    if let Some(p) = procs().iter_mut().find(|p| p.state != State::Free && p.pid == pid) {
+        let n = bytes.len().min(IN - p.in_len);
+        p.input[p.in_len..p.in_len + n].copy_from_slice(&bytes[..n]);
+        p.in_len += n;
+    }
+}
+
+/// End of input (Ctrl+D) for program `pid`.
+pub fn eof(pid: u32) {
+    if let Some(p) = procs().iter_mut().find(|p| p.state != State::Free && p.pid == pid) {
+        p.eof = true;
+    }
+}
+
+/// Stop program `pid` at once. Returns whether it existed.
+pub fn kill(pid: u32) -> bool {
+    match (0..MAX).find(|&s| procs()[s].state != State::Free && procs()[s].pid == pid) {
+        Some(slot) => {
+            release(slot);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Stop every program of Terminal window `owner` (its window closed).
+pub fn kill_owned(owner: u8) {
+    for slot in 0..MAX {
+        if procs()[slot].state != State::Free && procs()[slot].owner == owner {
+            release(slot);
+        }
+    }
+}
+
+/// Every program: pid, state letter, timer slices, name, owner.
+pub fn list(each: &mut dyn FnMut(u32, char, u64, &[u8], u8)) {
+    for p in procs().iter() {
+        let stat = match p.state {
+            State::Free => continue,
+            State::Runnable => 'R',
+            State::Input | State::Sleeping(_) => 'S',
+        };
+        each(p.pid, stat, p.ticks, &p.name[..p.name_len], p.owner);
+    }
+}
+
+/// Timer slices per second, for `ps`.
+pub fn hz() -> u32 {
+    HZ
+}
+
+/// Run the program at `program` with `args` (args[0] is its name) until
+/// it ends, passing what it writes to `sink` (pipelines and the text
+/// console use this; it does not share the CPU with the desktop).
+pub fn run(cwd: Path, program: &Path, args: &[&[u8]], sink: &mut dyn FnMut(&[u8])) -> Result<Ran, &'static str> {
+    if is_async() {
+        init_preemption();
+    }
+    let slot = create(cwd, program, args, 255, false)?;
+    let outcome = loop {
+        let why = step(slot);
+        let p = &mut procs()[slot];
+        if p.out_len > 0 {
+            sink(&p.out[..p.out_len]);
+            p.out_len = 0;
+        }
+        match why {
+            PARKED => continue,
+            EXITED => break Outcome::Exited(p.code),
+            _ => break Outcome::Faulted,
+        }
     };
-    p.space.destroy(f);
-    p.files = [None; FILES];
-    Ok(Ran { pid: p.pid, outcome, message: p.message, len: p.message_len })
+    let p = &procs()[slot];
+    let ran = Ran { pid: p.pid, outcome, message: p.message, len: p.message_len };
+    release(slot);
+    Ok(ran)
 }

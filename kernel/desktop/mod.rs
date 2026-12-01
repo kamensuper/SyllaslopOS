@@ -92,6 +92,8 @@ pub fn run(
     );
     console::serial_prompt(&mut serial, desk.terminal());
 
+    // Programs started here run alongside the desktop.
+    crate::user::set_async();
     let mut serial_keys = SerialKeys::default();
     let mut ticks = 0u32;
     loop {
@@ -118,6 +120,7 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP doom {name}\r\n");
             }
         }
+        desk.pump_programs();
         desk.pump_media();
         desk.pump_browser();
         match crate::time::take_report() {

@@ -3,6 +3,8 @@ use crate::io::{inb, outb};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Key {
     Char(u8),
+    /// Ctrl+D: end of input for a running program.
+    Eof,
     Enter,
     Tab,
     Backspace,
@@ -403,6 +405,7 @@ impl Set1 {
                 b'p' => Some(Key::Palette),
                 b'r' => Some(Key::SearchHistory),
                 b'u' => Some(Key::Erase),
+                b'd' => Some(Key::Eof),
                 b'c' => Some(Key::Copy),
                 b'x' => Some(Key::Cut),
                 b'v' => Some(Key::Paste),
@@ -499,6 +502,7 @@ impl SerialKeys {
             // selection, and otherwise abandons the line.
             0x03 => Some(Key::Copy),
             0x15 => Some(Key::Erase),
+            0x04 => Some(Key::Eof),
             0x16 => Some(Key::Paste),
             0x0f => Some(Key::Open),
             0x13 => Some(Key::Save),
