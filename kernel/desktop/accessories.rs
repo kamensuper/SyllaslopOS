@@ -323,7 +323,7 @@ fn option(painter: &mut Painter<'_>, rect: Rect, chosen: bool, name: &[u8], styl
     swatch
 }
 
-/// Appearance's page tabs: Theme and Customize.
+/// Appearance's page tabs: Theme, Customize and Date & Time.
 pub fn appearance_tab(content: Rect, page: u8) -> Rect {
     Rect::new(content.x + 10 + page as u32 * 100, content.y + 6, 96, 24)
 }
@@ -335,7 +335,7 @@ pub fn appearance_body(content: Rect) -> Rect {
 pub fn appearance_tabs(painter: &mut Painter<'_>, content: Rect, page: u8, style: &Style) {
     painter.fill(Rect::new(content.x, content.y, content.w, 34), FACE);
     painter.fill(Rect::new(content.x, content.y + 33, content.w, 1), SHADOW);
-    for (i, label) in [&b"Theme"[..], b"Customize"].iter().enumerate() {
+    for (i, label) in [&b"Theme"[..], b"Customize", b"Date & Time"].iter().enumerate() {
         let on = page as usize == i;
         let face = if on { style.select } else { FACE };
         let ink = if on { style.select_ink } else { INK };

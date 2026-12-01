@@ -368,7 +368,7 @@ impl Apps {
     }
 
     fn appearance_click(&mut self, content: Rect, x: u32, y: u32, services: &Services) -> Reply {
-        for page in 0..2u8 {
+        for page in 0..3u8 {
             if accessories::appearance_tab(content, page).contains(x, y) {
                 if self.appearance_page == page {
                     return Reply::Ignored;
@@ -380,6 +380,9 @@ impl Apps {
         let content = accessories::appearance_body(content);
         if self.appearance_page == 1 {
             return if super::customize::click(content, x, y) { Reply::Restyle } else { Reply::Ignored };
+        }
+        if self.appearance_page == 2 {
+            return if super::datetime::click(content, x, y) { Reply::Restyle } else { Reply::Ignored };
         }
         if let Some(index) = (0..SCHEMES.len()).find(|&i| accessories::scheme_row(content, i).contains(x, y)) {
             let theme = SCHEMES[index];
@@ -433,6 +436,8 @@ impl Apps {
                 let body = accessories::appearance_body(content);
                 if self.appearance_page == 1 {
                     super::customize::draw(painter, body, style, Style::new(self.terminal.theme).select);
+                } else if self.appearance_page == 2 {
+                    super::datetime::draw(painter, body, style);
                 } else {
                     accessories::appearance(painter, body, self.terminal.theme, self.wallpaper, style);
                 }

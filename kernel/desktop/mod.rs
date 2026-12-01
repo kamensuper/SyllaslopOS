@@ -15,6 +15,7 @@ mod editor;
 mod files;
 mod media;
 mod customize;
+mod datetime;
 pub mod prefs;
 mod canvas;
 mod decorator;
