@@ -78,7 +78,7 @@ pub fn run(
         Tone::Muted,
         format_args!("Type help for commands. Ctrl+Esc opens the launcher."),
     );
-    desk.tick(rtc::now());
+    desk.tick(crate::time::now());
     desk.invalidate();
     desk.repaint(&mut frame);
     frame.flush();
@@ -130,7 +130,7 @@ pub fn run(
         }
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
-            desk.tick(rtc::now());
+            desk.tick(crate::time::now());
         }
         if desk.has_damage() {
             let before = frame.bytes_written();

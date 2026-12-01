@@ -16,7 +16,7 @@ use crate::console::{self, Console, Line, Services, Tone, View};
 use crate::doom::{self as game, Game};
 use crate::graphics::{Color, Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
-use crate::rtc::Time;
+use crate::time::DateTime;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Program {
@@ -421,7 +421,7 @@ impl Apps {
         painter: &mut Painter<'_>,
         content: Rect,
         style: &Style,
-        clock: Option<Time>,
+        clock: Option<DateTime>,
     ) {
         match program {
             Program::Terminal => terminal(painter, content, &self.terminal, style),

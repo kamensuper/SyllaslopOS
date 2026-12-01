@@ -7,7 +7,7 @@ use super::theme::{self, FACE_BOTTOM, FACE_TOP, INK, LINE, MENU_FACE, SHEEN, SOF
 use super::icons::{self, Icon};
 use crate::console::{Line, Tone};
 use crate::graphics::{mix, Color, Rect, SMALL};
-use crate::rtc::Time;
+use crate::time::DateTime;
 
 pub const HEIGHT: u32 = 34;
 
@@ -63,7 +63,7 @@ pub struct DockView {
     pub menu: Option<usize>,
     pub tasks: [Option<Program>; Program::ALL.len()],
     pub focused: Option<Program>,
-    pub clock: Option<Time>,
+    pub clock: Option<DateTime>,
     /// What shows through the glass.
     pub wallpaper: canvas::Wallpaper,
     /// The task tile under the pointer, which shows its full title.
@@ -130,8 +130,11 @@ pub fn launcher(screen: Rect) -> Rect {
     Rect::new(4, bar(screen).y + 4, LAUNCHER_W, HEIGHT - 8)
 }
 
+/// The tray with the clock; wider when it shows the date or 12-hour time.
 pub fn clock(screen: Rect) -> Rect {
-    Rect::new(screen.w.saturating_sub(TRAY_W + 4), bar(screen).y + 4, TRAY_W, HEIGHT - 8)
+    let prefs = super::prefs::get();
+    let w = TRAY_W + if prefs.show_date { 64 } else { 0 } + if prefs.hour12 { 22 } else { 0 } + if prefs.seconds { 18 } else { 0 };
+    Rect::new(screen.w.saturating_sub(w + 4), bar(screen).y + 4, w, HEIGHT - 8)
 }
 
 /// Task button `slot` when `count` windows are open. Buttons share the
@@ -264,14 +267,22 @@ pub fn draw(painter: &mut Painter<'_>, screen: Rect, style: &Style, view: &DockV
         let (top, bottom) = (mix(SMOKE, Color(0, 0, 0), 120), mix(SMOKE, Color(40, 44, 60), 120));
         theme::rounded(painter, tray, Color(2, 2, 6), top, bottom);
         painter.fill(Rect::new(tray.x + 2, tray.bottom() - 1, tray.w - 4, 1), Color(96, 100, 118));
-        let label = match view.clock {
-            Some(time) => Line::format(
-                Tone::Text,
-                format_args!("{:02}:{:02}{}", time.hour, time.minute, Seconds(time.second)),
-            ),
-            None => Line::format(Tone::Text, format_args!("--:--")),
-        };
-        let text = label.bytes();
+        let prefs = super::prefs::get();
+        let mut buf = [0u8; 40];
+        let mut out = crate::time::Out::new(&mut buf);
+        match view.clock {
+            Some(time) => {
+                if prefs.show_date {
+                    let _ = crate::time::write_short_date(&mut out, &time);
+                    let _ = core::fmt::Write::write_str(&mut out, "  ");
+                }
+                let _ = crate::time::write_time(&mut out, &time, prefs.hour12, prefs.seconds);
+            }
+            None => {
+                let _ = core::fmt::Write::write_str(&mut out, "--:--");
+            }
+        }
+        let text = out.text();
         let back_t = theme::rounded_back(tray, top, bottom);
         let at = canvas::centred(tray, text, &SMALL);
         painter.label(Rect::new(at.x, at.y + 1, at.w + 2, at.h), text, &SMALL, Color(250, 226, 160), None, true, &back_t);
@@ -380,18 +391,6 @@ pub fn draw_context(painter: &mut Painter<'_>, frame: Rect, selected: Option<usi
 }
 
 /// ":ss" when the clock shows seconds.
-struct Seconds(u8);
-
-impl core::fmt::Display for Seconds {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        if super::prefs::get().seconds {
-            write!(f, ":{:02}", self.0)
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,7 +11,7 @@ use super::icons;
 use crate::console::{Change, Console, Services};
 use crate::graphics::Rect;
 use crate::input::{Buttons, Key, Motion};
-use crate::rtc::Time;
+use crate::time::DateTime;
 
 const WINDOWS: usize = Program::ALL.len();
 const DAMAGE: usize = 8;
@@ -145,7 +145,7 @@ pub struct Server {
     context: Option<Context>,
     /// The open launcher menu and its selected entry.
     menu: Option<usize>,
-    clock: Option<Time>,
+    clock: Option<DateTime>,
     /// The selected desktop icon.
     selected_icon: Option<usize>,
     damage: Damage,
@@ -352,17 +352,22 @@ impl Server {
         fx
     }
 
-    /// A clock reading. `None` means the RTC was mid-update, so the last
-    /// time stays on show. The Dock shows minutes and the Clock seconds.
-    pub fn tick(&mut self, time: Option<Time>) {
-        let Some(time) = time else {
+    /// A clock reading in UNIX seconds (`time::now`). `None` means it could
+    /// not be read, so the last time stays on show. The Dock is repainted
+    /// when its text changes (minutes, or seconds when shown); the Clock
+    /// every second.
+    pub fn tick(&mut self, unix: Option<i64>) {
+        let Some(unix) = unix else {
             return;
         };
+        let prefs = super::prefs::get();
+        let time = crate::time::at(unix, prefs.offset());
         let previous = self.clock.replace(time);
         if previous == Some(time) {
             return;
         }
-        if previous.map(|t| (t.hour, t.minute)) != Some((time.hour, time.minute)) {
+        let shown = |t: DateTime| (t.year, t.month, t.day, t.hour, t.minute, if prefs.seconds { t.second } else { 0 }, t.offset);
+        if previous.map(shown) != Some(shown(time)) {
             self.damage.add(dock::clock(self.screen));
         }
         if self
@@ -1215,11 +1220,7 @@ mod tests {
         for program in Program::ALL {
             desk.open(program, &services);
         }
-        desk.tick(Some(Time {
-            hour: 10,
-            minute: 9,
-            second: 30,
-        }));
+        desk.tick(Some(crate::time::days_from_civil(2026, 12, 1) * 86_400 + 7 * 3600 + 9 * 60 + 30));
         desk.key(Key::Menu, &services);
         for clip in [
             Rect::new(100, 20, 300, 200),
@@ -1244,15 +1245,13 @@ mod tests {
         desk.tick(None);
         assert!(!desk.has_damage());
         assert_eq!(desk.clock, None);
-        let time = Time {
-            hour: 9,
-            minute: 41,
-            second: 0,
-        };
-        desk.tick(Some(time));
+        // 2026-12-01 08:58 UTC is 11:58 in the default zone (UTC+3).
+        let unix = crate::time::days_from_civil(2026, 12, 1) * 86_400 + 8 * 3600 + 58 * 60;
+        desk.tick(Some(unix));
         assert!(desk.has_damage());
         desk.tick(None);
-        assert_eq!(desk.clock, Some(time));
+        let shown = desk.clock.unwrap();
+        assert_eq!((shown.hour, shown.minute, shown.offset), (11, 58, 180));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use super::canvas::{
 use crate::console::{self, Line, Theme, Tone, VERSION};
 use crate::graphics::{mix, Color, Font, Rect, BODY, SMALL};
 use crate::input::Key;
-use crate::rtc::Time;
+use crate::time::DateTime;
 
 const EXPRESSION: usize = 40;
 const KEYS: [&[u8]; 20] = [
@@ -204,7 +204,7 @@ fn polar(cx: i32, cy: i32, step: u32, length: i32) -> (i32, i32) {
     (cx + sine * length / 1024, cy - cosine * length / 1024)
 }
 
-pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<Time>) {
+pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<DateTime>) {
     painter.fill(area, FACE);
     let r = (area.w.min(area.h.saturating_sub(64)) / 2).saturating_sub(8) as i32;
     let cx = (area.x + area.w / 2) as i32;
@@ -238,20 +238,29 @@ pub fn clock(painter: &mut Painter<'_>, area: Rect, time: Option<Time>) {
     }
     painter.disk(cx, cy, 4, &|_| red, &dial);
 
-    let readout = match time {
-        Some(t) => Line::format(
-            Tone::Text,
-            format_args!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
-        ),
-        None => Line::format(Tone::Text, format_args!("--:--:--")),
+    let hour12 = super::prefs::get().hour12;
+    let mut buf = [0u8; 24];
+    let mut readout = crate::time::Out::new(&mut buf);
+    let _ = match time {
+        Some(t) => crate::time::write_time(&mut readout, &t, hour12, true),
+        None => core::fmt::Write::write_str(&mut readout, "--:--:--"),
     };
     let y = (cy + r + 14) as u32;
-    let lcd = Rect::new((area.x + area.w / 2).saturating_sub(54), y, 108, 26);
+    let width = if hour12 { 140 } else { 108 };
+    let lcd = Rect::new((area.x + area.w / 2).saturating_sub(width / 2), y, width, 26);
     painter.fill(lcd.inset(2), LCD);
     painter.bevel(lcd, false);
-    let text = readout.bytes();
+    let text = readout.text();
     painter.text(canvas::centred(lcd, text, &BODY), text, &BODY, 1, LCD_INK, LCD);
-    let note = b"CMOS clock (UTC)";
+    // The date and the zone, e.g. "Tuesday, 1 December 2026" / "UTC+3".
+    let mut line_buf = [0u8; 48];
+    let mut note = crate::time::Out::new(&mut line_buf);
+    if let Some(t) = time {
+        let _ = crate::time::write_long_date(&mut note, &t);
+        let _ = core::fmt::Write::write_str(&mut note, "  ");
+        let _ = crate::time::write_zone(&mut note, t.offset);
+    }
+    let note = note.text();
     let line = Rect::new(area.x, y + 30, area.w, SMALL.h);
     painter.text(canvas::centred(line, note, &SMALL), note, &SMALL, 1, MUTED_LIGHT, FACE);
 }

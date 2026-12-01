@@ -37,6 +37,12 @@ pub struct Prefs {
     pub wallpaper: u8,
     /// How a photographic wallpaper meets the screen (photo::Scale::ALL).
     pub scale: u8,
+    /// The time zone: quarter hours east of UTC, plus 48 (0 = UTC-12:00,
+    /// 48 = UTC, 60 = UTC+3, 104 = UTC+14:00). See `offset`.
+    pub zone: u8,
+    pub hour12: bool,
+    /// Show the date beside the time in the Dock.
+    pub show_date: bool,
 }
 
 impl Prefs {
@@ -51,7 +57,20 @@ impl Prefs {
         seconds: false,
         wallpaper: 3,
         scale: 0,
+        zone: 60,
+        hour12: false,
+        show_date: true,
     };
+
+    /// The time zone in minutes east of UTC.
+    pub fn offset(&self) -> i32 {
+        crate::time::clamp_offset((i32::from(self.zone) - 48) * 15)
+    }
+
+    /// Set the time zone from minutes east of UTC.
+    pub fn set_offset(&mut self, minutes: i32) {
+        self.zone = (crate::time::clamp_offset(minutes) / 15 + 48) as u8;
+    }
 
     /// The custom background colour `level` of the way down.
     pub fn wall(&self, level: u8) -> Color {
@@ -65,7 +84,7 @@ impl Prefs {
     }
 
     fn encode(&self, out: &mut [u8]) -> usize {
-        let fields: [(&[u8], u8); 10] = [
+        let fields: [(&[u8], u8); 13] = [
             (b"dock_bottom", self.dock_bottom as u8),
             (b"accent", self.accent),
             (b"custom_wall", self.custom_wall as u8),
@@ -76,6 +95,9 @@ impl Prefs {
             (b"seconds", self.seconds as u8),
             (b"wallpaper", self.wallpaper),
             (b"scale", self.scale),
+            (b"zone", self.zone),
+            (b"hour12", self.hour12 as u8),
+            (b"show_date", self.show_date as u8),
         ];
         let mut n = 0;
         for (key, value) in fields {
@@ -106,6 +128,9 @@ impl Prefs {
                 b"seconds" => p.seconds = v != 0,
                 b"wallpaper" => p.wallpaper = v,
                 b"scale" => p.scale = v,
+                b"zone" => p.zone = v.min(104),
+                b"hour12" => p.hour12 = v != 0,
+                b"show_date" => p.show_date = v != 0,
                 _ => {}
             }
         }
