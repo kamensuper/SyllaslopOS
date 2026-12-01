@@ -51,7 +51,7 @@ kernel reads or writes through it.
 | --- | --- | --- |
 | 0 | read(fd, buf, len) | files; fd 0 reads end-of-file for now |
 | 1 | write(fd, buf, len) | fd 1 and 2 go to the Terminal |
-| 2 | open(path, flags) | read-only for now (flags must be 0) |
+| 2 | open(path, flags) | O_RDONLY, or O_WRONLY/O_RDWR with O_CREAT, O_TRUNC, O_APPEND (see Files) |
 | 3 | close(fd) | |
 | 8 | seek(fd, offset, whence) | |
 | 12 | brk(addr) | |
@@ -62,6 +62,19 @@ kernel reads or writes through it.
 | 79 | getcwd(buf, len) | |
 | 80 | chdir(path) | |
 | 201 | time() | Unix seconds |
+
+## Files
+
+A file opened for writing is kept in a 1 MiB write buffer (4 such files
+open at once across all programs) and written to disk on close, or when
+the program ends for any reason (exit, crash, Ctrl+C, kill). Without
+O_TRUNC the old contents are loaded first; with O_APPEND every write goes
+to the end. Errors: ENOENT (no O_CREAT), EISDIR, ENFILE (no free buffer),
+EFBIG (over 1 MiB). A disk error at close is returned by close.
+
+`/bin/cp from to` and `/bin/tee [-a] file ...` use this. `cp` and `tee`
+alone run the built-in commands; a path (`/bin/cp`, `./prog`) runs a
+program. A program at the end of a pipeline reads the pipe on stdin.
 
 ## Control flow
 
@@ -96,7 +109,6 @@ any single-core machine.
 
 ## Not yet
 
-- Writing files from programs.
 - Pipes between two running programs (pipelines buffer stage by stage).
 - More than one CPU.
 - Programs are soft-float (`x86_64-unknown-none`); SSE is not enabled for

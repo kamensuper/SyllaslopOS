@@ -705,7 +705,7 @@ pub(super) fn run_single(console: &mut Console, services: &Services, text: &str)
     let (name, rest) = text.split_at(end);
     let argument = rest.trim_ascii();
     let Some(command) = REGISTRY.iter().find(|c| c.name.eq_ignore_ascii_case(name)) else {
-        if unix::is_program(name) {
+        if unix::is_program(&console.cwd, name) {
             return unix::run(console, services, text);
         }
         console.log(Tone::Error, format_args!("slc: {name}: command not found"));

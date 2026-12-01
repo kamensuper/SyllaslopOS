@@ -75,6 +75,8 @@ pub mod errno {
     pub const EROFS: i64 = 30;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
+    pub const ENFILE: i64 = 23;
+    pub const EFBIG: i64 = 27;
 }
 
 #[cfg(not(target_os = "none"))]
@@ -108,6 +110,7 @@ pub fn run(
     _cwd: Path,
     _program: &Path,
     _args: &[&[u8]],
+    _stdin: &[u8],
     _sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Ran, &'static str> {
     Err("programs run only inside SyllaslopOS")

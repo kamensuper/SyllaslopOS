@@ -71,7 +71,7 @@ impl Path {
         }
     }
 
-    fn parent(&self) -> Self {
+    pub fn parent(&self) -> Self {
         let mut p = *self;
         p.pop();
         p
@@ -2634,15 +2634,24 @@ fn program_path(c: &Console, name: &str) -> Option<Path> {
     (p.push(b"bin") && p.push(name.as_bytes())).then_some(p)
 }
 
-/// Whether `name` is a program in /bin (for running it without `run`).
-pub fn is_program(name: &str) -> bool {
-    if name.is_empty() || name.contains('/') || name.contains('.') {
-        return false;
-    }
-    let mut p = Path::ROOT;
-    if !(p.push(b"bin") && p.push(name.as_bytes())) {
-        return false;
-    }
+/// Whether `name` is a program: a word naming a file in /bin, or a path
+/// with a `/` (`/bin/cp`, `./hello`) naming a file. Runs without `run`.
+pub fn is_program(cwd: &Path, name: &str) -> bool {
+    let p = if name.contains('/') {
+        match resolve(cwd, name.as_bytes()) {
+            Some(p) => p,
+            None => return false,
+        }
+    } else {
+        if name.is_empty() || name.contains('.') {
+            return false;
+        }
+        let mut p = Path::ROOT;
+        if !(p.push(b"bin") && p.push(name.as_bytes())) {
+            return false;
+        }
+        p
+    };
     matches!(storage::with_fs(|fs| canonical(fs, &p)), Some(Ok((_, e))) if !e.dir)
 }
 
@@ -2654,7 +2663,9 @@ pub fn exec(c: &mut Console, words: &[&str]) -> Change {
     let name = words[0];
     let background = words.len() > 1 && words[words.len() - 1] == "&";
     let words = if background { &words[..words.len() - 1] } else { words };
-    if crate::user::is_async() && c.capture.is_none() {
+    // At the end of a pipeline (input from a pipe) it runs to the end too,
+    // reading that input; otherwise it would wait for typed lines.
+    if crate::user::is_async() && c.capture.is_none() && c.stdin.is_none() {
         let Some(path) = program_path(c, name) else {
             too_long(c, name);
             return Change::Report;
@@ -2681,7 +2692,8 @@ pub fn exec(c: &mut Console, words: &[&str]) -> Change {
     let mut pending = [0u8; LONG];
     let mut len = 0usize;
     let cwd = c.cwd;
-    let result = crate::user::run(cwd, &path, &argv[..words.len()], &mut |bytes| {
+    let stdin = c.stdin.map_or(&b""[..], |i| i.bytes());
+    let result = crate::user::run(cwd, &path, &argv[..words.len()], stdin, &mut |bytes| {
         for &b in bytes {
             if b == b'\n' {
                 show(c, Tone::Text, &pending[..len]);

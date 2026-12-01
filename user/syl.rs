@@ -87,6 +87,27 @@ pub fn open(path: &[u8]) -> i64 {
     with_c_path(path, |p| syscall(nr::OPEN, p, 0, 0), -36)
 }
 
+pub const O_WRONLY: u64 = 1;
+pub const O_RDWR: u64 = 2;
+pub const O_CREAT: u64 = 0x40;
+pub const O_TRUNC: u64 = 0x200;
+pub const O_APPEND: u64 = 0x400;
+
+/// Open with flags (O_*); writes reach the disk on close or exit.
+pub fn open_with(path: &[u8], flags: u64) -> i64 {
+    with_c_path(path, |p| syscall(nr::OPEN, p, flags, 0), -36)
+}
+
+/// Create a file, or empty an existing one, for writing.
+pub fn create(path: &[u8]) -> i64 {
+    open_with(path, O_WRONLY | O_CREAT | O_TRUNC)
+}
+
+/// Open a file for adding to its end, creating it if needed.
+pub fn append(path: &[u8]) -> i64 {
+    open_with(path, O_WRONLY | O_CREAT | O_APPEND)
+}
+
 pub fn close(fd: u64) -> i64 {
     syscall(nr::CLOSE, fd, 0, 0)
 }
@@ -141,7 +162,9 @@ pub fn error(e: i64) -> &'static str {
         21 => "is a folder",
         22 => "invalid argument",
         24 => "too many open files",
-        30 => "read-only (writing files comes later)",
+        23 => "too many files open for writing",
+        27 => "file too large",
+        30 => "read-only file system",
         36 => "name too long",
         38 => "not implemented",
         _ => "error",

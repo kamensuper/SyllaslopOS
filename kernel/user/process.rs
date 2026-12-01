@@ -227,6 +227,70 @@ enum State {
 struct File {
     entry: Entry,
     offset: u32,
+    /// Set for a file opened for writing: its data lives in a write
+    /// buffer until close (or the program's end), then goes to disk.
+    w: Option<Writer>,
+}
+
+#[derive(Clone, Copy)]
+struct Writer {
+    buf: usize,
+    len: usize,
+    append: bool,
+    dir: u32,
+    name: [u8; 96],
+    name_len: usize,
+}
+
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0x40;
+const O_TRUNC: u64 = 0x200;
+const O_APPEND: u64 = 0x400;
+/// Write buffers (files open for writing at once) and their size.
+const WBUFS: usize = 4;
+const WBUF: usize = 1 << 20;
+static mut WBUF_AT: [usize; WBUFS] = [0; WBUFS];
+static mut WBUF_USED: [bool; WBUFS] = [false; WBUFS];
+
+fn wbuf(i: usize) -> &'static mut [u8] {
+    // SAFETY: carved from the arena once; one open file uses it at a time.
+    unsafe { core::slice::from_raw_parts_mut(WBUF_AT[i] as *mut u8, WBUF) }
+}
+
+fn alloc_wbuf() -> Option<usize> {
+    // SAFETY: one CPU.
+    unsafe {
+        let i = (0..WBUFS).find(|&i| !WBUF_USED[i])?;
+        if WBUF_AT[i] == 0 {
+            WBUF_AT[i] = crate::arena::ram().slice::<u8>(WBUF)?.as_mut_ptr() as usize;
+        }
+        WBUF_USED[i] = true;
+        Some(i)
+    }
+}
+
+/// Write a file's buffered data to disk and free its buffer.
+fn flush(w: &Writer) -> i64 {
+    let data = &wbuf(w.buf)[..w.len];
+    let done = storage::with_fs(|fs| fs.write_file(w.dir, &w.name[..w.name_len], data).map(|_| ()));
+    // SAFETY: one CPU.
+    unsafe { WBUF_USED[w.buf] = false };
+    match done {
+        None => -EIO,
+        Some(Err(e)) => errno_of(e),
+        Some(Ok(())) => 0,
+    }
+}
+
+/// Close every file of a program (writing out what it wrote).
+fn close_all(p: &mut Process) {
+    for f in p.files.iter_mut() {
+        if let Some(File { w: Some(w), .. }) = f {
+            flush(w);
+        }
+        *f = None;
+    }
 }
 
 struct Process {
@@ -480,18 +544,19 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 p.space.read(b, &mut p.out[at..at + n]);
                 p.out_len += n;
                 n as i64
-            } else if file(p, a).is_some() {
-                -EROFS
             } else {
-                -EBADF
+                write_file(p, a, b, c)
             }
         }
         nr::OPEN => open(p, a, b),
         nr::CLOSE => match a {
             0..=2 => 0,
             fd if file(p, fd).is_some() => {
-                p.files[(fd - 3) as usize] = None;
-                0
+                let f = p.files[(fd - 3) as usize].take();
+                match f.and_then(|f| f.w) {
+                    Some(w) => flush(&w),
+                    None => 0,
+                }
             }
             _ => -EBADF,
         },
@@ -502,7 +567,7 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             let base = match c {
                 0 => 0,
                 1 => i64::from(file.offset),
-                2 => i64::from(file.entry.size),
+                2 => file.w.map_or(i64::from(file.entry.size), |w| w.len as i64),
                 _ => return -EINVAL,
             };
             let to = base.saturating_add(b as i64);
@@ -594,26 +659,98 @@ fn user_path(p: &Process, va: u64) -> Result<Path, i64> {
 }
 
 fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
-    if flags != 0 {
-        return -EROFS; // reading only, for now
-    }
     let path = match user_path(p, va) {
         Ok(path) => path,
         Err(e) => return e,
     };
-    let entry = match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+    let Some(slot) = p.files.iter().position(Option::is_none) else {
+        return -EMFILE;
+    };
+    if flags & (O_WRONLY | O_RDWR) == 0 {
+        if flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
+            return -EINVAL;
+        }
+        let entry = match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+            None => return -EIO,
+            Some(Err(e)) => return errno_of(e),
+            Some(Ok((_, e))) if e.dir => return -EISDIR,
+            Some(Ok((_, e))) => e,
+        };
+        p.files[slot] = Some(File { entry, offset: 0, w: None });
+        return slot as i64 + 3;
+    }
+    let name = path.name();
+    if name.is_empty() || name.len() > 96 {
+        return -ENAMETOOLONG;
+    }
+    let found = storage::with_fs(|fs| -> Result<(Entry, Option<Entry>), Error> {
+        let (_, dir) = unix::canonical(fs, &path.parent())?;
+        if !dir.dir {
+            return Err(Error::NotADirectory);
+        }
+        match fs.find(dir.cluster, name) {
+            Ok(e) => Ok((dir, Some(e))),
+            Err(Error::NotFound) => Ok((dir, None)),
+            Err(e) => Err(e),
+        }
+    });
+    let (dir, old) = match found {
         None => return -EIO,
         Some(Err(e)) => return errno_of(e),
-        Some(Ok((_, e))) if e.dir => return -EISDIR,
-        Some(Ok((_, e))) => e,
+        Some(Ok(v)) => v,
     };
-    match p.files.iter().position(Option::is_none) {
-        Some(i) => {
-            p.files[i] = Some(File { entry, offset: 0 });
-            i as i64 + 3
-        }
-        None => -EMFILE,
+    match old {
+        Some(e) if e.dir => return -EISDIR,
+        None if flags & O_CREAT == 0 => return -ENOENT,
+        _ => {}
     }
+    let Some(buf) = alloc_wbuf() else {
+        return -ENFILE;
+    };
+    let mut w = Writer { buf, len: 0, append: flags & O_APPEND != 0, dir: dir.cluster, name: [0; 96], name_len: name.len() };
+    w.name[..name.len()].copy_from_slice(name);
+    // Without O_TRUNC the old contents stay, to be overwritten or added to.
+    if let Some(e) = old.filter(|_| flags & O_TRUNC == 0) {
+        if e.size as usize > WBUF {
+            // SAFETY: one CPU.
+            unsafe { WBUF_USED[buf] = false };
+            return -EFBIG;
+        }
+        let got = storage::with_fs(|fs| fs.read(&e, 0, &mut wbuf(buf)[..e.size as usize]));
+        w.len = match got {
+            Some(Ok(n)) => n,
+            _ => {
+                // SAFETY: one CPU.
+                unsafe { WBUF_USED[buf] = false };
+                return -EIO;
+            }
+        };
+    }
+    let offset = if w.append { w.len as u32 } else { 0 };
+    p.files[slot] = Some(File { entry: old.unwrap_or(dir), offset, w: Some(w) });
+    slot as i64 + 3
+}
+
+/// `write` to a file opened for writing: into its buffer at the offset.
+fn write_file(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
+    if !p.space.check(va, len, false) {
+        return -EFAULT;
+    }
+    let Some(i) = fd.checked_sub(3).map(|i| i as usize).filter(|&i| i < FILES) else {
+        return -EBADF;
+    };
+    let Some(File { offset, w: Some(mut w), entry }) = p.files[i] else {
+        return -EBADF;
+    };
+    let at = if w.append { w.len } else { offset as usize };
+    let n = (len as usize).min(WBUF - at.min(WBUF));
+    if n == 0 && len > 0 {
+        return -EFBIG;
+    }
+    p.space.read(va, &mut wbuf(w.buf)[at..at + n]);
+    w.len = w.len.max(at + n);
+    p.files[i] = Some(File { entry, offset: (at + n) as u32, w: Some(w) });
+    n as i64
 }
 
 fn read(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
@@ -629,7 +766,23 @@ fn read(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
             p.in_len -= n;
             return n as i64;
         }
-        if p.eof || p.owner == 255 {
+        if p.owner == 255 {
+            // Run synchronously: input is the pipe in front of it, if any.
+            // SAFETY: set by `run` for this program's whole life; one CPU.
+            let (at, total, pos) = unsafe { SYNC_IN };
+            let n = (len as usize).min(total - pos);
+            if !p.space.check(va, n as u64, true) {
+                return -EFAULT;
+            }
+            if n > 0 {
+                // SAFETY: the caller's input stays put while `run` runs.
+                let src = unsafe { core::slice::from_raw_parts((at + pos) as *const u8, n) };
+                p.space.write(va, src);
+                unsafe { SYNC_IN.2 += n };
+            }
+            return n as i64;
+        }
+        if p.eof {
             return 0; // end of input
         }
         return WAIT_INPUT;
@@ -643,6 +796,14 @@ fn read(p: &mut Process, fd: u64, va: u64, len: u64) -> i64 {
     let Some(mut f) = p.files[i] else {
         return -EBADF;
     };
+    if let Some(w) = f.w {
+        let from = (f.offset as usize).min(w.len);
+        let n = (len as usize).min(w.len - from);
+        p.space.write(va, &wbuf(w.buf)[from..from + n]);
+        f.offset += n as u32;
+        p.files[i] = Some(f);
+        return n as i64;
+    }
     let mut done = 0u64;
     let mut chunk = [0u8; 512];
     while done < len {
@@ -769,10 +930,10 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
 
 fn release(slot: usize) {
     let p = &mut procs()[slot];
+    close_all(p);
     if let Some(f) = frames() {
         p.space.destroy(f);
     }
-    p.files = [None; FILES];
     p.state = State::Free;
 }
 
@@ -912,11 +1073,22 @@ pub fn hz() -> u32 {
 /// Run the program at `program` with `args` (args[0] is its name) until
 /// it ends, passing what it writes to `sink` (pipelines and the text
 /// console use this; it does not share the CPU with the desktop).
-pub fn run(cwd: Path, program: &Path, args: &[&[u8]], sink: &mut dyn FnMut(&[u8])) -> Result<Ran, &'static str> {
+/// Standard input of the program `run` is running: address, length, read.
+static mut SYNC_IN: (usize, usize, usize) = (0, 0, 0);
+
+pub fn run(
+    cwd: Path,
+    program: &Path,
+    args: &[&[u8]],
+    stdin: &[u8],
+    sink: &mut dyn FnMut(&[u8]),
+) -> Result<Ran, &'static str> {
     if is_async() {
         init_preemption();
     }
     let slot = create(cwd, program, args, 255, false)?;
+    // SAFETY: one CPU; cleared below before `stdin` goes away.
+    unsafe { SYNC_IN = (stdin.as_ptr() as usize, stdin.len(), 0) };
     let outcome = loop {
         let why = step(slot);
         let p = &mut procs()[slot];
@@ -930,6 +1102,8 @@ pub fn run(cwd: Path, program: &Path, args: &[&[u8]], sink: &mut dyn FnMut(&[u8]
             _ => break Outcome::Faulted,
         }
     };
+    // SAFETY: one CPU.
+    unsafe { SYNC_IN = (0, 0, 0) };
     let p = &procs()[slot];
     let ran = Ran { pid: p.pid, outcome, message: p.message, len: p.message_len };
     release(slot);
