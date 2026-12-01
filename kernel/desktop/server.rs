@@ -776,6 +776,15 @@ impl Server {
                 }
                 self.open_into(other, services, fx);
             }
+            Reply::OpenNew(other) => {
+                self.damage_content(program);
+                self.open_window(other, true, services, fx);
+                // All its windows were up: the first one shows it instead.
+                if self.apps.take_pending_view() {
+                    self.damage_content(Win { program: other, inst: 0 });
+                    self.open_into(other, services, fx);
+                }
+            }
         }
     }
 

@@ -15,7 +15,7 @@ pub const MAX_W: u32 = 1024;
 pub const MAX_H: u32 = 768;
 const FILE_MAX: usize = 4 << 20;
 const SCRATCH_MAX: usize = 6 << 20;
-const PIXELS: usize = (MAX_W * MAX_H * 3) as usize;
+pub const PIXELS: usize = (MAX_W * MAX_H * 3) as usize;
 const BAR: u32 = 34;
 const STATUS: u32 = 22;
 /// Where "Set as wallpaper" remembers the picture for the next boot.
@@ -83,6 +83,9 @@ pub struct Viewer {
     pan: (u32, u32),
     /// The Open panel.
     chooser: Chooser,
+    /// This window's decoded picture (PIXELS bytes in the arena); 0: the
+    /// first window's, in the static buffers.
+    img: usize,
 }
 
 /// The picture files the Viewer can read.
@@ -178,7 +181,33 @@ pub fn decode(data: &[u8], scratch: &mut [u8], image: &mut [u8]) -> Result<((u32
 
 impl Viewer {
     pub const fn new() -> Self {
-        Self { path: [0; 256], path_len: 0, size: (0, 0), original: (0, 0), kind: None, message: "Press Ctrl+O (or the Open button) to open a PNG, JPEG or PPM picture.", fit: true, pan: (0, 0), chooser: Chooser::new(PICTURES) }
+        Self { path: [0; 256], path_len: 0, size: (0, 0), original: (0, 0), kind: None, message: "Press Ctrl+O (or the Open button) to open a PNG, JPEG or PPM picture.", fit: true, pan: (0, 0), chooser: Chooser::new(PICTURES), img: 0 }
+    }
+
+    /// A Viewer for a second (third, ...) window, decoding into `image`.
+    pub fn with_image(image: &'static mut [u8]) -> Self {
+        let mut v = Self::new();
+        if image.len() >= PIXELS {
+            v.img = image.as_mut_ptr() as usize;
+        }
+        v
+    }
+
+    /// Back to an empty window, keeping its picture memory.
+    pub fn reset(&mut self) {
+        let img = self.img;
+        *self = Self::new();
+        self.img = img;
+    }
+
+    fn image(&self) -> &'static mut [u8] {
+        if self.img != 0 {
+            // SAFETY: PIXELS bytes of arena memory owned by this window.
+            unsafe { core::slice::from_raw_parts_mut(self.img as *mut u8, PIXELS) }
+        } else {
+            // SAFETY: one desktop thread; the static picture of window 1.
+            unsafe { &mut (*core::ptr::addr_of_mut!(BUFFERS)).image[..] }
+        }
     }
 
     pub fn path(&self) -> &[u8] {
@@ -214,7 +243,7 @@ impl Viewer {
             Some(Err(e)) => return self.message = e,
             None => return self.message = "There is no disk to read pictures from.",
         };
-        match decode(&b.file[..len], &mut b.scratch, &mut b.image) {
+        match decode(&b.file[..len], &mut b.scratch, self.image()) {
             Ok((size, original, kind)) => {
                 self.size = size;
                 self.original = original;
@@ -232,7 +261,7 @@ impl Viewer {
         }
         let b = buffers();
         let n = (self.size.0 * self.size.1 * 3) as usize;
-        b.wall[..n].copy_from_slice(&b.image[..n]);
+        b.wall[..n].copy_from_slice(&self.image()[..n]);
         b.wall_size = self.size;
         let path = self.path();
         storage::with_fs(|fs| {
@@ -412,7 +441,7 @@ impl Viewer {
         let clip = painter.clip.intersect(area);
         let mut row = [Color(0, 0, 0); 256];
         let place = self.placement(area);
-        let b = buffers();
+        let image = self.image();
         for y in clip.y..clip.bottom() {
             let mut x = clip.x;
             while x < clip.right() {
@@ -424,7 +453,7 @@ impl Viewer {
                         let sx = (dx as u64 * self.size.0 as u64 / place.2 as u64) as u32;
                         let sy = (dy as u64 * self.size.1 as u64 / place.3 as u64) as u32;
                         let at = ((sy * self.size.0 + sx) * 3) as usize;
-                        Color(b.image[at], b.image[at + 1], b.image[at + 2])
+                        Color(image[at], image[at + 1], image[at + 2])
                     } else if ((px / 12) + (py / 12)) % 2 == 0 {
                         Color(40, 40, 46)
                     } else {
