@@ -786,6 +786,10 @@ fn park(p: &mut Process, frame: &Frame) -> ! {
 extern "C" fn syllaslop_syscall(frame: &mut Frame) {
     let p = proc();
     if crate::smp::cpu() != 0 {
+        if let Some(r) = fast_call(p, frame) {
+            frame.rax = r as u64;
+            return;
+        }
         // On an AP: hand the call to the BSP, which owns all kernel state.
         p.frame = *frame;
         p.state = State::Syscall;
@@ -794,6 +798,39 @@ extern "C" fn syllaslop_syscall(frame: &mut Frame) {
     }
     let result = dispatch(p, frame);
     frame.rax = result as u64;
+}
+
+/// The calls an AP serves itself: they touch only the running slot,
+/// which this CPU holds. None: forward to the BSP.
+fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
+    let (a, b, c) = (f.rdi, f.rsi, f.rdx);
+    match f.rax {
+        nr::GETPID => Some(i64::from(p.pid)),
+        nr::YIELD => {
+            // Give the CPU up: back to the AP's loop, Runnable.
+            p.frame = *f;
+            p.frame.rax = 0;
+            // SAFETY: on this CPU's program kernel stack.
+            unsafe { leave(PARKED) }
+        }
+        // Terminal output goes to the slot's buffer; the BSP drains it
+        // when the slot comes back. A full buffer is the BSP's to handle.
+        nr::WRITE if a == 2 || (a == 1 && p.pout == NO_PIPE) => {
+            if !p.space.check(b, c, false) {
+                return Some(-EFAULT);
+            }
+            let room = OUT - p.out_len;
+            if c > 0 && room == 0 {
+                return None;
+            }
+            let n = (c as usize).min(room);
+            let at = p.out_len;
+            p.space.read(b, &mut p.out[at..at + n]);
+            p.out_len += n;
+            Some(n as i64)
+        }
+        _ => None,
+    }
 }
 
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
