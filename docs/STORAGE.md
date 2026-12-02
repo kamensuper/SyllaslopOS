@@ -1,110 +1,90 @@
-# SyllaslopOS storage contract
+# SyllaslopOS storage: what is guaranteed today
 
-This document is the authoritative definition of what a "completed write"
-means in SyllaslopOS and what the system guarantees after one.  It also
-describes the atomic-save pattern used by the editor and the file manager.
+Status: DRAFT for review. Every statement below was read from
+`kernel/user/process.rs`, `kernel/storage/fat.rs` or `kernel/storage/ata.rs`
+on the `renaissance` branch, except the items under "Not yet checked".
 
----
+## How a write reaches the disk
 
-## Background: how writes work today
+A file opened for writing gets one of 4 write buffers of 1 MiB
+(`WBUFS`, `WBUF` in `process.rs`). `write` copies into the buffer.
+Nothing reaches the disk until `flush`, which calls
+`Fs::write_file(dir, name, data)`.
 
-A file opened with `O_WRONLY` or `O_RDWR` is assigned one of four 1 MiB
-kernel write buffers (`kernel/user/process.rs`, `WBUFS = 4`).  Writes
-(`syscall 1 / nr::WRITE`) copy data into that buffer.  The buffer reaches
-the disk in one of these situations:
+`close(fd)` calls `flush` and returns its result: 0 on success, or an
+errno (`-EIO`, `Full`, and so on) if the disk write failed.
 
-| Trigger | Where |
-|---|---|
-| Program calls `close(fd)` | `dispatch` → `nr::CLOSE` → `flush(w)` |
-| Program calls `exit` | `leave(EXITED)` → cleanup path |
-| Program faults (page fault, GPF, divide by zero, …) | fault handler → cleanup |
-| Program is killed with `kill PID` or Ctrl+C | `kill` path → `close_all` |
+`close_all` (run for a program's remaining files) also calls `flush`,
+but it **ignores the result**. A disk error on that path is silent.
 
-`flush` calls `fat::Fs::write_file`, which writes new clusters to disk and
-then updates the directory entry.  It calls `ata::Ata::write` for every
-sector, which issues a `FLUSH CACHE` command (`0xe7`) after the data
-write so the drive's internal write cache is committed.
+## What `write_file` does when the file already exists
 
----
+In order (`fat.rs`):
 
-## The completed-write contract
+1. `write_chain` allocates and writes a complete new cluster chain.
+2. The directory entry is rewritten to point at the new chain and size.
+3. The old chain is freed.
 
-**A write is completed when `close(fd)` returns a non-negative value.**
+So the old file stays whole until step 2. A power cut before step 2
+leaves the old file intact. A power cut between 2 and 3 leaves the new
+file intact and leaks the old clusters. Both outcomes are whole files.
 
-That means:
+## Proposed definition of "completed write"
 
-1. All bytes written between `open` and `close` are on the ATA medium.
-2. The FAT directory entry points to the new content.
-3. A sudden power loss after `close` returns cannot corrupt the written
-   data or leave the file in a partially-updated state.
+A write is completed when `close(fd)` returns a value >= 0. After that:
 
-**What is not guaranteed:**
+- the new data and the directory entry are on the ATA medium (the driver
+  issues FLUSH CACHE, `0xe7`, after each sector write);
+- the file is whole: either all of the new content or, if the disk
+  reported an error, an error code from `close`.
 
-- An interrupted `close` (power loss during `flush`) may leave the file in
-  one of two states: the old content (if the directory entry was not yet
-  updated) or the new content (if it was).  It will not leave a truncated
-  or mixed result, because `write_file` writes the full new cluster chain
-  before updating the directory entry.
-- There is no fsync.  A program that wants a mid-session checkpoint must
-  close and reopen the file.
-- Write buffers are shared across all programs (four at once).  `open` for
-  writing returns `ENFILE` when all four are in use.
-- Files larger than 1 MiB cannot be written (`EFBIG`).
+Nothing else is promised. In particular, data a program wrote but did
+not `close` is not "completed" (see the next section).
 
----
+## Known gaps (found by reading the code)
 
-## FAT32 and "atomic rename"
+1. **Silent loss on exit paths.** `close_all` drops the `flush` result.
+2. **A killed writer may replace the file with partial data.**
+   `usermode.md` says a buffered file is written when the program ends
+   for any reason, including kill. If a program is killed between two
+   `write` calls, the partial buffer is flushed over the original. This
+   is the main way a routine edit can lose data, and the
+   temp-file approach exists to close it.
+3. **Leaked clusters on error.** `write_chain` returns `Io` without
+   freeing the chain it already allocated (it only frees on `Full`).
+   `write_file` also leaks the new chain if the directory update fails.
+4. **The two FAT copies are written one after the other** (`fat_set`).
+   A power cut between them leaves the copies different.
+5. **No `rename` and no `fsync`.**
 
-FAT32 has no atomic rename operation.  The safe-save pattern used by the
-editor and file manager works as follows:
+## Safe save: what is and is not possible now
 
-```
-1.  Write the new content to   <target>.slctmp   (temp file, same folder).
-2.  Verify close() returned >= 0.
-3.  Remove the original         <target>          if it exists.
-4.  Rename (not yet available)  <target>.slctmp   to  <target>.
-```
+Writing a temp file in the same folder protects the original from
+gap 2: a kill mid-save only damages the temp file. The missing piece is
+the last step. Without a `rename` call, publishing the temp file means
+copying it over the target, which brings gap 2 back for the copy.
 
-Until a kernel `rename` syscall exists, step 4 is done by reading the temp
-file back and writing it under the final name, then removing the temp file.
-This is slower but gives the same safety property: at every point either
-the old file or the new file is complete on disk.  A partial failure leaves
-`<target>.slctmp` on disk, which the editor will offer to recover on next
-open (0.5 work).
+So the editor change should wait for a kernel `rename` (change the name
+in the directory entry; a single sector write for a short name). That
+is critical-tier work in `kernel/user/process.rs` and
+`kernel/storage/fat.rs` and needs the owner's approval.
 
-**What the pattern guarantees:**
+## Not yet checked
 
-- If the program is killed or crashes before step 2, the original file is
-  intact.
-- If the program is killed or crashes after step 2 but before step 4
-  completes, `<target>.slctmp` exists with the new content and the original
-  may or may not be present.  Neither is truncated.
-- After step 4 completes, only the new file exists and it is complete.
+- Which code calls `close_all` on kill, fault and exit.
+- Whether `open` without `O_TRUNC` can fail halfway through loading the
+  old contents.
+- Whether `syl::write_all` issues one `write` or several. If one, the
+  kill window in gap 2 is already small.
+- Whether `/bin/files` writes files at all (it copies through `cp`).
 
----
+## Proposed order of work
 
-## CI assertion (issue #15 / #18)
-
-The crash-safety test (`make test-storage-crash`, not yet implemented) will:
-
-1. Open a file for writing.
-2. Write 128 KiB of a known pattern.
-3. Kill the writer process mid-write (before close).
-4. Mount the FAT image in the host and verify:
-   - The file is either absent or contains the previous content in full.
-   - No truncated or zero-filled version exists.
-
-This test covers the kernel flush-on-crash path, not the atomic-save
-pattern (that path is exercised by the editor's own save test).
-
----
-
-## Limitations to fix in later releases
-
-| Limitation | Target |
-|---|---|
-| No `rename` syscall; safe-save uses copy+delete | 0.5 |
-| No `fsync` syscall | 0.5 |
-| Four write-buffer limit (ENFILE on the fifth writer) | 0.5 |
-| 1 MiB per-file maximum (EFBIG) | 0.7 |
-| No journal or log; two-phase write failure leaves `.slctmp` | 1.0 |
+1. Return the `flush` result from `close_all` where a caller can use it,
+   and log it otherwise. Small, kernel tier.
+2. Free the allocated chain on every error path in `write_chain` and
+   `write_file`. Unit-testable on the host with `RamDisk`.
+3. Add a `rename(from, to)` syscall.
+4. Switch `/bin/edit` to temp file plus `rename`.
+5. Add a host test that kills a writer between two `write` calls and
+   checks the original file.
