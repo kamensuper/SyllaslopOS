@@ -39,8 +39,11 @@ QEMU_FLAGS = -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
 WIDE_PROFILES := 720 900 1080
+# Widescreen profiles checked by `make test-profiles`: GRUB entry suffix and
+# the resolution the desktop must report. 1080p stays manual for now.
+PROFILE_MODES := 720=1280x720x32 900=1600x900x32
 
-.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop run-desktop-720 run-desktop-900 run-desktop-1080 run-fullscreen-900 run-fullscreen-1080 debug clean
+.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop test-profiles run run-serial run-desktop run-desktop-720 run-desktop-900 run-desktop-1080 run-fullscreen-900 run-fullscreen-1080 debug clean
 all: $(ISO)
 
 $(BUILD):
@@ -184,6 +187,19 @@ test-desktop:
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 	$(ANNOTATE) --title desktop-check-smp2 -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop-smp2" --iso "$(BUILD)/desktop/syllaslopos.iso" \
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
+
+# Boot each widescreen GRUB entry on the 256M machine and check the desktop
+# reports, and the screendump has, the requested resolution. Not part of
+# test-console or ci.yml yet: run it by hand until the profiles are verified.
+test-profiles:
+	@set -e; for entry in $(PROFILE_MODES); do \
+		name=$${entry%%=*}; mode=$${entry#*=}; \
+		$(MAKE) BUILD="$(BUILD)/desktop$$name" GRUB_DEFAULT=desktop$$name all; \
+		$(ANNOTATE) --title profile-check-$$name -- $(PYTHON) tools/profile-check.py \
+			--output "$(BUILD)/screens-desktop$$name" --iso "$(BUILD)/desktop$$name/syllaslopos.iso" \
+			--disk "$(BUILD)/desktop$$name/disk.img" --resolution $$mode --memory "$(QEMU_MEMORY)" \
+			--qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)"); \
+	done
 
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio
