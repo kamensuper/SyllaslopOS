@@ -11,10 +11,14 @@ QEMU_DISPLAY ?= gtk
 KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/user/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
-QEMU_MEMORY ?= 128M
-# The widescreen run targets use this instead: a 1080p back buffer plus one
-# full-screen application surface is about 16 MiB before anything else.
-QEMU_MEMORY_WIDE ?= 256M
+# Interactive targets get 256M: a 1080p back buffer plus one full-screen
+# application surface is about 16 MiB before anything else. 256M is also the
+# identity-mapped limit (MAPPED_RAM in kernel/bootinfo.rs), so do not raise it
+# without changing the boot tables.
+QEMU_MEMORY ?= 256M
+# `make test` and tools/console-check.py stay on the low-memory machine so
+# that path keeps being tested.
+QEMU_MEMORY_TEST ?= 128M
 PYTHON ?= python3
 # Freedoom Phase 1, fetched once and shared by every image and the host tests.
 WAD ?= build/cache/freedoom1.wad
@@ -27,7 +31,8 @@ ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
 DISK := $(BUILD)/disk.img
 IMAGE_DATE := 2025010100000000
-QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
+# Recursive (=), so a target-specific QEMU_MEMORY (see `test`) takes effect.
+QEMU_FLAGS = -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic user,model=e1000 \
 	-drive file="$(DISK)",format=raw,if=ide,index=0 -device AC97,audiodev=snd -audiodev none,id=snd \
 	-no-reboot
@@ -131,6 +136,8 @@ check: $(KERNEL)
 	$(GRUB_FILE) --is-x86-multiboot2 "$(KERNEL)"
 	readelf -h -lW "$(KERNEL)"
 
+# CI boots the low-memory machine (QEMU_MEMORY_TEST), not the 256M default.
+test: QEMU_MEMORY := $(QEMU_MEMORY_TEST)
 test: check $(ISO)
 	sha256sum "$(KERNEL)" "$(ISO)"
 	$(PYTHON) tools/boot-check.py "$(BUILD)/boot.log" -- $(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)
@@ -189,20 +196,19 @@ run-desktop:
 
 # Widescreen desktop in a normal QEMU window: make run-desktop-900
 # (also -720 and -1080). Each profile has its own build folder because the
-# GRUB default is baked into the ISO; the 256M machine is set here only, so
-# the 128M test machine used by CI is unchanged.
+# GRUB default is baked into the ISO.
 run-desktop-720 run-desktop-900 run-desktop-1080: run-desktop-%:
-	$(MAKE) BUILD="$(BUILD)/desktop$*" GRUB_DEFAULT=desktop$* QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" run
+	$(MAKE) BUILD="$(BUILD)/desktop$*" GRUB_DEFAULT=desktop$* run
 
 # Fullscreen host window. Host fullscreen and guest resolution are separate:
 # a fullscreen window around a guest smaller than the monitor is scaled, which
 # softens the pixels. Use -1080 on a 1920x1080 monitor for a 1:1 image and
 # -900 for development on a larger or HiDPI screen.
 run-fullscreen-900:
-	$(MAKE) BUILD="$(BUILD)/desktop900" GRUB_DEFAULT=desktop900 QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" QEMU_DISPLAY=gtk,full-screen=on run
+	$(MAKE) BUILD="$(BUILD)/desktop900" GRUB_DEFAULT=desktop900 QEMU_DISPLAY=gtk,full-screen=on run
 
 run-fullscreen-1080:
-	$(MAKE) BUILD="$(BUILD)/desktop1080" GRUB_DEFAULT=desktop1080 QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" QEMU_DISPLAY=gtk,full-screen=on run
+	$(MAKE) BUILD="$(BUILD)/desktop1080" GRUB_DEFAULT=desktop1080 QEMU_DISPLAY=gtk,full-screen=on run
 
 debug: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS) -S -gdb tcp:127.0.0.1:1234
