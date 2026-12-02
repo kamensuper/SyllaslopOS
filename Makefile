@@ -12,6 +12,9 @@ KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/user/*.rs kernel/console/*.rs ker
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
+# The widescreen run targets use this instead: a 1080p back buffer plus one
+# full-screen application surface is about 16 MiB before anything else.
+QEMU_MEMORY_WIDE ?= 256M
 PYTHON ?= python3
 # Freedoom Phase 1, fetched once and shared by every image and the host tests.
 WAD ?= build/cache/freedoom1.wad
@@ -30,7 +33,9 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio
 
-.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+WIDE_PROFILES := 720 900 1080
+
+.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop run-desktop-720 run-desktop-900 run-desktop-1080 run-fullscreen-900 run-fullscreen-1080 debug clean
 all: $(ISO)
 
 $(BUILD):
@@ -113,9 +118,9 @@ $(ISO): $(KERNEL) $(DISK) $(BUILD)/bin.stamp boot/grub/grub.cfg Makefile | wad
 		trap 'rm -rf "$$stage"' EXIT; \
 		mkdir -p "$$stage/root/boot/grub"; \
 		cp "$(KERNEL)" "$$stage/root/boot/kernel.elf"; \
-		if [ "$(GRUB_DEFAULT)" = desktop ] && [ -f "$(WAD)" ]; then \
-			cp "$(WAD)" "$$stage/root/boot/doom.wad"; fi; \
-		case "$(GRUB_DEFAULT)" in console|compact|desktop|serial) ;; *) exit 2;; esac; \
+		case "$(GRUB_DEFAULT)" in desktop|desktop720|desktop900|desktop1080) \
+			if [ -f "$(WAD)" ]; then cp "$(WAD)" "$$stage/root/boot/doom.wad"; fi;; esac; \
+		case "$(GRUB_DEFAULT)" in console|compact|desktop|desktop720|desktop900|desktop1080|serial) ;; *) exit 2;; esac; \
 		sed 's/@GRUB_DEFAULT@/$(GRUB_DEFAULT)/' boot/grub/grub.cfg > "$$stage/root/boot/grub/grub.cfg"; \
 		LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1735689600 $(GRUB_MKRESCUE) \
 			-d "$(GRUB_PLATFORM)" -o "$$stage/boot.iso" "$$stage/root" \
@@ -181,6 +186,23 @@ run-serial: $(ISO)
 
 run-desktop:
 	$(MAKE) BUILD="$(BUILD)/desktop" GRUB_DEFAULT=desktop run
+
+# Widescreen desktop in a normal QEMU window: make run-desktop-900
+# (also -720 and -1080). Each profile has its own build folder because the
+# GRUB default is baked into the ISO; the 256M machine is set here only, so
+# the 128M test machine used by CI is unchanged.
+run-desktop-720 run-desktop-900 run-desktop-1080: run-desktop-%:
+	$(MAKE) BUILD="$(BUILD)/desktop$*" GRUB_DEFAULT=desktop$* QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" run
+
+# Fullscreen host window. Host fullscreen and guest resolution are separate:
+# a fullscreen window around a guest smaller than the monitor is scaled, which
+# softens the pixels. Use -1080 on a 1920x1080 monitor for a 1:1 image and
+# -900 for development on a larger or HiDPI screen.
+run-fullscreen-900:
+	$(MAKE) BUILD="$(BUILD)/desktop900" GRUB_DEFAULT=desktop900 QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" QEMU_DISPLAY=gtk,full-screen=on run
+
+run-fullscreen-1080:
+	$(MAKE) BUILD="$(BUILD)/desktop1080" GRUB_DEFAULT=desktop1080 QEMU_MEMORY="$(QEMU_MEMORY_WIDE)" QEMU_DISPLAY=gtk,full-screen=on run
 
 debug: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS) -S -gdb tcp:127.0.0.1:1234
