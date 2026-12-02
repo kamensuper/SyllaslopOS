@@ -1,16 +1,23 @@
 mod commands;
+pub use commands::sync_result;
 mod numbers;
 mod screen;
 mod state;
+pub mod unix;
 
 use crate::bootinfo::BootInfo;
 use crate::graphics::Framebuffer;
 use crate::input::{Key, Keyboard, SerialKeys};
 use crate::serial::Com1;
 
-use commands::Services;
 use screen::Screen;
-use state::{Change, Console, Line, Tone, View};
+
+// The desktop hosts this console in its Terminal window, reuses its
+// commands in System Monitor and Appearance, and its evaluator in
+// Calculator.
+pub(crate) use commands::{run as execute, Services, VERSION};
+pub(crate) use numbers::evaluate;
+pub(crate) use state::{Change, Console, Line, Tap, Theme, Tone, View, SCROLLBACK};
 
 pub fn run(
     mut serial: Com1,
@@ -116,7 +123,8 @@ pub fn run(
     }
 }
 
-fn report(serial: &mut Com1, console: &Console) {
+/// Mirror the lines a change produced to COM1.
+pub(crate) fn report(serial: &mut Com1, console: &Console) {
     serial.write(b"\r\x1b[2K");
     if console.view.searchable() && !console.filter.bytes().is_empty() {
         message(
@@ -147,7 +155,8 @@ fn report(serial: &mut Com1, console: &Console) {
     }
 }
 
-fn serial_prompt(serial: &mut Com1, console: &Console) {
+/// Redraw the COM1 prompt line for the console's current view.
+pub(crate) fn serial_prompt(serial: &mut Com1, console: &Console) {
     serial.write(b"\r\x1b[2K");
     let edit = match console.view {
         View::Activity => {

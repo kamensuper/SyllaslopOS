@@ -1,5 +1,8 @@
 //! Bounded views over the GRUB Multiboot2 handoff.
-const BOOT_WINDOW: u64 = 32 * 1024 * 1024;
+/// Physical memory the boot stub identity-maps (and maps at the kernel
+/// base): 0-256 MiB in 2 MiB pages.
+pub const MAPPED_RAM: u64 = 256 * 1024 * 1024;
+const BOOT_WINDOW: u64 = MAPPED_RAM;
 const MAX_INFO_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +33,14 @@ pub struct Region {
     pub start: u64,
     pub end: u64,
     pub kind: u32,
+}
+
+/// A file GRUB loaded beside the kernel with `module2`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Module<'a> {
+    pub start: u64,
+    pub end: u64,
+    pub name: &'a str,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +93,57 @@ impl<'a> BootInfo<'a> {
         self.data.len()
     }
 
+    /// Every tag's kind and payload, in order.
+    fn tags(&self) -> impl Iterator<Item = (u32, &'a [u8])> + 'a {
+        let mut remaining: &'a [u8] = &self.data[8..];
+        core::iter::from_fn(move || {
+            let code = word(remaining, 0)?;
+            let size = word(remaining, 4)? as usize;
+            if code == 0 || size < 8 || size > remaining.len() {
+                return None;
+            }
+            let payload = &remaining[8..size];
+            remaining = remaining.get((size + 7) & !7..).unwrap_or(&[]);
+            Some((code, payload))
+        })
+    }
+
+    /// The module whose command line starts with `name`, if GRUB loaded
+    /// one inside the mapped window.
+    pub fn module(&self, name: &str) -> Option<Module<'a>> {
+        self.tags().filter(|&(kind, _)| kind == 3).find_map(|(_, raw)| {
+            let start = u64::from(word(raw, 0)?);
+            let end = u64::from(word(raw, 4)?);
+            let text = raw.get(8..)?;
+            let len = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+            let line = core::str::from_utf8(&text[..len]).ok()?;
+            let ok = line.split_ascii_whitespace().next() == Some(name);
+            (ok && start < end && end <= MAPPED_RAM).then_some(Module { start, end, name: line })
+        })
+    }
+
+    /// The end of the boot information blob itself.
+    pub fn end(&self) -> u64 {
+        self.phys + self.data.len() as u64
+    }
+
+    /// The largest stretch of usable RAM between `floor` and `ceiling`.
+    pub fn free_span(&self, floor: u64, ceiling: u64) -> Option<(u64, u64)> {
+        let mut best: Option<(u64, u64)> = None;
+        for region in self.regions()? {
+            let region = region?;
+            if region.kind != 1 {
+                continue;
+            }
+            let start = region.start.max(floor);
+            let end = region.end.min(ceiling);
+            if start < end && best.is_none_or(|(s, e)| end - start > e - s) {
+                best = Some((start, end));
+            }
+        }
+        best
+    }
+
     fn tag(&self, kind: u32) -> Option<&'a [u8]> {
         let mut remaining = &self.data[8..];
         while !remaining.is_empty() {
@@ -93,6 +155,11 @@ impl<'a> BootInfo<'a> {
             remaining = &remaining[(size + 7) & !7..];
         }
         None
+    }
+
+    /// GRUB's copy of the ACPI RSDP (tag 15, else 14), if it gave one.
+    pub fn rsdp(&self) -> Option<&'a [u8]> {
+        self.tag(15).or_else(|| self.tag(14))
     }
 
     pub fn loader(&self) -> Option<&'a str> {
@@ -108,9 +175,19 @@ impl<'a> BootInfo<'a> {
             .then_some(text)
     }
 
-    pub fn serial_only(&self) -> bool {
+    /// Whether the kernel command line carries the word `name`.
+    fn flag(&self, name: &str) -> bool {
         self.text(1)
-            .is_some_and(|cmdline| cmdline.split_ascii_whitespace().any(|s| s == "serial"))
+            .is_some_and(|cmdline| cmdline.split_ascii_whitespace().any(|s| s == name))
+    }
+
+    pub fn serial_only(&self) -> bool {
+        self.flag("serial")
+    }
+
+    /// The `desktop` argument starts the windowed desktop instead of SLC.
+    pub fn desktop(&self) -> bool {
+        self.flag("desktop")
     }
 
     pub fn video(&self) -> Option<Video> {
@@ -211,12 +288,32 @@ mod tests {
         bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
         let boot = BootInfo::parse(0x1000, &bytes).unwrap();
         assert!(boot.serial_only());
+        assert!(!boot.desktop());
         assert_eq!(boot.address(), 0x1000);
         bytes[12] = 7;
         assert!(BootInfo::parse(0x1000, &bytes).is_none());
         bytes[12] = 15;
         bytes[28] = 16;
         assert!(BootInfo::parse(0x1000, &bytes).is_none());
+    }
+
+    #[test]
+    fn the_desktop_argument_is_a_whole_word() {
+        let boot_with = |cmdline: &[u8; 8]| {
+            let mut bytes = [0u8; 32];
+            bytes[0..4].copy_from_slice(&32u32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+            bytes[12..16].copy_from_slice(&16u32.to_le_bytes());
+            bytes[16..24].copy_from_slice(cmdline);
+            bytes[28..32].copy_from_slice(&8u32.to_le_bytes());
+            BootInfo::parse(0x1000, &bytes).map(|boot| (boot.desktop(), boot.serial_only()))
+        };
+        assert_eq!(boot_with(b"desktop\0"), Some((true, false)));
+        // A command line without its NUL terminator carries no flags.
+        assert_eq!(boot_with(b"desktopx"), Some((false, false)));
+        assert_eq!(boot_with(b"xdesktp\0"), Some((false, false)));
+        assert_eq!(boot_with(b"serial \0"), Some((false, true)));
+        assert_eq!(boot_with(b"desk top"), Some((false, false)));
     }
 
     #[test]
@@ -231,5 +328,24 @@ mod tests {
         assert_eq!(boot.memory().unwrap().usable_bytes, 0x800000);
         assert!(!boot.clear_of_ram(0x200000, 0x400000));
         assert!(boot.clear_of_ram(0xfd000000, 0xfd200000));
+        assert_eq!(boot.free_span(0x200000, 0x10000000), Some((0x200000, 0x900000)));
+        assert_eq!(boot.free_span(0x900000, 0x10000000), None);
+    }
+
+    #[test]
+    fn finds_a_module_by_its_command_line() {
+        let mut bytes = [0u8; 40];
+        bytes[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&21u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&0x300000u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&0x400000u32.to_le_bytes());
+        bytes[24..29].copy_from_slice(b"doom\0");
+        bytes[36..40].copy_from_slice(&8u32.to_le_bytes());
+        let boot = BootInfo::parse(0x1000, &bytes).unwrap();
+        let module = boot.module("doom").unwrap();
+        assert_eq!((module.start, module.end, module.name), (0x300000, 0x400000, "doom"));
+        assert_eq!(boot.module("other"), None);
+        assert_eq!(boot.end(), 0x1000 + 40);
     }
 }

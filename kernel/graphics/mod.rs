@@ -4,7 +4,7 @@ mod outline;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use framebuffer::{crash_screen, Framebuffer};
+pub use framebuffer::{map_device, map_device_slot, crash_screen, Framebuffer};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {
@@ -17,6 +17,22 @@ pub struct Rect {
 impl Rect {
     pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self { x, y, w, h }
+    }
+
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.w)
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.h)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    pub const fn contains(self, x: u32, y: u32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
 
     pub fn intersect(self, other: Self) -> Self {
@@ -32,9 +48,41 @@ impl Rect {
             .min(other.y.saturating_add(other.h));
         Self::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
     }
+
+    pub fn intersects(self, other: Self) -> bool {
+        !self.intersect(other).is_empty()
+    }
+
+    /// The smallest rectangle covering both. An empty side is ignored.
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Self::new(
+            x,
+            y,
+            self.right().max(other.right()) - x,
+            self.bottom().max(other.bottom()) - y,
+        )
+    }
+
+    /// Shrink every side by `by`, saturating at an empty rectangle.
+    pub fn inset(self, by: u32) -> Self {
+        Self::new(
+            self.x.saturating_add(by),
+            self.y.saturating_add(by),
+            self.w.saturating_sub(by.saturating_mul(2)),
+            self.h.saturating_sub(by.saturating_mul(2)),
+        )
+    }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Color(pub u8, pub u8, pub u8);
 
 pub fn mix(back: Color, fore: Color, level: u8) -> Color {
@@ -200,5 +248,17 @@ mod tests {
         let mut cell = [0u8; MAX_GLYPH_BYTES];
         render(&SMALL, 2, b'g', &mut cell[..SMALL.glyph_bytes(2)]);
         assert!(cell.iter().any(|&c| c > 200));
+    }
+
+    #[test]
+    fn rectangles_union_contain_and_inset() {
+        let a = Rect::new(10, 10, 20, 20);
+        let b = Rect::new(25, 5, 10, 10);
+        assert_eq!(a.union(b), Rect::new(10, 5, 25, 25));
+        assert_eq!(a.union(Rect::new(0, 0, 0, 9)), a);
+        assert!(a.contains(10, 29) && !a.contains(30, 10));
+        assert!(a.intersects(b) && !a.intersects(Rect::new(30, 30, 5, 5)));
+        assert_eq!(a.inset(4), Rect::new(14, 14, 12, 12));
+        assert!(a.inset(11).is_empty());
     }
 }

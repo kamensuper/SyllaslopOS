@@ -1,7 +1,7 @@
 //! Replace the first 2 MiB boot leaf with 4 KiB pages so that null pointer
 //! accesses and kernel stack overflows fault instead of touching memory.
 //!
-//! The boot stub maps physical 0-32 MiB with 2 MiB leaves at VA 0 and at
+//! The boot stub maps physical 0-256 MiB with 2 MiB leaves at VA 0 and at
 //! the kernel base, and both aliases share one page directory. Splitting
 //! entry 0 therefore changes both aliases identically.
 

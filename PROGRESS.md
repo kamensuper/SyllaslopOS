@@ -202,3 +202,23 @@ Expected changes to recorded numbers: kernel size and `.bss` grow (glyph
 cache of about 135 KiB, three 32 KiB IST stacks, a 4 KiB guard and page
 table). Framebuffer write counts in `metrics` change because glyph
 coverage differs from the old masks.
+
+## Syllaslop Desktop · 2026-11-29
+
+A windowed desktop boots from the "Syllaslop Desktop" GRUB entry. It
+follows Syllable Desktop's design (one appserver owning the screen,
+swappable decorators, the Dock, the console as a program) and its
+early-2000s look. See [the desktop guide](docs/DESKTOP.md).
+
+| Area | Change |
+| --- | --- |
+| Appserver | Window stack, focus, drag, minimise, zoom and restore, launcher menu, desktop icon selection, damage-only repaint |
+| Look | Bevelled widget kit, gradient title bars with close, minimise and zoom, etched groups, radio and push buttons, three schemes and three wallpapers with a drawn emblem |
+| Icons | Shape-drawn icons that scale between 16 and 32 pixels, a desktop icon column, icons in the Dock and the launcher menu |
+| Programs | Terminal (the SLC console), System Monitor with tabs, Calculator over the console evaluator, analog Clock, Appearance, About |
+| Input | PS/2 mouse on the i8042 auxiliary port, Ctrl+Esc, Alt+Tab, Alt+F4 |
+| CI | `make test-desktop` drives all of this in QEMU. Pull-request runs post screenshots listed in `tools/ci-screens.txt`; failures are reported as check-run annotations by `tools/ci-annotate.py` |
+
+Host tests and the QEMU desktop scenario pass in CI on the `desktop`
+branch (Ubuntu 24.04, Rust 1.85.1). Hardware, UEFI and USB input are
+untested.

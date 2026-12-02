@@ -39,7 +39,7 @@ _start:
     jz .Lhalt32
     movl %edx, %ebx               # preserve extended features for EFER
 
-    # The loader zeroes the tables. Keep the first 32 MiB visible at VA 0
+    # The loader zeroes the tables. Keep the first 256 MiB visible at VA 0
     # and the kernel base. Rust maps framebuffer MMIO in a separate window.
     movl $low_pdpt + 3, pml4
     movl $mmio_pdpt + 3, pml4 + 510 * 8
@@ -53,11 +53,12 @@ _start:
     movl %eax, page_directory(,%ecx,8)
     addl $0x200000, %eax
     incl %ecx
-    cmpl $16, %ecx
+    cmpl $128, %ecx
     jb .Lmap_boot
 
     lgdt gdt_pointer
-    movl $(1 << 5), %eax          # PAE, four-level paging
+    # PAE (four-level paging), OSFXSR and OSXMMEXCPT: SSE for ring 3.
+    movl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl %eax, %cr4
     movl $pml4, %eax
     movl %eax, %cr3
@@ -72,7 +73,8 @@ _start:
     wrmsr
 
     movl %cr0, %eax
-    orl $((1 << 31) | (1 << 16)), %eax  # PG | WP
+    andl $~(1 << 2), %eax               # no EM: FPU/SSE in hardware
+    orl $((1 << 31) | (1 << 16) | (1 << 1)), %eax  # PG | WP | MP
     movl %eax, %cr0
     ljmp $CODE64_SELECTOR, $.Lentry64
 
