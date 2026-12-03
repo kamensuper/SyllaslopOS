@@ -23,7 +23,6 @@ const KEYS: [&[u8]; 20] = [
 ];
 const EXPRESSION: usize = 64;
 
-static mut PIX: [u32; (W * H) as usize] = [0; (W * H) as usize];
 
 /// Precedence climbing, as kernel/console/numbers.rs.
 struct Parser<'a>(&'a [u8]);
@@ -173,11 +172,12 @@ impl Calc {
     }
 }
 
-fn key_rect(i: usize) -> (i32, i32, u32, u32) {
-    let (gx, gy, gw, gh) = (10, 76, W - 20, H - 86);
+fn key_rect(i: usize, cw: u32, ch: u32) -> (i32, i32, u32, u32) {
+    let lcd_h = (ch / 5).clamp(56, 110);
+    let (gx, gy, gw, gh) = (10, lcd_h + 20, cw.saturating_sub(20).max(80), ch.saturating_sub(lcd_h + 30).max(80));
     let (col, row) = ((i % 4) as u32, (i / 4) as u32);
-    let w = (gw - 18) / 4;
-    let h = (gh - 24) / 5;
+    let w = (gw.saturating_sub(18)) / 4;
+    let h = (gh.saturating_sub(24)) / 5;
     ((gx + col * (w + 6)) as i32, (gy + row * (h + 6)) as i32, w, h)
 }
 
@@ -190,17 +190,22 @@ fn right(cv: &mut syl::Canvas, x_end: i32, y: i32, max_w: u32, s: &[u8], color: 
     cv.text(x_end - w, y, tail, color, scale);
 }
 
-fn draw(cv: &mut syl::Canvas, c: &Calc) {
+fn draw(cv: &mut syl::Canvas, cw: u32, ch: u32, c: &Calc) {
     cv.clear(FACE);
+    let lcd_h = (ch / 5).clamp(56, 110);
     // The display: expression above, result (or the entry) below.
-    cv.fill_rect(10, 10, W - 20, 56, EDGE);
-    cv.fill_rect(11, 11, W - 22, 54, LCD);
-    let (x_end, inner) = (W as i32 - 18, W - 36);
+    cv.fill_rect(10, 10, cw.saturating_sub(20), lcd_h, EDGE);
+    cv.fill_rect(11, 11, cw.saturating_sub(22), lcd_h.saturating_sub(2), LCD);
+    let (x_end, inner) = (cw as i32 - 18, cw.saturating_sub(36).max(32));
     let dim = syl::mix(LCD, LCD_INK, 0.6);
     let expression = &c.expression[..c.len];
+    let max_scale = if lcd_h >= 84 { 3 } else { 2 };
     let big = |cv: &mut syl::Canvas, s: &[u8], color: u32| {
-        let scale = if syl::Canvas::text_width(s, 2) <= inner { 2 } else { 1 };
-        right(cv, x_end, 58 - (syl::FONT_H * scale) as i32, inner, s, color, scale);
+        let mut scale = max_scale;
+        while scale > 1 && syl::Canvas::text_width(s, scale) > inner {
+            scale -= 1;
+        }
+        right(cv, x_end, (10 + lcd_h) as i32 - 8 - (syl::FONT_H * scale) as i32, inner, s, color, scale);
     };
     match c.result {
         Some(Ok(v)) => {
@@ -219,7 +224,7 @@ fn draw(cv: &mut syl::Canvas, c: &Calc) {
         }
     }
     for (i, &label) in KEYS.iter().enumerate() {
-        let (x, y, w, h) = key_rect(i);
+        let (x, y, w, h) = key_rect(i, cw, ch);
         let (top, bottom, ink) = match label {
             b"=" => (0x5a8ad0, 0x3465a4, 0xffffff),
             b"C" | b"<-" => (0xf4e4de, 0xe2cabf, 0x962020),
@@ -227,43 +232,64 @@ fn draw(cv: &mut syl::Canvas, c: &Calc) {
             _ => (0xe2e5ee, 0xcdd2de, INK),
         };
         cv.fill_rect(x, y, w, h, EDGE);
-        for row in 1..h - 1 {
+        for row in 1..h.saturating_sub(1) {
             let t = row as f32 / h as f32;
-            cv.fill_rect(x + 1, y + row as i32, w - 2, 1, syl::mix(top, bottom, t));
+            cv.fill_rect(x + 1, y + row as i32, w.saturating_sub(2), 1, syl::mix(top, bottom, t));
         }
-        let scale = 2;
+        let scale = if h >= 72 && w >= 90 { 3 } else { 2 };
         let tw = syl::Canvas::text_width(label, scale) as i32;
         let th = (syl::FONT_H * scale) as i32;
         cv.text(x + (w as i32 - tw) / 2, y + (h as i32 - th) / 2, label, ink, scale);
     }
 }
 
-fn hit(x: i32, y: i32) -> Option<usize> {
+fn hit(x: i32, y: i32, cw: u32, ch: u32) -> Option<usize> {
     (0..KEYS.len()).find(|&i| {
-        let (kx, ky, w, h) = key_rect(i);
+        let (kx, ky, w, h) = key_rect(i, cw, ch);
         x >= kx && y >= ky && x < kx + w as i32 && y < ky + h as i32
     })
 }
 
 fn main(_: syl::Args) -> i32 {
-    // SAFETY: the only reference to the pixel buffer.
-    let px = unsafe { &mut *core::ptr::addr_of_mut!(PIX) };
-    let win = syl::win_create(W, H, b"Calculator");
+    let base = (syl::brk(0) + 15) & !15;
+    let mut w = W;
+    let mut h = H;
+    let mut cap = (w * h) as u64;
+    if syl::brk(base + cap * 4) < base + cap * 4 {
+        eprintln!("calc: out of memory");
+        return 1;
+    }
+    let win = syl::win_create(w, h, b"Calculator");
     if win < 0 {
         eprintln!("calc: {}", syl::error(win));
         return 1;
     }
     let win = win as u64;
-    let mut cv = syl::Canvas::new(px, W, H);
     let mut c = Calc { expression: [0; EXPRESSION], len: 0, result: None };
     let mut ev = syl::Event::default();
     loop {
-        draw(&mut cv, &c);
-        syl::win_blit(win, cv.px);
+        let len = (w * h) as usize;
+        // SAFETY: `base` has at least `cap * 4 >= len * 4` bytes from `brk`.
+        let px = unsafe { core::slice::from_raw_parts_mut(base as *mut u32, len) };
+        {
+            let mut cv = syl::Canvas::new(px, w, h);
+            draw(&mut cv, w, h, &c);
+        }
+        syl::win_blit_size(win, px, w, h);
         if syl::win_event(win, &mut ev) <= 0 {
             return 0;
         }
         match ev.kind {
+            syl::EV_RESIZE => {
+                let nw = (ev.a.max(160) as u32).min(1024);
+                let nh = (ev.b.max(180) as u32).min(768);
+                let need = u64::from(nw) * u64::from(nh);
+                if need <= cap || syl::brk(base + need * 4) >= base + need * 4 {
+                    cap = cap.max(need);
+                    w = nw;
+                    h = nh;
+                }
+            }
             syl::EV_KEY => match ev.a as u8 {
                 k @ (b'0'..=b'9' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')') => c.push(k),
                 b'=' | 13 => c.press(b"="),
@@ -272,7 +298,7 @@ fn main(_: syl::Args) -> i32 {
                 _ => {}
             },
             syl::EV_DOWN if ev.c == 1 => {
-                if let Some(i) = hit(ev.a, ev.b) {
+                if let Some(i) = hit(ev.a, ev.b, w, h) {
                     c.press(KEYS[i]);
                 }
             }

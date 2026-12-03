@@ -164,6 +164,8 @@ pub struct Server {
     calendar: Option<(i32, u8)>,
     /// The desktop's right-click menu, when open.
     context: Option<Context>,
+    /// Last titlebar click (window + timestamp in ms) for double-click zoom.
+    title_click: Option<(Win, u64)>,
     /// The open launcher menu and its selected entry.
     menu: Option<usize>,
     clock: Option<DateTime>,
@@ -198,6 +200,7 @@ impl Server {
             clock_hover: false,
             calendar: None,
             context: None,
+            title_click: None,
             menu: None,
             clock: None,
             selected_icon: None,
@@ -324,13 +327,18 @@ impl Server {
             (_, Some(_)) => {}
             (Key::NextWindow, None) => {
                 if self.depth > 1 || self.windows().first().is_some_and(|w| w.hidden) {
-                    let bottom = self.stack[0].program;
+                    let bottom = self.stack[0].win();
                     self.raise(bottom, &mut fx);
                 }
             }
             (Key::CloseWindow, None) => {
                 if let Some(top) = self.focused_win() {
                     self.close(top, &mut fx);
+                }
+            }
+            (Key::Function(11), None) => {
+                if let Some(top) = self.focused_win() {
+                    self.zoom(top, &mut fx);
                 }
             }
             (key, None) => {
@@ -373,6 +381,7 @@ impl Server {
         }
         let pressed = motion.buttons.left && !self.buttons.left;
         let secondary = motion.buttons.right && !self.buttons.right;
+        let middle = motion.buttons.middle && !self.buttons.middle;
         self.buttons = motion.buttons;
         self.update_hot();
         self.update_dock_hover(x, y);
@@ -383,13 +392,19 @@ impl Server {
         if motion.wheel != 0 {
             self.wheel(x, y, motion.wheel, services, &mut fx);
         }
+        if middle && dock::bar(self.screen).contains(x, y) {
+            if let Some(program) = self.task_at(x, y) {
+                self.close(program, &mut fx);
+                return fx;
+            }
+        }
         if let Some((win, button)) = self.grab {
             use crate::user::window;
             match self.index_win(win) {
                 Some(index) => {
                     let content = self.decorator.content(self.stack[index].frame);
-                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
                     let slot = usize::from(win.inst);
+                    let (a, b) = super::apps::user_pointer_pos(content, slot, x, y);
                     let held = if button == 2 { motion.buttons.right } else { motion.buttons.left };
                     if !held {
                         window::push(slot, window::Event { kind: window::EV_UP, a, b, c: button });
@@ -411,11 +426,12 @@ impl Server {
             let top = self.windows().iter().rev().find(|w| !w.hidden && w.frame.contains(x, y)).copied();
             if let Some(w) = top.filter(|w| w.program == Program::User) {
                 let content = self.decorator.content(w.frame);
-                if content.contains(x, y) {
-                    let (a, b) = (x as i32 - content.x as i32, y as i32 - content.y as i32);
-                    let slot = usize::from(w.inst);
+                let slot = usize::from(w.inst);
+                let surf = super::apps::user_surface_rect(content, slot);
+                if surf.contains(x, y) {
+                    let (a, b) = super::apps::user_pointer_pos(content, slot, x, y);
                     if secondary {
-                        self.raise(w.program, &mut fx);
+                        self.raise(w.win(), &mut fx);
                         window::push(slot, window::Event { kind: window::EV_DOWN, a, b, c: 2 });
                         self.grab = Some((w.win(), 2));
                         return fx;
@@ -504,12 +520,13 @@ impl Server {
         }
     }
 
-    /// Repaint and clear every damaged rectangle.
-    pub fn repaint(&mut self, surface: &mut dyn Surface) {
+    /// Repaint and clear every damaged rectangle; returns what was painted.
+    pub fn repaint(&mut self, surface: &mut dyn Surface) -> Damage {
         let damage = self.damage.take();
         for &clip in damage.rects() {
             self.paint(surface, clip);
         }
+        damage
     }
 
     /// Paint the scene inside `clip`, back to front: wallpaper, desktop
@@ -523,50 +540,63 @@ impl Server {
         let mut painter = Painter::new(surface, clip);
         let style = self.apps.style();
         let wallpaper = self.apps.wallpaper;
-        // Every program fills its whole content area, so a clip inside the
-        // content of a window hides everything below that window.
-        let covering = self
+        let work = self.work_area();
+        // Every program fills its whole content area, so anything below the
+        // topmost visible window that intersects `clip` is hidden inside that
+        // window's content rectangle. Split `clip` around that hole into up to
+        // four exposed strips so dragging a window never repaints the wallpaper
+        // or background windows behind it.
+        let occluder = self
             .windows()
             .iter()
-            .rposition(|w| !w.hidden && self.decorator.content(w.frame).intersect(clip) == clip);
-        if covering.is_none() {
-            canvas::backdrop(&mut painter, self.screen, wallpaper);
-            if super::prefs::get().icons {
-                icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+            .enumerate()
+            .rev()
+            .find_map(|(i, w)| {
+                if w.hidden {
+                    return None;
+                }
+                let hole = self.decorator.content(w.frame).intersect(clip);
+                (!hole.is_empty()).then_some((i, hole))
+            });
+        let start_window = match occluder {
+            Some((top_idx, hole)) => {
+                let strips = [
+                    Rect::new(clip.x, clip.y, clip.w, hole.y - clip.y),
+                    Rect::new(clip.x, hole.bottom(), clip.w, clip.bottom() - hole.bottom()),
+                    Rect::new(clip.x, hole.y, hole.x - clip.x, hole.h),
+                    Rect::new(hole.right(), hole.y, clip.right() - hole.right(), hole.h),
+                ];
+                for strip in strips {
+                    if strip.is_empty() {
+                        continue;
+                    }
+                    let mut sp = painter.clipped(strip);
+                    canvas::backdrop(&mut sp, self.screen, wallpaper);
+                    if super::prefs::get().icons {
+                        icons::desktop(&mut sp, self.screen, wallpaper, self.selected_icon, &style);
+                    }
+                    for (index, window) in self.windows()[..top_idx].iter().enumerate() {
+                        if window.hidden || !sp.visible(shadowed(window.frame)) {
+                            continue;
+                        }
+                        self.paint_window(&mut sp, work, index, window, &style);
+                    }
+                }
+                top_idx
             }
-        }
-        let work = self.work_area();
-        for (index, window) in self.windows().iter().enumerate().skip(covering.unwrap_or(0)) {
+            None => {
+                canvas::backdrop(&mut painter, self.screen, wallpaper);
+                if super::prefs::get().icons {
+                    icons::desktop(&mut painter, self.screen, wallpaper, self.selected_icon, &style);
+                }
+                0
+            }
+        };
+        for (index, window) in self.windows().iter().enumerate().skip(start_window) {
             if window.hidden || !painter.visible(shadowed(window.frame)) {
                 continue;
             }
-            let focused = index + 1 == self.depth;
-            shadow(&mut painter.clipped(work), window.frame, focused);
-            // A program's window carries the title the program gave.
-            let title = match window.program {
-                Program::User => core::str::from_utf8(crate::user::window::title(usize::from(window.inst)))
-                    .ok()
-                    .filter(|t| !t.is_empty())
-                    .unwrap_or("Program"),
-                p => p.title(),
-            };
-            self.decorator.draw(
-                &mut painter,
-                window.frame,
-                title,
-                focused,
-                self.hot
-                    .filter(|&(program, _)| program == window.program)
-                    .map(|(_, hit)| hit),
-                &style,
-            );
-            let content = self.decorator.content(window.frame);
-            let mut inside = painter.clipped(content);
-            if !inside.clip.is_empty() {
-                self.apps
-                    .draw(window.win(), &mut inside, content, &style, self.clock);
-            }
-            self.decorator.grip(&mut painter, window.frame, focused);
+            self.paint_window(&mut painter, work, index, window, &style);
         }
         let view = DockView {
             menu: self.menu,
@@ -586,6 +616,48 @@ impl Server {
         }
         if self.pointer_enabled {
             canvas::cursor(&mut painter, self.cursor);
+        }
+    }
+
+    fn paint_window(
+        &self,
+        painter: &mut Painter<'_>,
+        work: Rect,
+        index: usize,
+        window: &Window,
+        style: &Style,
+    ) {
+        let focused = index + 1 == self.depth;
+        let maximized = window.restore.is_some();
+        if !maximized {
+            shadow(&mut painter.clipped(work), window.frame, focused);
+        }
+        // A program's window carries the title the program gave.
+        let title = match window.program {
+            Program::User => core::str::from_utf8(crate::user::window::title(usize::from(window.inst)))
+                .ok()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Program"),
+            p => p.title(),
+        };
+        self.decorator.draw(
+            painter,
+            window.frame,
+            title,
+            focused,
+            self.hot
+                .filter(|&(program, _)| program == window.program)
+                .map(|(_, hit)| hit),
+            style,
+        );
+        let content = self.decorator.content(window.frame);
+        let mut inside = painter.clipped(content);
+        if !inside.clip.is_empty() {
+            self.apps
+                .draw(window.win(), &mut inside, content, style, self.clock);
+        }
+        if !maximized && Self::resizable(window) {
+            self.decorator.grip(painter, window.frame, focused);
         }
     }
 
@@ -753,11 +825,18 @@ impl Server {
 
     /// Fill the work area with `program`'s window, or return it to the
     /// frame it had before.
+    fn resizable(_window: &Window) -> bool {
+        true
+    }
+
     fn zoom(&mut self, program: impl Into<Win>, fx: &mut Effects) {
         let program: Win = program.into();
         let Some(index) = self.index_win(program) else {
             return;
         };
+        if !Self::resizable(&self.stack[index]) {
+            return;
+        }
         let area = self.work_area();
         let window = &mut self.stack[index];
         let old = window.frame;
@@ -864,6 +943,25 @@ impl Server {
         let area = self.work_area();
         if drag.resize {
             self.resize_to(index, drag);
+            return;
+        }
+        if let Some(restored) = self.stack[index].restore.take() {
+            let grab_x = restored.w / 2;
+            let grab_y = drag.grab.1.min(20);
+            let x = self.cursor.0.saturating_sub(grab_x).clamp(
+                area.x,
+                area.right().saturating_sub(restored.w).max(area.x),
+            );
+            let y = self.cursor.1.saturating_sub(grab_y).clamp(
+                area.y,
+                area.bottom().saturating_sub(restored.h).max(area.y),
+            );
+            let frame = Rect::new(x, y, restored.w, restored.h);
+            self.stack[index].frame = frame;
+            self.drag = Some(Drag { grab: (grab_x, grab_y), ..drag });
+            self.damage.add(shadowed(old));
+            self.damage.add(shadowed(frame));
+            self.apps.resized(drag.program, self.decorator.content(frame));
             return;
         }
         let x = self.cursor.0.saturating_sub(drag.grab.0).clamp(
@@ -1041,6 +1139,7 @@ impl Server {
                 .rev()
                 .find(|window| !window.hidden && window.frame.contains(x, y))
                 .and_then(|window| match self.decorator.hit(window.frame, x, y) {
+                    Hit::Zoom if !Self::resizable(window) => None,
                     hit @ (Hit::Close | Hit::Zoom | Hit::Minimize) => Some((window.win(), hit)),
                     _ => None,
                 })
@@ -1201,19 +1300,30 @@ impl Server {
             Hit::Zoom => self.zoom(window.win(), fx),
             Hit::Minimize => self.minimize(window.win(), fx),
             Hit::Title => {
-                self.drag = Some(Drag {
-                    program: window.win(),
-                    grab: (x - window.frame.x, y - window.frame.y),
-                    resize: false,
-                });
+                let now = crate::timer::now_ms().unwrap_or(0);
+                let dbl = self
+                    .title_click
+                    .is_some_and(|(prev, at)| prev == window.win() && now.saturating_sub(at) <= 380);
+                if dbl && Self::resizable(&window) {
+                    self.title_click = None;
+                    self.zoom(window.win(), fx);
+                } else {
+                    self.title_click = Some((window.win(), now));
+                    self.drag = Some(Drag {
+                        program: window.win(),
+                        grab: (x - window.frame.x, y - window.frame.y),
+                        resize: false,
+                    });
+                }
             }
-            Hit::Resize => {
+            Hit::Resize if window.restore.is_none() && Self::resizable(&window) => {
                 self.drag = Some(Drag {
                     program: window.win(),
                     grab: (window.frame.right() - x, window.frame.bottom() - y),
                     resize: true,
                 });
             }
+            Hit::Resize => {}
             Hit::Content => {
                 let content = self.decorator.content(window.frame);
                 if self.apps.select_start(window.win(), content, x, y) {

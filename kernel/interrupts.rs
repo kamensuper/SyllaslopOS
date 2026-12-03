@@ -164,6 +164,10 @@ syllaslop_isr_common:
     popq %rax
     addq $16, %rsp
     iretq
+
+.global syllaslop_isr_ignore
+syllaslop_isr_ignore:
+    iretq
 .popsection
 
 .pushsection .rodata.exceptions,"a",@progbits
@@ -185,6 +189,7 @@ syllaslop_isr_table:
 
 extern "C" {
     static syllaslop_isr_table: [u64; VECTORS];
+    fn syllaslop_isr_ignore();
 }
 
 #[derive(Clone, Copy)]
@@ -313,6 +318,10 @@ pub unsafe fn install() {
             _ => 0,
         };
         *gate = Gate::new(syllaslop_isr_table[vector], ist);
+    }
+    let ignore = Gate::new(syllaslop_isr_ignore as usize as u64, 0);
+    for gate in tables.idt.iter_mut().skip(VECTORS) {
+        *gate = ignore;
     }
 
     let gdt = Pointer {

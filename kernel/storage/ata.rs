@@ -31,6 +31,9 @@ pub struct Ata {
 impl Ata {
     /// Wait until the drive is not busy; then for data if `drq`.
     unsafe fn wait(drq: bool) -> bool {
+        for _ in 0..4 {
+            inb(CONTROL);
+        }
         for _ in 0..1_000_000 {
             let s = inb(BASE + 7);
             if s & 0x80 != 0 {
@@ -131,6 +134,9 @@ impl Disk for Ata {
             }
             for i in 0..SECTOR / 2 {
                 outw(BASE, buf[i * 2] as u16 | (buf[i * 2 + 1] as u16) << 8);
+            }
+            if !Self::wait(false) {
+                return false;
             }
             outb(BASE + 7, 0xe7); // flush the drive's cache
             Self::wait(false)

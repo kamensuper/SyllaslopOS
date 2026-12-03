@@ -149,6 +149,8 @@ pub const EV_DOWN: u32 = 2;
 pub const EV_UP: u32 = 3;
 /// The pointer moved to (a, b) with the button held; unread moves merge.
 pub const EV_MOVE: u32 = 4;
+/// The window was resized to (a, b).
+pub const EV_RESIZE: u32 = 5;
 
 /// Square root (SSE).
 pub fn sqrt(x: f32) -> f32 {
@@ -370,6 +372,12 @@ pub fn win_blit(win: u64, pixels: &[u32]) -> i64 {
     syscall(nr::WIN_BLIT, win, pixels.as_ptr() as u64, 0)
 }
 
+/// Show `pixels` at a new `w` x `h` surface size in window `win`.
+pub fn win_blit_size(win: u64, pixels: &[u32], w: u32, h: u32) -> i64 {
+    let packed = u64::from(w) | (u64::from(h) << 32);
+    syscall(nr::WIN_BLIT, win, pixels.as_ptr() as u64, packed)
+}
+
 /// Wait for the next event in window `win`: 1 with `event` filled, 0 once
 /// the window has been closed.
 /// `win_event`, giving up after `ms` milliseconds: 2 when it times out.
@@ -383,6 +391,58 @@ pub fn win_event(win: u64, event: &mut Event) -> i64 {
 
 pub fn win_close(win: u64) -> i64 {
     syscall(nr::WIN_CLOSE, win, 0, 0)
+}
+
+/// A resizable desktop window backed by a growing `brk` pixel buffer.
+pub struct Window {
+    pub id: u64,
+    base: u64,
+    cap: u64,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Window {
+    pub fn open(w: u32, h: u32, title: &[u8]) -> Result<Self, i64> {
+        let base = (brk(0) + 15) & !15;
+        let cap = u64::from(w) * u64::from(h);
+        if brk(base + cap * 4) < base + cap * 4 {
+            return Err(-12);
+        }
+        let id = win_create(w, h, title);
+        if id < 0 {
+            return Err(id);
+        }
+        Ok(Self { id: id as u64, base, cap, w, h })
+    }
+
+    pub fn pixels(&mut self) -> &mut [u32] {
+        let len = (self.w * self.h) as usize;
+        // SAFETY: `self.base` has `self.cap * 4 >= len * 4` bytes allocated via `brk`.
+        unsafe { core::slice::from_raw_parts_mut(self.base as *mut u32, len) }
+    }
+
+    pub fn canvas(&mut self) -> Canvas<'_> {
+        let (w, h) = (self.w, self.h);
+        Canvas::new(self.pixels(), w, h)
+    }
+
+    pub fn present(&mut self) {
+        let (id, w, h) = (self.id, self.w, self.h);
+        let px = self.pixels();
+        win_blit_size(id, px, w, h);
+    }
+
+    pub fn resize(&mut self, nw: u32, nh: u32, min_w: u32, min_h: u32) {
+        let nw = nw.clamp(min_w, 1024);
+        let nh = nh.clamp(min_h, 768);
+        let need = u64::from(nw) * u64::from(nh);
+        if need <= self.cap || brk(self.base + need * 4) >= self.base + need * 4 {
+            self.cap = self.cap.max(need);
+            self.w = nw;
+            self.h = nh;
+        }
+    }
 }
 
 /// Fill a rectangle of a `w`-wide pixel buffer.

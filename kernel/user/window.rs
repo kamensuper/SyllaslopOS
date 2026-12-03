@@ -5,8 +5,8 @@
 //! arena on first use and kept for the slot.
 
 pub const MAX: usize = 8;
-pub const MAX_W: u32 = 640;
-pub const MAX_H: u32 = 480;
+pub const MAX_W: u32 = 1024;
+pub const MAX_H: u32 = 768;
 const QUEUE: usize = 32;
 const SURFACE: usize = (MAX_W * MAX_H * 4) as usize;
 
@@ -33,6 +33,8 @@ pub const EV_UP: u32 = 3;
 /// button held since an EV_DOWN (a drag, possibly outside the content).
 /// Moves not yet read are merged: only the newest position is kept.
 pub const EV_MOVE: u32 = 4;
+/// The window's content area was resized to (a, b). Unread resizes merge.
+pub const EV_RESIZE: u32 = 5;
 
 /// A ring of events; when full the newest is dropped.
 #[derive(Clone, Copy)]
@@ -46,9 +48,9 @@ impl Queue {
     pub const EMPTY: Self = Self { ev: [Event { kind: 0, a: 0, b: 0, c: 0 }; QUEUE], head: 0, len: 0 };
 
     pub fn push(&mut self, e: Event) -> bool {
-        if e.kind == EV_MOVE && self.len > 0 {
+        if (e.kind == EV_MOVE || e.kind == EV_RESIZE) && self.len > 0 {
             let last = &mut self.ev[(self.head + self.len - 1) % QUEUE];
-            if last.kind == EV_MOVE {
+            if last.kind == e.kind {
                 *last = e;
                 return true;
             }
@@ -129,12 +131,32 @@ fn surface_mut(slot: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(s.surface as *mut u8, SURFACE) }
 }
 
-/// The bytes a blit by `pid` to `slot` goes into (w * h * 4).
-pub fn blit_target(slot: usize, pid: u32) -> Option<&'static mut [u8]> {
+/// The bytes a blit by `pid` to `slot` goes into (w * h * 4). If `size` is
+/// non-zero, it packs `(w as u64) | ((h as u64) << 32)` to resize the surface.
+pub fn blit_target(slot: usize, pid: u32, size: u64) -> Option<&'static mut [u8]> {
     let s = owned(slot, pid)?;
+    if size != 0 {
+        let w = size as u32;
+        let h = (size >> 32) as u32;
+        if w == 0 || h == 0 || w > MAX_W || h > MAX_H {
+            return None;
+        }
+        s.w = w;
+        s.h = h;
+    }
     s.dirty = true;
     let n = (s.w * s.h * 4) as usize;
     Some(&mut surface_mut(slot)[..n])
+}
+
+/// Tell window `slot` that its desktop content area is now `w` x `h`.
+pub fn request_resize(slot: usize, w: u32, h: u32) {
+    let Some(s) = slots().get_mut(slot).filter(|s| s.used) else {
+        return;
+    };
+    let w = w.clamp(1, MAX_W);
+    let h = h.clamp(1, MAX_H);
+    s.queue.push(Event { kind: EV_RESIZE, a: w as i32, b: h as i32, c: 0 });
 }
 
 /// The next event for `pid`'s window: Ok(Some), Ok(None) (wait), or Err
@@ -315,8 +337,10 @@ mod tests {
         assert_eq!(take_new(), Some(a));
         assert_eq!(size(a), (100, 50));
         assert_eq!(title(a), b"calc");
-        assert!(blit_target(a, 8).is_none(), "another process");
-        assert_eq!(blit_target(a, 7).unwrap().len(), 100 * 50 * 4);
+        assert!(blit_target(a, 8, 0).is_none(), "another process");
+        assert_eq!(blit_target(a, 7, 0).unwrap().len(), 100 * 50 * 4);
+        assert_eq!(blit_target(a, 7, 320 | (240u64 << 32)).unwrap().len(), 320 * 240 * 4);
+        assert_eq!(size(a), (320, 240));
         assert!(take_dirty(a));
         assert!(!ready(a, 7), "no events yet");
         push(a, Event { kind: EV_KEY, a: b'5' as i32, b: 0, c: 0 });

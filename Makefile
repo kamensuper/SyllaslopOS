@@ -8,10 +8,15 @@ GRUB_MKRESCUE ?= grub-mkrescue
 GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
-KERNEL_INPUTS := $(wildcard kernel/*.rs kernel/user/*.rs kernel/console/*.rs kernel/desktop/*.rs kernel/doom/*.rs kernel/graphics/*.rs kernel/graphics/assets/*.outline kernel/desktop/assets/*.bin)
+KERNEL_INPUTS := $(shell find kernel -type f \( -name '*.rs' -o -name '*.outline' -o -name '*.bin' \))
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
+# Sound for `make run`/`run-desktop` (pa, pipewire, alsa, sdl or none).
+# Tests and headless runs stay silent.
+QEMU_AUDIO ?= pa
+# tcg works everywhere; kvm is far faster when /dev/kvm is usable.
+QEMU_ACCEL ?= tcg
 PYTHON ?= python3
 # Freedoom Phase 1, fetched once and shared by every image and the host tests.
 WAD ?= build/cache/freedoom1.wad
@@ -24,11 +29,11 @@ ISO := $(BUILD)/syllaslopos.iso
 KERNEL := $(BUILD)/kernel.elf
 DISK := $(BUILD)/disk.img
 IMAGE_DATE := 2025010100000000
-QEMU_FLAGS := -machine pc-i440fx-7.2 -accel tcg -cpu qemu64 -m $(QEMU_MEMORY) \
+QEMU_FLAGS := -machine pc-i440fx-7.2 -accel $(QEMU_ACCEL) -cpu qemu64 -m $(QEMU_MEMORY) \
 	$(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -boot d -cdrom "$(ISO)" -nic user,model=e1000 \
-	-drive file="$(DISK)",format=raw,if=ide,index=0 -device AC97,audiodev=snd -audiodev none,id=snd \
+	-drive file="$(DISK)",format=raw,if=ide,index=0 -device AC97,audiodev=snd \
 	-no-reboot
-QEMU_HEADLESS := -display none -monitor none -serial stdio
+QEMU_HEADLESS := -display none -monitor none -serial stdio -audiodev none,id=snd
 
 .PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
 all: $(ISO)
@@ -174,7 +179,7 @@ test-desktop:
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
 
 run: $(ISO)
-	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio
+	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio -audiodev $(QEMU_AUDIO),id=snd
 
 run-serial: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)

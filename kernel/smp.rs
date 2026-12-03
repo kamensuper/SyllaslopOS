@@ -105,10 +105,9 @@ mod kernel {
     /// (64 KiB) in conventional memory. SIPI vector = page number.
     const TRAMPOLINE: u64 = 0x7_0000;
     const STACK: usize = 16 * 1024;
-    static mut STACKS: [[u8; STACK]; MAX_CPUS] = [[0; STACK]; MAX_CPUS];
-    /// The BSP's GDT and IDT pointers (10 bytes each), for the APs.
-    static mut GDTR: [u8; 10] = [0; 10];
-    static mut IDTR: [u8; 10] = [0; 10];
+    #[repr(C, align(16))]
+    struct ApStack([u8; STACK]);
+    static mut STACKS: [ApStack; MAX_CPUS] = [const { ApStack([0; STACK]) }; MAX_CPUS];
 
     extern "C" {
         static smp_trampoline_start: u8;
@@ -367,8 +366,6 @@ mod kernel {
         // SAFETY: the trampoline page is free conventional memory (checked
         // against the boot blob by the caller's layout) and identity mapped.
         unsafe {
-            asm!("sgdt [{}]", in(reg) core::ptr::addr_of_mut!(GDTR), options(nostack));
-            asm!("sidt [{}]", in(reg) core::ptr::addr_of_mut!(IDTR), options(nostack));
             let start = core::ptr::addr_of!(smp_trampoline_start);
             let len = core::ptr::addr_of!(smp_trampoline_end) as usize - start as usize;
             core::ptr::copy_nonoverlapping(start, TRAMPOLINE as *mut u8, len);
@@ -391,7 +388,7 @@ mod kernel {
             // SAFETY: the data block of the copied trampoline; the AP reads
             // it only after the SIPI below.
             unsafe {
-                let stack_top = core::ptr::addr_of_mut!(STACKS[index]) as usize + STACK;
+                let stack_top = core::ptr::addr_of_mut!(STACKS[index].0) as usize + STACK;
                 core::ptr::write_volatile(data as *mut u32, cr3 as u32);
                 core::ptr::write_volatile((data + 4) as *mut u32, efer as u32);
                 core::ptr::write_volatile((data + 8) as *mut u64, (stack_top & !15) as u64);

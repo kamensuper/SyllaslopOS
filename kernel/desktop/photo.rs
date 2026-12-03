@@ -175,8 +175,47 @@ impl Photo {
         let map = self.mapping(area, scale);
         let matte = self.matte();
         let clip = painter.clip.intersect(area);
+        let y0 = clip.y.max(top);
+        let y1 = clip.bottom().min(bottom);
+        if clip.is_empty() || y0 >= y1 {
+            return;
+        }
         let mut row = [Color(0, 0, 0); 256];
-        for y in clip.y.max(top)..clip.bottom().min(bottom) {
+        // Fast path: 1:1 unscaled 256-colour baked wallpaper (zero divides per pixel).
+        if self.rgb.is_none()
+            && !map.tile
+            && map.dw == map.sw
+            && map.dh == map.sh
+            && clip.x as i32 >= map.dx
+            && clip.right() as i32 <= map.dx + map.dw as i32
+            && y0 as i32 >= map.dy
+            && y1 as i32 <= map.dy + map.dh as i32
+        {
+            let mut pal = [Color(0, 0, 0); 256];
+            for (i, c) in pal.iter_mut().enumerate() {
+                let p = 8 + i * 3;
+                *c = Color(self.data[p], self.data[p + 1], self.data[p + 2]);
+            }
+            let iw = self.width() as usize;
+            let pixels = &self.data[8 + 768..];
+            for y in y0..y1 {
+                let sy = (map.sy as i32 + (y as i32 - map.dy)) as usize;
+                let row_base = sy * iw;
+                let mut x = clip.x;
+                while x < clip.right() {
+                    let n = (clip.right() - x).min(row.len() as u32) as usize;
+                    let sx = (map.sx as i32 + (x as i32 - map.dx)) as usize;
+                    let src = &pixels[row_base + sx..row_base + sx + n];
+                    for (out, &idx) in row[..n].iter_mut().zip(src) {
+                        *out = pal[idx as usize];
+                    }
+                    painter.pixels(x, y, &row[..n]);
+                    x += n as u32;
+                }
+            }
+            return;
+        }
+        for y in y0..y1 {
             let mut x = clip.x;
             while x < clip.right() {
                 let n = (clip.right() - x).min(row.len() as u32);

@@ -314,8 +314,8 @@ pub fn ap_run(cpu: usize) -> ! {
         if !ran && waiting {
             core::hint::spin_loop();
         } else if !ran {
-            // SAFETY: the timer interrupt wakes the CPU every 4 ms.
-            unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+            // SAFETY: the timer interrupt wakes the CPU every 4 ms and uses the stack.
+            unsafe { asm!("sti", "hlt", "cli") };
         }
     }
 }
@@ -1044,7 +1044,7 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
         }
         nr::WIN_BLIT => {
-            let Some(target) = super::window::blit_target(a as usize, p.pid) else {
+            let Some(target) = super::window::blit_target(a as usize, p.pid, c) else {
                 return -EBADF;
             };
             if !p.space.check(b, target.len() as u64, false) {

@@ -810,35 +810,55 @@ fn sysinfo(console: &mut Console, services: &Services, _: &str) -> Change {
     console.detail(Tone::Accent, format_args!("SYSTEM OVERVIEW"));
     console.detail(
         Tone::Text,
-        format_args!("Kernel      SyllaslopOS / x86_64 long mode"),
+        format_args!("Kernel      SyllaslopOS / x86_64 (Rust no_std)"),
     );
     console.detail(
         Tone::Text,
-        format_args!("Console     slc {VERSION} / kernel mode"),
+        format_args!(
+            "Environment slc {VERSION} / {}",
+            if crate::user::is_async() { "Desktop + ring-3" } else { "console + ring-3" }
+        ),
     );
     console.detail(
         Tone::Text,
         format_args!("Boot        {}", services.loader.unwrap_or("Multiboot2")),
     );
+    let online = crate::smp::online();
+    let listed = crate::smp::listed();
     console.detail(
         Tone::Text,
-        format_args!("Processor   {}", services.cpu.vendor()),
+        format_args!("Processor   {} ({online}/{listed} CPUs)", services.cpu.vendor()),
     );
     if let Some(memory) = services.memory {
-        console.detail(
-            Tone::Text,
-            format_args!(
-                "Usable RAM  {} MiB reported by firmware",
-                memory.usable_bytes / 1_048_576
-            ),
-        );
+        let free_kib = crate::arena::ram().remaining() / 1024;
+        if free_kib > 0 {
+            console.detail(
+                Tone::Text,
+                format_args!(
+                    "Memory      {} MiB RAM / {} KiB arena free",
+                    memory.usable_bytes / 1_048_576,
+                    free_kib
+                ),
+            );
+        } else {
+            console.detail(
+                Tone::Text,
+                format_args!(
+                    "Memory      {} MiB reported by firmware",
+                    memory.usable_bytes / 1_048_576
+                ),
+            );
+        }
     }
     if let Some(video) = services.video {
         console.detail(
             Tone::Text,
             format_args!(
-                "Display     {} x {} / {} bpp RGB",
-                video.width, video.height, video.bpp
+                "Display     {}x{} {}bpp{}",
+                video.width,
+                video.height,
+                video.bpp,
+                if crate::user::is_async() { " (double-buffered)" } else { "" }
             ),
         );
     } else {
@@ -846,7 +866,10 @@ fn sysinfo(console: &mut Console, services: &Services, _: &str) -> Change {
     }
     console.detail(
         Tone::Muted,
-        format_args!("Execution   bootstrap CPU / IRQs masked / exceptions armed"),
+        format_args!(
+            "Execution   {} / ring-3 SYSCALL / preemptive",
+            if online > 1 { "SMP" } else { "single-core" }
+        ),
     );
     Change::Report
 }

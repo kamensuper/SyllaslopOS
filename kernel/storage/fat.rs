@@ -735,6 +735,9 @@ impl<D: Disk> Fs<D> {
                 let mut s = [0u8; SECTOR];
                 s[..part.len()].copy_from_slice(part);
                 if !self.disk.write(self.lba(c) + i as u32, &s) {
+                    if first != 0 {
+                        let _ = self.free_chain(first);
+                    }
                     return Err(Error::Io);
                 }
             }
@@ -750,11 +753,19 @@ impl<D: Disk> Fs<D> {
                 return Err(Error::Exists);
             }
             let first = self.write_chain(data)?;
-            let mut e = self.read_slot(dir, old.slot)?.ok_or(Error::Io)?;
-            e[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
-            e[26..28].copy_from_slice(&(first as u16).to_le_bytes());
-            e[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
-            self.write_slot(dir, old.slot, &e)?;
+            let update = (|| -> Result<(), Error> {
+                let mut e = self.read_slot(dir, old.slot)?.ok_or(Error::Io)?;
+                e[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+                e[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+                e[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+                self.write_slot(dir, old.slot, &e)
+            })();
+            if let Err(err) = update {
+                if first != 0 {
+                    let _ = self.free_chain(first);
+                }
+                return Err(err);
+            }
             if old.cluster >= 2 {
                 self.free_chain(old.cluster)?;
             }
@@ -783,14 +794,20 @@ impl<D: Disk> Fs<D> {
         dot[11] = ATTR_DIR;
         dot[26..28].copy_from_slice(&(c as u16).to_le_bytes());
         dot[20..22].copy_from_slice(&((c >> 16) as u16).to_le_bytes());
-        self.write_slot(c, 0, &dot)?;
         let mut dotdot = dot;
         dotdot[1] = b'.';
         let parent = if dir == self.root { 0 } else { dir };
         dotdot[26..28].copy_from_slice(&(parent as u16).to_le_bytes());
         dotdot[20..22].copy_from_slice(&((parent >> 16) as u16).to_le_bytes());
-        self.write_slot(c, 1, &dotdot)?;
-        self.create(dir, name, ATTR_DIR, c, 0)
+        let res = (|| -> Result<Entry, Error> {
+            self.write_slot(c, 0, &dot)?;
+            self.write_slot(c, 1, &dotdot)?;
+            self.create(dir, name, ATTR_DIR, c, 0)
+        })();
+        if res.is_err() {
+            let _ = self.free_chain(c);
+        }
+        res
     }
 
     /// Delete a file, or a folder that is empty.

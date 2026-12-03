@@ -40,7 +40,7 @@ use crate::rtc;
 use crate::serial::Com1;
 
 /// Input events handled before each repaint, so pointer motion coalesces.
-const BATCH: usize = 32;
+const BATCH: usize = 128;
 /// Idle loop iterations between clock reads.
 const CLOCK_PERIOD: u32 = 2048;
 
@@ -66,6 +66,18 @@ pub fn run(
     }
     let _ = write!(serial, "SYLLASLOPOS: ram arena {} KiB free\r\n", crate::arena::ram().remaining() / 1024);
     desk.attach_doom(game);
+    // Draw each update off screen and copy only finished areas to the
+    // display, so a dragged window never shows the wallpaper under it.
+    let mut back = crate::arena::ram()
+        .slice::<u64>(frame.shadow_bytes().div_ceil(8))
+        .and_then(|words| {
+            let len = words.len() * 8;
+            // SAFETY: the arena hands out these words for good; viewing them
+            // as bytes keeps their size and 8-byte alignment.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), len) };
+            frame.shadow(bytes)
+        });
+    let _ = write!(serial, "SYLLASLOPOS: desktop {}\r\n", if back.is_some() { "double-buffered" } else { "draws directly" });
     desk.open(Program::Terminal, &services);
     let terminal = desk.terminal_mut();
     terminal.log(
@@ -74,8 +86,7 @@ pub fn run(
     );
     desk.tick(crate::time::now());
     desk.invalidate();
-    desk.repaint(&mut frame);
-    frame.flush();
+    draw(&mut desk, &mut frame, back.as_mut());
     services.initial_bytes = frame.bytes_written();
     services.frame_bytes = services.initial_bytes;
     services.last_draw_bytes = services.initial_bytes;
@@ -95,15 +106,40 @@ pub fn run(
     let mut ticks = 0u32;
     loop {
         let mut busy = false;
+        let mut pending: Option<crate::input::Motion> = None;
         for _ in 0..BATCH {
             let Some(event) = keyboard.poll_event() else {
                 break;
             };
             busy = true;
-            let effects = match event {
-                Event::Key(key) => desk.key(key, &services),
-                Event::Pointer(motion) => desk.motion(motion, &services),
-            };
+            match event {
+                Event::Pointer(motion) => {
+                    if let Some(prev) = pending.as_mut() {
+                        if prev.buttons == motion.buttons && prev.wheel == 0 && motion.wheel == 0 {
+                            prev.dx = prev.dx.saturating_add(motion.dx);
+                            prev.dy = prev.dy.saturating_add(motion.dy);
+                            continue;
+                        }
+                        let flush = *prev;
+                        *prev = motion;
+                        let effects = desk.motion(flush, &services);
+                        settle(&mut serial, &mut keyboard, &mut desk, effects, false);
+                    } else {
+                        pending = Some(motion);
+                    }
+                }
+                Event::Key(key) => {
+                    if let Some(motion) = pending.take() {
+                        let effects = desk.motion(motion, &services);
+                        settle(&mut serial, &mut keyboard, &mut desk, effects, false);
+                    }
+                    let effects = desk.key(key, &services);
+                    settle(&mut serial, &mut keyboard, &mut desk, effects, false);
+                }
+            }
+        }
+        if let Some(motion) = pending.take() {
+            let effects = desk.motion(motion, &services);
             settle(&mut serial, &mut keyboard, &mut desk, effects, false);
         }
         if let Some(key) = serial.read().and_then(|byte| serial_keys.feed(byte)) {
@@ -162,8 +198,7 @@ pub fn run(
         }
         if desk.has_damage() {
             let before = frame.bytes_written();
-            desk.repaint(&mut frame);
-            frame.flush();
+            draw(&mut desk, &mut frame, back.as_mut());
             services.frame_bytes = frame.bytes_written();
             services.last_draw_bytes = services.frame_bytes - before;
         }
@@ -171,6 +206,23 @@ pub fn run(
             core::hint::spin_loop();
         }
     }
+}
+
+/// Repaint the damaged areas: off screen, then onto the display, when
+/// there is a back buffer; straight onto the display otherwise.
+fn draw(desk: &mut Server, frame: &mut Framebuffer, back: Option<&mut Framebuffer>) {
+    match back {
+        Some(back) => {
+            let painted = desk.repaint(back);
+            for &rect in painted.rects() {
+                frame.present(back, rect);
+            }
+        }
+        None => {
+            desk.repaint(frame);
+        }
+    }
+    frame.flush();
 }
 
 /// Give the kernel's arena the largest stretch of free RAM above the

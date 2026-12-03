@@ -42,6 +42,7 @@ pub struct Framebuffer {
     video: Video,
     writes: u64,
     caching: Caching,
+    volatile: bool,
     glyphs: Option<&'static mut Atlas>,
 }
 
@@ -119,6 +120,7 @@ impl Framebuffer {
             video,
             writes: 0,
             caching,
+            volatile: true,
             glyphs: Atlas::take(),
         })
     }
@@ -139,6 +141,77 @@ impl Framebuffer {
         Rect::new(0, 0, self.video.width, self.video.height)
     }
 
+    /// Bytes an off-screen copy of this display needs (see `shadow`).
+    pub fn shadow_bytes(&self) -> usize {
+        self.video.pitch as usize * self.video.height as usize
+    }
+
+    /// An off-screen framebuffer laid out exactly like this one, drawn in
+    /// `memory` (at least `shadow_bytes` long, 8-byte aligned). It takes
+    /// over the glyph atlas, since text is then drawn off screen; copy
+    /// finished areas to the display with `present`.
+    pub fn shadow(&mut self, memory: &'static mut [u8]) -> Option<Self> {
+        if memory.len() < self.shadow_bytes() || memory.as_ptr() as usize % 8 != 0 {
+            return None;
+        }
+        Some(Self {
+            base: memory.as_mut_ptr(),
+            video: self.video,
+            writes: 0,
+            caching: self.caching,
+            volatile: false,
+            glyphs: self.glyphs.take(),
+        })
+    }
+
+    /// Copy `rect` from `from`, a `shadow` of this display, onto it.
+    pub fn present(&mut self, from: &Self, rect: Rect) {
+        let rect = rect.intersect(self.bounds());
+        if rect.is_empty() || from.video.pitch != self.video.pitch || from.video.bpp != self.video.bpp {
+            return;
+        }
+        let bytes = usize::from(self.video.bpp / 8);
+        let pitch = self.video.pitch as usize;
+        for y in rect.y..rect.bottom() {
+            let offset = y as usize * pitch + rect.x as usize * bytes;
+            // SAFETY: both buffers share this display's validated layout and
+            // the rows were clipped to its bounds above.
+            unsafe {
+                let source = from.base.add(offset);
+                let target = self.base.add(offset);
+                if bytes == 4 {
+                    let mut source = source.cast::<u32>();
+                    let mut target = target.cast::<u32>();
+                    let mut count = rect.w as usize;
+                    if count > 0 && (target as usize) & 7 != 0 && (source as usize) & 7 != 0 {
+                        write_volatile(target, source.read());
+                        source = source.add(1);
+                        target = target.add(1);
+                        count -= 1;
+                    }
+                    if (target as usize) & 7 == 0 && (source as usize) & 7 == 0 {
+                        let pairs = count / 2;
+                        let (src64, dst64) = (source.cast::<u64>(), target.cast::<u64>());
+                        for i in 0..pairs {
+                            write_volatile(dst64.add(i), src64.add(i).read());
+                        }
+                        source = source.add(pairs * 2);
+                        target = target.add(pairs * 2);
+                        count &= 1;
+                    }
+                    for i in 0..count {
+                        write_volatile(target.add(i), source.add(i).read());
+                    }
+                } else {
+                    for i in 0..rect.w as usize * bytes {
+                        write_volatile(target.add(i), source.add(i).read());
+                    }
+                }
+            }
+        }
+        self.writes += u64::from(rect.w) * u64::from(rect.h);
+    }
+
     /// Drain write-combining buffers so a finished frame reaches the device.
     pub fn flush(&self) {
         // SAFETY: SFENCE only orders and drains stores. Every x86-64 CPU has it.
@@ -147,7 +220,23 @@ impl Framebuffer {
 
     pub fn fill(&mut self, rect: Rect, color: Color) {
         let rect = rect.intersect(self.bounds());
+        if rect.is_empty() {
+            return;
+        }
         let value = packed(color, self.video.channels);
+        if !self.volatile && self.video.bpp == 32 {
+            let pitch = self.video.pitch as usize;
+            for y in rect.y..rect.y + rect.h {
+                let offset = y as usize * pitch + rect.x as usize * 4;
+                // SAFETY: rect is clipped to validated bounds and 32bpp rows are u32-aligned.
+                let row = unsafe {
+                    core::slice::from_raw_parts_mut(self.base.add(offset).cast::<u32>(), rect.w as usize)
+                };
+                row.fill(value);
+            }
+            self.writes += u64::from(rect.w) * u64::from(rect.h);
+            return;
+        }
         for y in rect.y..rect.y + rect.h {
             for x in rect.x..rect.x + rect.w {
                 self.store(x, y, value);
@@ -170,6 +259,29 @@ impl Framebuffer {
             return;
         }
         let count = colors.len().min((self.video.width - x) as usize);
+        if count == 0 {
+            return;
+        }
+        if !self.volatile && self.video.bpp == 32 {
+            let offset = y as usize * self.video.pitch as usize + x as usize * 4;
+            // SAFETY: x..x+count and y are clipped to validated bounds; 32bpp rows are u32-aligned.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(self.base.add(offset).cast::<u32>(), count)
+            };
+            let [r, g, b] = self.video.channels;
+            if r.bits == 8 && g.bits == 8 && b.bits == 8 && r.shift == 16 && g.shift == 8 && b.shift == 0 {
+                for (out, &c) in dst.iter_mut().zip(&colors[..count]) {
+                    *out = (u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2);
+                }
+            } else {
+                let channels = self.video.channels;
+                for (out, &c) in dst.iter_mut().zip(&colors[..count]) {
+                    *out = packed(c, channels);
+                }
+            }
+            self.writes += count as u64;
+            return;
+        }
         for (i, &color) in colors[..count].iter().enumerate() {
             let value = packed(color, self.video.channels);
             self.store(x + i as u32, y, value);
@@ -231,11 +343,14 @@ impl Framebuffer {
         let rect = Rect::new(at.0, at.1, size.0, size.1)
             .intersect(clip)
             .intersect(self.bounds());
+        let solid = packed(ink.fore, self.video.channels);
         for y in rect.y..rect.y + rect.h {
             let row = ((y - at.1) * size.0) as usize;
             for x in rect.x..rect.x + rect.w {
                 let alpha = mask[row + (x - at.0) as usize];
-                if alpha != 0 {
+                if alpha == 255 {
+                    self.store(x, y, solid);
+                } else if alpha != 0 {
                     self.store(
                         x,
                         y,
@@ -254,10 +369,19 @@ impl Framebuffer {
         unsafe {
             let pixel = self.base.add(offset);
             if bytes == 4 {
-                write_volatile(pixel.cast::<u32>(), value);
+                if self.volatile {
+                    write_volatile(pixel.cast::<u32>(), value);
+                } else {
+                    pixel.cast::<u32>().write(value);
+                }
             } else {
-                for (index, byte) in value.to_le_bytes()[..3].iter().enumerate() {
-                    write_volatile(pixel.add(index), *byte);
+                let raw = value.to_le_bytes();
+                for (index, byte) in raw[..3].iter().enumerate() {
+                    if self.volatile {
+                        write_volatile(pixel.add(index), *byte);
+                    } else {
+                        pixel.add(index).write(*byte);
+                    }
                 }
             }
         }
@@ -279,6 +403,7 @@ pub unsafe fn crash_screen<'a>(lines: impl Iterator<Item = &'a [u8]>) {
         video,
         writes: 0,
         caching: Caching::Uncached,
+        volatile: true,
         glyphs: None,
     };
     let back = Color(38, 12, 16);
@@ -405,6 +530,7 @@ mod tests {
             },
             writes: 0,
             caching: Caching::Uncached,
+            volatile: false,
             glyphs: None,
         }
     }
@@ -442,6 +568,7 @@ mod tests {
             },
             writes: 0,
             caching: Caching::Uncached,
+            volatile: false,
             glyphs: None,
         };
         fb.fill(Rect::new(2, 0, u32::MAX, 4), Color(1, 2, 3));
@@ -525,5 +652,47 @@ mod tests {
         fb.pixel(0, 4, Color(1, 2, 3));
         assert_eq!(fb.bytes_written(), 4);
         assert_eq!(storage[15], 0x010203);
+    }
+
+    #[test]
+    fn present_copies_every_alignment_and_clips() {
+        let mut src_words = [0u64; 16 * 8 / 2];
+        let mut dst_words = [0u64; 16 * 8 / 2];
+        let src_pixels = unsafe {
+            core::slice::from_raw_parts_mut(src_words.as_mut_ptr().cast::<u32>(), 16 * 8)
+        };
+        for (i, p) in src_pixels.iter_mut().enumerate() {
+            *p = 0x1000_0000 + i as u32;
+        }
+        let src_fb = canvas(src_pixels, 16, 8);
+        let rects = [
+            Rect::new(0, 0, 6, 2),   // even x, even w (pure u64)
+            Rect::new(1, 1, 6, 2),   // odd x, even w (u32 + u64 + u32)
+            Rect::new(1, 2, 5, 2),   // odd x, odd w (u32 + u64)
+            Rect::new(2, 3, 5, 2),   // even x, odd w (u64 + u32)
+            Rect::new(3, 4, 1, 3),   // 1px wide at odd x
+            Rect::new(13, 6, 10, 5), // clipped at right & bottom edges
+        ];
+        for rect in rects {
+            dst_words.fill(0xdead_beef_dead_beef);
+            let dst_pixels = unsafe {
+                core::slice::from_raw_parts_mut(dst_words.as_mut_ptr().cast::<u32>(), 16 * 8)
+            };
+            let mut dst_fb = canvas(dst_pixels, 16, 8);
+            dst_fb.present(&src_fb, rect);
+            let clipped = rect.intersect(dst_fb.bounds());
+            assert_eq!(dst_fb.bytes_written(), u64::from(clipped.w) * u64::from(clipped.h) * 4);
+            for y in 0..8u32 {
+                for x in 0..16u32 {
+                    let idx = (y * 16 + x) as usize;
+                    let expected = if clipped.contains(x, y) {
+                        0x1000_0000 + idx as u32
+                    } else {
+                        0xdead_beef
+                    };
+                    assert_eq!(dst_pixels[idx], expected, "rect {rect:?} pixel {x},{y}");
+                }
+            }
+        }
     }
 }

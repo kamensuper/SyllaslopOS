@@ -688,6 +688,9 @@ impl Apps {
                     b.resized(content);
                 }
             }
+            Program::User => {
+                crate::user::window::request_resize(usize::from(win.inst), content.w, content.h);
+            }
             _ => {}
         }
     }
@@ -788,8 +791,12 @@ impl Apps {
         match program {
             Program::User => {
                 use crate::user::window;
-                let (dx, dy) = (x.saturating_sub(content.x) as i32, y.saturating_sub(content.y) as i32);
-                window::push(usize::from(win.inst), window::Event { kind: window::EV_DOWN, a: dx, b: dy, c: 1 });
+                let slot = usize::from(win.inst);
+                let surf = user_surface_rect(content, slot);
+                if surf.contains(x, y) {
+                    let (dx, dy) = user_pointer_pos(content, slot, x, y);
+                    window::push(slot, window::Event { kind: window::EV_DOWN, a: dx, b: dy, c: 1 });
+                }
                 Reply::Ignored
             }
             Program::Monitor => Reply::Ignored,
@@ -880,18 +887,60 @@ impl Apps {
         match program {
             Program::User => {
                 use crate::user::window;
-                painter.fill(content, Color(255, 255, 255));
                 let slot = usize::from(win.inst);
                 let (w, h) = window::size(slot);
-                let Some(px) = window::pixels(slot) else { return };
+                let Some(px) = window::pixels(slot) else {
+                    painter.fill(content, FACE);
+                    return;
+                };
+                if w == 0 || h == 0 {
+                    painter.fill(content, FACE);
+                    return;
+                }
+                let surf = user_surface_rect(content, slot);
+                if surf != content {
+                    // Subtle theme-matched pillarbox/letterbox margins only when aspect differs.
+                    painter.fill(Rect::new(content.x, content.y, content.w, surf.y - content.y), FACE);
+                    painter.fill(Rect::new(content.x, surf.bottom(), content.w, content.bottom() - surf.bottom()), FACE);
+                    painter.fill(Rect::new(content.x, surf.y, surf.x - content.x, surf.h), FACE);
+                    painter.fill(Rect::new(surf.right(), surf.y, content.right() - surf.right(), surf.h), FACE);
+                }
+                let vis = painter.clip.intersect(surf);
+                if vis.is_empty() {
+                    return;
+                }
                 let mut row = [Color(0, 0, 0); window::MAX_W as usize];
-                let cols = w.min(content.w) as usize;
-                for y in 0..h.min(content.h) {
-                    let line = &px[(y * w * 4) as usize..][..cols * 4];
-                    for (i, c) in row[..cols].iter_mut().enumerate() {
-                        *c = Color(line[i * 4 + 2], line[i * 4 + 1], line[i * 4]);
+                let cols = (vis.w as usize).min(row.len());
+                if surf.w == w && surf.h == h {
+                    let x0 = (vis.x - surf.x) as usize;
+                    for sy in vis.y..vis.bottom() {
+                        let y = sy - surf.y;
+                        let line = &px[((y * w) as usize + x0) * 4..][..cols * 4];
+                        for (i, c) in row[..cols].iter_mut().enumerate() {
+                            *c = Color(line[i * 4 + 2], line[i * 4 + 1], line[i * 4]);
+                        }
+                        painter.pixels(vis.x, sy, &row[..cols]);
                     }
-                    painter.pixels(content.x, content.y + y, &row[..cols]);
+                } else {
+                    // Universal aspect-preserving scanline scale (zero inner divides, row reuse).
+                    let mut x_lut = [0u16; window::MAX_W as usize];
+                    for (i, dst_x) in x_lut[..cols].iter_mut().enumerate() {
+                        let rx = (vis.x - surf.x) as usize + i;
+                        *dst_x = ((rx * w as usize) / surf.w as usize).min(w as usize - 1) as u16;
+                    }
+                    let mut last_src_y = usize::MAX;
+                    for dy in vis.y..vis.bottom() {
+                        let src_y = (((dy - surf.y) as usize * h as usize) / surf.h as usize).min(h as usize - 1);
+                        if src_y != last_src_y {
+                            let line = &px[(src_y * w as usize) * 4..];
+                            for (out, &sx) in row[..cols].iter_mut().zip(&x_lut[..cols]) {
+                                let p = usize::from(sx) * 4;
+                                *out = Color(line[p + 2], line[p + 1], line[p]);
+                            }
+                            last_src_y = src_y;
+                        }
+                        painter.pixels(vis.x, dy, &row[..cols]);
+                    }
                 }
             }
             Program::Terminal => {
@@ -935,6 +984,38 @@ impl Apps {
             Program::Viewer => {}
         }
     }
+}
+
+/// Where a ring-3 window surface sits inside `content`: 1:1 when sizes match,
+/// otherwise aspect-preserving fitted and centred so no app ever floats as a
+/// tiny box in an empty window.
+pub fn user_surface_rect(content: Rect, slot: usize) -> Rect {
+    let (w, h) = crate::user::window::size(slot);
+    if w == 0 || h == 0 || content.is_empty() {
+        return content;
+    }
+    if w == content.w && h == content.h {
+        return content;
+    }
+    let (dw, dh) = if u64::from(content.w) * u64::from(h) <= u64::from(content.h) * u64::from(w) {
+        (content.w, ((u64::from(content.w) * u64::from(h)) / u64::from(w)).max(1) as u32)
+    } else {
+        (((u64::from(content.h) * u64::from(w)) / u64::from(h)).max(1) as u32, content.h)
+    };
+    Rect::new(content.x + (content.w - dw) / 2, content.y + (content.h - dh) / 2, dw, dh)
+}
+
+/// Exact inverse affine transform from screen pointer `(x, y)` into the
+/// ring-3 surface's native `(w, h)` coordinate space.
+pub fn user_pointer_pos(content: Rect, slot: usize, x: u32, y: u32) -> (i32, i32) {
+    let (w, h) = crate::user::window::size(slot);
+    let surf = user_surface_rect(content, slot);
+    if w == 0 || h == 0 || surf.w == 0 || surf.h == 0 {
+        return (x as i32 - content.x as i32, y as i32 - content.y as i32);
+    }
+    let sx = ((i64::from(x) - i64::from(surf.x)) * i64::from(w)) / i64::from(surf.w);
+    let sy = ((i64::from(y) - i64::from(surf.y)) * i64::from(h)) / i64::from(surf.h);
+    (sx as i32, sy as i32)
 }
 
 /// What opening a document asks the desktop to do.
@@ -1460,19 +1541,16 @@ fn shell_view(
 }
 
 fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &Style) {
-    painter.border(frame, 2, FACE);
-    painter.bevel(frame.inset(2), false);
-    let area = frame.inset(4);
-    painter.fill(area, TERM_BACK);
+    painter.fill(frame, TERM_BG);
     let scale = console.zoom.clamp(1, MAX_SCALE);
     let (cell, glyph) = (BODY.w * scale, BODY.h * scale);
-    let line = glyph + 4 * scale;
-    let inner = area.inset(8);
+    let line = glyph + 5 * scale;
+    let inner = frame.inset(10);
     let field = Rect::new(
-        inner.x,
-        inner.bottom().saturating_sub(glyph + 10),
-        inner.w,
-        glyph + 10,
+        frame.x,
+        frame.bottom().saturating_sub(glyph + 14),
+        frame.w,
+        glyph + 14,
     );
     let output = Rect::new(
         inner.x,
@@ -1483,28 +1561,42 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
     let cols = (output.w / cell).max(1) as usize;
     let mut rows = [(0u8, 0u8); 64];
     let count = visual_rows(console, cols, (output.h / line) as usize, &mut rows);
+    let row_hl = Color(28, 28, 42);
+    let divider = Color(42, 40, 58);
     for (number, &(index, offset)) in rows[..count].iter().enumerate() {
         let Some(row) = console.row(usize::from(index)) else {
             continue;
         };
+        let y_row = output.y + number as u32 * line;
         let selected = console.view.searchable() && usize::from(index) == console.selected;
+        let bg = if selected {
+            painter.fill(Rect::new(output.x.saturating_sub(4), y_row.saturating_sub(1), output.w + 8, line), row_hl);
+            row_hl
+        } else {
+            TERM_BG
+        };
         let fore = if selected {
             style.accent
         } else {
             on_dark(row.tone, style)
         };
         painter.text(
-            Rect::new(output.x, output.y + number as u32 * line, output.w, line),
+            Rect::new(output.x, y_row + scale, output.w, glyph),
             chunk(row.bytes(), usize::from(offset), cols),
             &BODY,
             scale,
             fore,
-            TERM_BACK,
+            bg,
         );
+        if number == 0 && offset == 0 && row.tone == Tone::Accent {
+            painter.fill(Rect::new(output.x, y_row + line - 2, output.w, 1), divider);
+        }
     }
 
-    painter.fill(field, FIELD);
-    let y = field.y + 5;
+    let bar_bg = Color(20, 20, 30);
+    painter.fill(field, bar_bg);
+    painter.fill(Rect::new(field.x, field.y, field.w, 1), divider);
+    let y = field.y + 7;
     let (edit, symbol, placeholder) = match console.view {
         View::Activity => (
             &console.prompt,
@@ -1528,7 +1620,7 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
                 &BODY,
                 scale,
                 MUTED_DARK,
-                FIELD,
+                bar_bg,
             );
             return;
         }
@@ -1539,7 +1631,7 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
         &BODY,
         scale,
         style.accent,
-        FIELD,
+        bar_bg,
     );
     let start_x = field.x + 10 + cell * 2;
     let width = field.right().saturating_sub(start_x + 8);
@@ -1548,9 +1640,9 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
     let first = edit.cursor.saturating_sub(visible - 1);
     let text = Rect::new(start_x, y, width, glyph);
     if typed.is_empty() {
-        painter.text(text, placeholder, &BODY, scale, MUTED_DARK, FIELD);
+        painter.text(text, placeholder, &BODY, scale, MUTED_DARK, bar_bg);
     } else {
-        painter.text(text, &typed[first.min(typed.len())..], &BODY, scale, LIGHT, FIELD);
+        painter.text(text, &typed[first.min(typed.len())..], &BODY, scale, LIGHT, bar_bg);
     }
     let caret = start_x + (edit.cursor - first) as u32 * cell;
     if console.view == View::Activity {
@@ -1561,7 +1653,7 @@ fn terminal(painter: &mut Painter<'_>, frame: Rect, console: &Console, style: &S
                 &BODY,
                 scale,
                 GHOST,
-                FIELD,
+                bar_bg,
             );
         }
     }
