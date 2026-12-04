@@ -107,6 +107,8 @@ pub mod nr {
     pub const AUDIO_WRITE: u64 = 1019;
     /// BOOT_MOD(name_ptr, offset, buf_ptr, len): query size (buf=0,len=0) or read bytes from a multiboot2 module.
     pub const BOOT_MOD: u64 = 1020;
+    /// NET_GET(url_ptr, url_len, buf_ptr, buf_len): HTTP/HTTPS GET into buf; returns body bytes or -errno.
+    pub const NET_GET: u64 = 1021;
 }
 
 /// Error numbers, returned negated.

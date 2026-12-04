@@ -105,7 +105,7 @@ impl Prefs {
                 out[n] = b;
                 n += 1;
             }
-            n += crate::web::format_number(value as i64, &mut out[n..]);
+            n += super::format_number(value as i64, &mut out[n..]);
             out[n] = b'\n';
             n += 1;
         }

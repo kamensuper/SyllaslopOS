@@ -4,7 +4,6 @@
 //! System Monitor runs the console's inspection commands, Calculator its
 //! evaluator, and Appearance its `theme` command.
 use super::accessories;
-use super::browser::Browser;
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
@@ -312,11 +311,9 @@ pub struct Apps {
     pub terminal: Console,
     pub wallpaper: Wallpaper,
     /// Why DOOM is unavailable, shown in its window.
-    pub browser: Browser,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
     /// Wander windows after the first.
-    more_browsers: [Option<&'static mut Browser>; EXTRA],
     /// Terminal windows after the first: each its own console, in the arena.
     more: [Option<&'static mut Console>; TERMINALS],
     /// Each Terminal's mouse selection (anchor, end).
@@ -332,10 +329,8 @@ impl Apps {
         Self {
             terminal: Console::new(),
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
-            browser: Browser::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
-            more_browsers: [const { None }; EXTRA],
             sel: [None; TERMINALS],
             last_key_ms: [0; TERMINALS],
             cursor_at: [const { core::cell::Cell::new(None) }; TERMINALS],
@@ -375,54 +370,6 @@ impl Apps {
         match inst {
             0 => Some(&self.terminal),
             i => self.more.get(usize::from(i))?.as_deref(),
-        }
-    }
-
-    fn browser_at(&mut self, inst: u8) -> Option<&mut Browser> {
-        match inst {
-            0 => Some(&mut self.browser),
-            i => self.more_browsers.get_mut(usize::from(i))?.as_deref_mut(),
-        }
-    }
-
-    fn browser_ref(&self, inst: u8) -> Option<&Browser> {
-        match inst {
-            0 => Some(&self.browser),
-            i => self.more_browsers.get(usize::from(i))?.as_deref(),
-        }
-    }
-
-    /// Advance every Wander window's load; a bit per window that changed.
-    pub fn pump_browsers(&mut self) -> u32 {
-        let mut changed = 0;
-        for inst in 0..EXTRA as u8 {
-            if self.browser_at(inst).is_some_and(|b| b.pump()) {
-                changed |= 1 << inst;
-            }
-        }
-        changed
-    }
-
-    /// The next Wander window's line about a finished load, if any.
-    pub fn take_wander_report(&mut self) -> Option<([u8; 300], usize)> {
-        (0..EXTRA as u8).find_map(|inst| self.browser_at(inst).and_then(|b| b.take_report()))
-    }
-
-    /// A fresh state for window `inst` (after the first) of a program that
-    /// allows several; a slot used before is reset, keeping its memory.
-    fn new_window_state(&mut self, win: Win) {
-        let i = usize::from(win.inst);
-        if win.inst == 0 || i >= EXTRA {
-            return;
-        }
-        match win.program {
-            // Each Wander window keeps its own page (about 1.6 MiB, taken
-            // on first open); the download buffer is shared.
-            Program::Browser => match self.more_browsers[i].as_deref_mut() {
-                Some(b) => b.reset(),
-                None => self.more_browsers[i] = place(Browser::window(win.inst)),
-            },
-            _ => {}
         }
     }
 
@@ -569,11 +516,6 @@ impl Apps {
                 c.fg = None;
             }
         }
-        if win.program == Program::Browser {
-            if let Some(b) = self.browser_at(win.inst) {
-                b.closed();
-            }
-        }
         // Closing a program's window ends the program.
         if win.program == Program::User {
             if let Some(pid) = crate::user::window::closed_by_user(usize::from(win.inst)) {
@@ -588,15 +530,7 @@ impl Apps {
             self.new_terminal(win.inst);
             self.scrollback(win.inst);
         }
-        self.new_window_state(win);
-        match program {
-            Program::Browser => {
-                if let Some(b) = self.browser_at(win.inst) {
-                    b.opened();
-                }
-            }
-            _ => {}
-        }
+
     }
 
     /// /bin/view made a picture the wallpaper (the WALLPAPER call): show it
@@ -663,10 +597,8 @@ impl Apps {
                         return Reply::Ignored;
                     }
                     Program::Browser => {
-                        self.browser.opened();
-                        let mut url = [0u8; 300];
-                        let k = storage_url(&path[..n], &mut url);
-                        self.browser.go(&url[..k], true);
+                        open_wander(&path[..n]);
+                        return Reply::Ignored;
                     }
                     _ => {}
                 }
@@ -678,11 +610,6 @@ impl Apps {
     /// The window of `program` now has `content` to draw in.
     pub fn resized(&mut self, win: Win, content: Rect) {
         match win.program {
-            Program::Browser => {
-                if let Some(b) = self.browser_at(win.inst) {
-                    b.resized(content);
-                }
-            }
             Program::User => {
                 crate::user::window::request_resize(usize::from(win.inst), content.w, content.h);
             }
@@ -759,7 +686,7 @@ impl Apps {
             }
             Program::Monitor | Program::About | Program::Calculator => Reply::Ignored,
             Program::Doom => Reply::Ignored,
-            Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
+            Program::Browser => Reply::Ignored,
             Program::Editor => Reply::Ignored,
             Program::Viewer => Reply::Ignored,
             Program::Files => Reply::Ignored,
@@ -790,7 +717,7 @@ impl Apps {
             Program::Monitor => Reply::Ignored,
             Program::Calculator => Reply::Ignored,
             Program::Appearance => self.appearance_click(content, x, y, services),
-            Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
+            Program::Browser => Reply::Ignored,
             Program::Editor => Reply::Ignored,
             Program::Viewer => Reply::Ignored,
             Program::Files => Reply::Ignored,
@@ -960,11 +887,7 @@ impl Apps {
             }
             Program::About => {}
             Program::Doom => {}
-            Program::Browser => {
-                if let Some(b) = self.browser_ref(win.inst) {
-                    b.draw(painter, content, style);
-                }
-            }
+            Program::Browser => {}
             Program::Files => {}
             Program::Editor => {}
             Program::Viewer | Program::Media => {}
@@ -1032,6 +955,14 @@ pub fn play_media(path: &[u8]) {
     use crate::console::unix::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/media") {
         let _ = crate::user::launch(&file, &[b"media", path]);
+    }
+}
+
+/// Start /bin/wander on `path` (a local HTML page from Files).
+pub fn open_wander(path: &[u8]) {
+    use crate::console::unix::{resolve, Path};
+    if let Some(file) = resolve(&Path::ROOT, b"/bin/wander") {
+        let _ = crate::user::launch(&file, &[b"wander", path]);
     }
 }
 

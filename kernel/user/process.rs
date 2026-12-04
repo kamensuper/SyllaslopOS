@@ -1269,6 +1269,34 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
             avail as i64
         }
+        nr::NET_GET => {
+            let ulen = b as usize;
+            if ulen == 0 || ulen > 512 {
+                return -EINVAL;
+            }
+            let mut ubuf = [0u8; 512];
+            if !p.space.read(a, &mut ubuf[..ulen]) {
+                return -EFAULT;
+            }
+            const MAX_NET: usize = 256 * 1024;
+            static mut NET_SCRATCH: [u8; MAX_NET] = [0u8; MAX_NET];
+            let cap = (f.r10 as usize).min(MAX_NET);
+            if cap == 0 {
+                return -EINVAL;
+            }
+            // SAFETY: syscalls execute exclusively on the BSP.
+            let scratch = unsafe { &mut *core::ptr::addr_of_mut!(NET_SCRATCH) };
+            match crate::net::get(&ubuf[..ulen], &mut scratch[..cap]) {
+                Ok(resp) => {
+                    let n = resp.body_len.min(cap);
+                    if !p.space.write(c, &scratch[..n]) {
+                        return -EFAULT;
+                    }
+                    n as i64
+                }
+                Err(_) => -EIO,
+            }
+        }
         nr::STATFS => {
             let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
                 return -EIO;

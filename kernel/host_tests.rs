@@ -20,7 +20,6 @@ mod serial;
 mod smp;
 mod storage;
 mod timer;
-mod web;
 
 fn halt() -> ! {
     unreachable!("the host tests never halt the machine")

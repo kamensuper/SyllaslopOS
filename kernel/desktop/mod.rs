@@ -9,7 +9,6 @@
 //! desktop. Everything here is bounded: no heap, one window per program.
 mod accessories;
 mod apps;
-mod browser;
 mod customize;
 mod datetime;
 pub mod prefs;
@@ -153,7 +152,6 @@ pub fn run(
                 console::serial_prompt(&mut serial, terminal);
             }
         }
-        desk.pump_browser();
         if let Some((result, waiters)) = crate::time::pump() {
             if desk.time_synced(result, waiters) {
                 let terminal = desk.terminal();
@@ -171,11 +169,6 @@ pub fn run(
                 let _ = write!(serial, "\r\x1b[2KSLC DESKTOP time not synced: {problem}\r\n");
             }
             None => {}
-        }
-        if let Some((line, n)) = desk.take_wander_report() {
-            serial.write(b"\r\x1b[2KSLC DESKTOP wander ");
-            serial.write(&line[..n]);
-            serial.write(b"\r\n");
         }
         desk.blink(clock.now_ms());
         ticks = ticks.wrapping_add(1);
@@ -282,4 +275,31 @@ fn settle(
         console::report(serial, desk.terminal());
         console::serial_prompt(serial, desk.terminal());
     }
+}
+
+/// Format a signed decimal integer into `out`, returning bytes written.
+pub(super) fn format_number(mut v: i64, out: &mut [u8]) -> usize {
+    if out.is_empty() { return 0; }
+    let mut n = 0usize;
+    let mut u = if v < 0 {
+        out[0] = b'-';
+        n = 1;
+        v.unsigned_abs()
+    } else {
+        v as u64
+    };
+    let mut tmp = [0u8; 20];
+    let mut k = 0usize;
+    loop {
+        tmp[k] = b'0' + (u % 10) as u8;
+        k += 1;
+        u /= 10;
+        if u == 0 { break; }
+    }
+    while k > 0 && n < out.len() {
+        k -= 1;
+        out[n] = tmp[k];
+        n += 1;
+    }
+    n
 }

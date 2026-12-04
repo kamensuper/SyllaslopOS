@@ -254,7 +254,7 @@ pub fn draw_calendar(painter: &mut Painter<'_>, frame: Rect, year: i32, month: u
             painter.fill(cell.inset(2), face);
         }
         let mut digits = [0u8; 4];
-        let n = crate::web::format_number(i64::from(day), &mut digits);
+        let n = super::format_number(i64::from(day), &mut digits);
         painter.text(canvas::centred(cell, &digits[..n], &SMALL), &digits[..n], &SMALL, 1, ink, face);
     }
 }
