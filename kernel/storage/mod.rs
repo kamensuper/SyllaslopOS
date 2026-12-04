@@ -191,6 +191,25 @@ mod tests {
     }
 
     #[test]
+    fn rename_moves_and_atomically_replaces_files() {
+        let mut fs = fresh();
+        let root = fs.root_entry().cluster;
+        let a = fs.write_file(root, b"draft.txt", b"new-version").unwrap();
+        let _ = fs.write_file(root, b"target.txt", b"old-version").unwrap();
+        // Atomic replace of target.txt with draft.txt
+        let replaced = fs.rename(&a, root, b"target.txt").unwrap();
+        assert!(fs.find(root, b"draft.txt").is_err());
+        let mut buf = [0u8; 32];
+        let n = fs.read(&replaced, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"new-version");
+        // Simple rename to a new name
+        let renamed = fs.rename(&replaced, root, b"final.txt").unwrap();
+        assert!(fs.find(root, b"target.txt").is_err());
+        let n2 = fs.read(&renamed, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"new-version");
+    }
+
+    #[test]
     fn the_sample_volume_has_its_files() {
         with_fs(|fs| {
             let readme = fs.open(b"/README.TXT").unwrap();

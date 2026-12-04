@@ -18,6 +18,10 @@ pub const NAME_MAX: usize = 96;
 pub trait Disk {
     fn read(&mut self, lba: u32, buf: &mut [u8; SECTOR]) -> bool;
     fn write(&mut self, lba: u32, buf: &[u8; SECTOR]) -> bool;
+    /// Flush volatile drive write caches at a filesystem commit barrier.
+    fn sync(&mut self) -> bool {
+        true
+    }
     fn sectors(&self) -> u32;
 }
 
@@ -769,11 +773,19 @@ impl<D: Disk> Fs<D> {
             if old.cluster >= 2 {
                 self.free_chain(old.cluster)?;
             }
+            if !self.disk.sync() {
+                return Err(Error::Io);
+            }
             return self.find(dir, name);
         }
         let first = self.write_chain(data)?;
         match self.create(dir, name, 0x20, first, data.len() as u32) {
-            Ok(e) => Ok(e),
+            Ok(e) => {
+                if !self.disk.sync() {
+                    return Err(Error::Io);
+                }
+                Ok(e)
+            }
             Err(e) => {
                 if first != 0 {
                     let _ = self.free_chain(first);
@@ -804,10 +816,18 @@ impl<D: Disk> Fs<D> {
             self.write_slot(c, 1, &dotdot)?;
             self.create(dir, name, ATTR_DIR, c, 0)
         })();
-        if res.is_err() {
-            let _ = self.free_chain(c);
+        match res {
+            Ok(e) => {
+                if !self.disk.sync() {
+                    return Err(Error::Io);
+                }
+                Ok(e)
+            }
+            Err(err) => {
+                let _ = self.free_chain(c);
+                Err(err)
+            }
         }
-        res
     }
 
     /// Delete a file, or a folder that is empty.
@@ -831,7 +851,67 @@ impl<D: Disk> Fs<D> {
         if entry.cluster >= 2 {
             self.free_chain(entry.cluster)?;
         }
+        if !self.disk.sync() {
+            return Err(Error::Io);
+        }
         Ok(())
+    }
+
+    /// Rename or move `src` into `dst_dir` as `dst_name`. If `dst_name` already
+    /// exists as a regular file (and `src` is a file), replaces it atomically
+    /// by repointing the destination directory entry before freeing old clusters.
+    pub fn rename(&mut self, src: &Entry, dst_dir: u32, dst_name: &[u8]) -> Result<Entry, Error> {
+        if src.dir && dst_dir == src.cluster {
+            return Err(Error::BadName);
+        }
+        if let Ok(existing) = self.find(dst_dir, dst_name) {
+            if existing.parent == src.parent && existing.slot == src.slot {
+                return Ok(existing);
+            }
+            if existing.dir || src.dir {
+                return Err(Error::Exists);
+            }
+            // Atomic file replacement: point destination entry at src's chain.
+            let mut e = self.read_slot(dst_dir, existing.slot)?.ok_or(Error::Io)?;
+            e[20..22].copy_from_slice(&((src.cluster >> 16) as u16).to_le_bytes());
+            e[26..28].copy_from_slice(&(src.cluster as u16).to_le_bytes());
+            e[28..32].copy_from_slice(&src.size.to_le_bytes());
+            self.write_slot(dst_dir, existing.slot, &e)?;
+            let first = src.slot - src.lfn as u32;
+            for index in first..=src.slot {
+                let mut old_slot = self.read_slot(src.parent, index)?.ok_or(Error::Io)?;
+                old_slot[0] = 0xe5;
+                self.write_slot(src.parent, index, &old_slot)?;
+            }
+            if existing.cluster >= 2 && existing.cluster != src.cluster {
+                self.free_chain(existing.cluster)?;
+            }
+            if !self.disk.sync() {
+                return Err(Error::Io);
+            }
+            return self.find(dst_dir, dst_name);
+        }
+
+        let attr = if src.dir { ATTR_DIR } else { 0x20 };
+        let created = self.create(dst_dir, dst_name, attr, src.cluster, src.size)?;
+        let first = src.slot - src.lfn as u32;
+        for index in first..=src.slot {
+            let mut old_slot = self.read_slot(src.parent, index)?.ok_or(Error::Io)?;
+            old_slot[0] = 0xe5;
+            self.write_slot(src.parent, index, &old_slot)?;
+        }
+        if src.dir && dst_dir != src.parent {
+            if let Some(mut dotdot) = self.read_slot(src.cluster, 1)? {
+                let parent = if dst_dir == self.root { 0 } else { dst_dir };
+                dotdot[26..28].copy_from_slice(&(parent as u16).to_le_bytes());
+                dotdot[20..22].copy_from_slice(&((parent >> 16) as u16).to_le_bytes());
+                self.write_slot(src.cluster, 1, &dotdot)?;
+            }
+        }
+        if !self.disk.sync() {
+            return Err(Error::Io);
+        }
+        Ok(created)
     }
 }
 

@@ -297,20 +297,21 @@ pub fn ap_run(cpu: usize) -> ! {
             if OWNER[slot].load(Ordering::Relaxed) != FREE_OWNER || !take(slot, cpu as u8) {
                 continue;
             }
-            let p = &procs()[slot];
+            // SAFETY: this AP won `OWNER[slot]` via `take`.
+            let p = unsafe { proc_slot(slot) };
             if p.state != State::Runnable || p.owner == 255 || KILLED[slot].load(Ordering::Acquire) {
                 give_back(slot);
                 continue;
             }
             ran = true;
             if step(slot) == FAULTED {
-                procs()[slot].state = State::Faulted;
+                unsafe { proc_slot(slot) }.state = State::Faulted;
             }
             give_back(slot);
         }
         // A call waiting for CPU 0 comes back in microseconds: spin for
         // it rather than sleep until the next 4 ms tick.
-        let waiting = procs().iter().any(|p| p.state == State::Syscall);
+        let waiting = WAITING_SYSCALLS.load(Ordering::Acquire) != 0;
         if !ran && waiting {
             core::hint::spin_loop();
         } else if !ran {
@@ -377,7 +378,17 @@ static mut POOL_READY: bool = false;
 static mut NEXT_PID: u32 = 1;
 /// Programs that can exist at once.
 pub const MAX: usize = 16;
-static mut PROCS: [Process; MAX] = [const { Process::EMPTY }; MAX];
+/// Per-slot interior-mutable wrapper so the BSP and APs can each borrow
+/// disjoint slots (proven by `OWNER[slot]`) without creating aliasing
+/// `&mut [Process; MAX]` references across CPUs.
+#[repr(transparent)]
+struct ProcSlot(core::cell::UnsafeCell<Process>);
+// SAFETY: each slot is accessed exclusively by the CPU that won `OWNER[slot]`.
+unsafe impl Sync for ProcSlot {}
+
+static PROCS: [ProcSlot; MAX] = [const { ProcSlot(core::cell::UnsafeCell::new(Process::EMPTY)) }; MAX];
+/// Bitmask of slots parked in `State::Syscall` awaiting BSP service.
+static WAITING_SYSCALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The slot of the program running now (valid while it runs).
 /// The PIT interrupts ring 3 (see `init_preemption`).
 static mut PREEMPT: bool = false;
@@ -533,11 +544,15 @@ fn flush(w: &Writer) -> i64 {
     }
 }
 
-/// Close every file of a program (writing out what it wrote).
-fn close_all(p: &mut Process) {
+/// Close every file of a program. Only commits buffered writes when `commit`
+/// is true (clean exit); faulted or killed programs drop uncommitted buffers
+/// instead of silently truncating files on disk.
+fn close_all(p: &mut Process, commit: bool) {
     for f in p.files.iter_mut() {
-        if let Some(File { w: Some(w), .. }) = f {
-            flush(w);
+        if commit {
+            if let Some(File { w: Some(w), .. }) = f {
+                flush(w);
+            }
         }
         *f = None;
     }
@@ -728,15 +743,24 @@ unsafe fn leave(why: u64) -> ! {
     syllaslop_user_leave(percpu().kernel_rsp, why)
 }
 
+/// Borrow a single owned slot without aliasing any other CPU's slot.
+///
+/// # Safety
+/// The caller must exclusively own `slot` (via `OWNER[slot]` or single-CPU mode).
+unsafe fn proc_slot(slot: usize) -> &'static mut Process {
+    &mut *PROCS[slot].0.get()
+}
+
 fn procs() -> &'static mut [Process; MAX] {
-    // SAFETY: one CPU, and only kernel code touches the table.
-    unsafe { &mut *addr_of_mut!(PROCS) }
+    // SAFETY: `ProcSlot` is `#[repr(transparent)]` over `UnsafeCell<Process>`;
+    // only called on the BSP for single-CPU scans.
+    unsafe { &mut *(PROCS.as_ptr() as *mut [Process; MAX]) }
 }
 
 /// The program running now.
 fn proc() -> &'static mut Process {
-    // The slot is set before every entry to ring 3.
-    &mut procs()[percpu().current]
+    // SAFETY: `percpu().current` is owned by this CPU while it runs.
+    unsafe { proc_slot(percpu().current) }
 }
 
 /// A fault in ring 3 ends the program, not the kernel.
@@ -841,6 +865,7 @@ extern "C" fn syllaslop_syscall(frame: &mut Frame) {
         // On an AP: hand the call to the BSP, which owns all kernel state.
         p.frame = *frame;
         p.state = State::Syscall;
+        WAITING_SYSCALLS.fetch_or(1u32 << percpu().current, Ordering::Release);
         // SAFETY: on this CPU's program kernel stack.
         unsafe { leave(PARKED) }
     }
@@ -1147,6 +1172,33 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 None => -EIO,
             },
             Err(e) => e,
+        },
+        nr::RENAME => match (user_path(p, a), user_path(p, b)) {
+            (Ok(src_path), Ok(dst_path)) => {
+                let dst = dst_path.bytes();
+                let parent = storage::parent(dst);
+                let name = match dst.iter().rposition(|&ch| ch == b'/') {
+                    Some(i) => &dst[i + 1..],
+                    None => dst,
+                };
+                if name.is_empty() {
+                    -EINVAL
+                } else {
+                    match storage::with_fs(|fs| {
+                        let src = fs.open(src_path.bytes())?;
+                        let dir = fs.open(parent)?;
+                        if !dir.dir {
+                            return Err(storage::Error::NotADirectory);
+                        }
+                        fs.rename(&src, dir.cluster, name).map(|_| ())
+                    }) {
+                        Some(Ok(())) => 0,
+                        Some(Err(e)) => errno_of(e),
+                        None => -EIO,
+                    }
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => e,
         },
         nr::STATFS => {
             let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
@@ -1599,9 +1651,9 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     Ok(slot)
 }
 
-fn release(slot: usize) {
+fn release(slot: usize, commit: bool) {
     let p = &mut procs()[slot];
-    close_all(p);
+    close_all(p, commit);
     super::window::close_owned(p.pid);
     let pid = p.pid;
     for e in exits().iter_mut().filter(|e| e.0 == pid) {
@@ -1619,6 +1671,7 @@ fn release(slot: usize) {
     if let Some(f) = frames() {
         p.space.destroy(f);
     }
+    WAITING_SYSCALLS.fetch_and(!(1u32 << slot), Ordering::Release);
     p.state = State::Free;
 }
 
@@ -1627,7 +1680,7 @@ fn step(slot: usize) -> u64 {
     // SAFETY: interrupts are masked in the kernel; `enter` returns here.
     unsafe {
         percpu().current = slot;
-        enter(&mut procs()[slot])
+        enter(proc_slot(slot))
     }
 }
 
@@ -1703,7 +1756,7 @@ pub fn spawn_pipeline(
     }
     if let Some(e) = fail {
         for &slot in &slots[..made] {
-            release(slot);
+            release(slot, false);
         }
         return Err(e);
     }
@@ -1873,7 +1926,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
     let now = crate::timer::now_ms().unwrap_or(0);
     let p = &mut procs()[slot];
     if p.state != State::Free && KILLED[slot].swap(false, Ordering::AcqRel) {
-        release(slot);
+        release(slot, false);
         return false;
     }
     let mut served = false;
@@ -1901,6 +1954,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
     let why = match p.state {
         State::Faulted => FAULTED,
         State::Syscall => {
+            WAITING_SYSCALLS.fetch_and(!(1u32 << slot), Ordering::Release);
             // SAFETY: the BSP's escape point; dispatch runs on the BSP.
             unsafe {
                 PERCPU[0].current = slot;
@@ -1922,7 +1976,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
         _ => Outcome::Faulted,
     };
     if p.quiet && matches!(outcome, Outcome::Exited(_)) {
-        release(slot);
+        release(slot, true);
         return true;
     }
     // A child's end goes to its parent's wait (if the parent still runs).
@@ -1938,7 +1992,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
             sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: &p.message[..p.message_len] });
             sink(super::Event::Output { owner: p.owner, pid: p.pid, bytes: b"\n" });
         }
-        release(slot);
+        release(slot, matches!(outcome, Outcome::Exited(_)));
         return true;
     }
     sink(super::Event::Ended {
@@ -1949,7 +2003,7 @@ fn pump_slot(slot: usize, sink: &mut dyn FnMut(super::Event<'_>)) -> bool {
         message: &p.message[..p.message_len],
         background: p.background,
     });
-    release(slot);
+    release(slot, matches!(outcome, Outcome::Exited(_)));
     true
 }
 
@@ -2053,7 +2107,7 @@ pub fn interrupt(pid: u32) -> bool {
 /// Free slot `s` now, or (an AP or the pump holds it) once it comes back.
 fn stop(s: usize) {
     if take(s, BSP_OWNER) {
-        release(s);
+        release(s, false);
         give_back(s);
     } else {
         KILLED[s].store(true, Ordering::Release);
@@ -2125,6 +2179,6 @@ pub fn run(
     unsafe { SYNC_IN = (0, 0, 0) };
     let p = &procs()[slot];
     let ran = Ran { pid: p.pid, outcome, message: p.message, len: p.message_len };
-    release(slot);
+    release(slot, matches!(outcome, Outcome::Exited(_)));
     Ok(ran)
 }

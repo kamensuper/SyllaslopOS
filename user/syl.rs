@@ -49,6 +49,7 @@ pub mod nr {
     pub const WAIT: u64 = 1005;
     pub const KILL: u64 = 1006;
     pub const PIPE: u64 = 1007;
+    pub const RENAME: u64 = 1018;
 }
 
 #[inline(always)]

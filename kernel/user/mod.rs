@@ -101,6 +101,8 @@ pub mod nr {
     /// the System Monitor's tabs (sysinfo, cpu, memory, devices), 4 the
     /// version line. Returns the full length (copied up to len).
     pub const SYSINFO: u64 = 1017;
+    /// RENAME(old_path, new_path): rename or atomically replace a file.
+    pub const RENAME: u64 = 1018;
 }
 
 /// Error numbers, returned negated.

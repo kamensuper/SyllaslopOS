@@ -54,19 +54,48 @@ unsafe impl Sync for CrashTarget {}
 
 static CRASH_TARGET: CrashTarget = CrashTarget(UnsafeCell::new(None));
 
-/// The device-window slot kept for other devices' registers (the
-/// framebuffer uses slots from 0, at most MAX_MAPPING / HUGE_PAGE of them).
-const DEVICE_SLOT: u64 = 511;
+/// Device-window slots reserved for permanent MMIO mappings (framebuffer uses
+/// low slots from 0; slot 510 is LAPIC; slots 509 & 511 are ACPI/temp).
+const FIRST_DEVICE_SLOT: usize = 480;
+const DEVICE_SLOT_COUNT: usize = 29; // slots 480..509
+static mut DEVICE_PAGES: [u64; DEVICE_SLOT_COUNT] = [0; DEVICE_SLOT_COUNT];
 
 /// Map the 2 MiB page holding device registers at `phys` uncached (PCD|PWT,
-/// PAT entry 3) into the device window and return their virtual address.
-/// One device at a time: a later call replaces the mapping.
+/// PAT entry 3) into a dedicated slot in the device window and return its
+/// virtual address. Reuses an existing slot if the same 2 MiB page is already
+/// mapped, so multiple MMIO devices coexist without clobbering each other.
 ///
 /// # Safety
 /// `phys` must be a device's MMIO range below 4 GiB that is not RAM; call
 /// on the boot CPU.
 pub unsafe fn map_device(phys: u64) -> Option<*mut u8> {
-    map_device_slot(phys, DEVICE_SLOT)
+    if !(MIN_MMIO..MAX_MMIO).contains(&phys) {
+        return None;
+    }
+    let page = phys & !(HUGE_PAGE - 1);
+    let table = core::ptr::addr_of_mut!(DEVICE_PAGES);
+    for i in 0..DEVICE_SLOT_COUNT {
+        let cur = (*table)[i];
+        if cur == page {
+            let virtual_addr = WINDOW + (FIRST_DEVICE_SLOT + i) as u64 * HUGE_PAGE;
+            return Some((virtual_addr + (phys - page)) as *mut u8);
+        }
+        if cur == 0 {
+            let ptr = map_device_slot(phys, (FIRST_DEVICE_SLOT + i) as u64)?;
+            (*table)[i] = page;
+            return Some(ptr);
+        }
+    }
+    None
+}
+
+/// Program PAT entry 7 for write-combining on an application processor so its
+/// memory types match the boot CPU before it touches the framebuffer.
+///
+/// # Safety
+/// Call once per AP in CPL0 with interrupts masked.
+pub unsafe fn sync_ap_pat() {
+    let _ = write_combining_flags();
 }
 
 /// As `map_device`, into window slot `slot` (510 holds the local APIC for

@@ -135,10 +135,16 @@ impl Disk for Ata {
             for i in 0..SECTOR / 2 {
                 outw(BASE, buf[i * 2] as u16 | (buf[i * 2 + 1] as u16) << 8);
             }
+            Self::wait(false)
+        }
+    }
+
+    fn sync(&mut self) -> bool {
+        unsafe {
             if !Self::wait(false) {
                 return false;
             }
-            outb(BASE + 7, 0xe7); // flush the drive's cache
+            outb(BASE + 7, 0xe7); // ATA CACHE FLUSH at commit barriers
             Self::wait(false)
         }
     }

@@ -199,6 +199,7 @@ mod kernel {
         unsafe {
             crate::interrupts::install_ap(i);
             own_tables(i);
+            crate::graphics::sync_ap_pat();
         }
         let id = (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8;
         if let Some(slot) = IDS.get(index as usize) {
@@ -288,30 +289,42 @@ mod kernel {
         }
     }
 
-    /// Read a table header's signature and length at physical `addr`
-    /// (identity-mapped below 256 MiB).
-    fn table(addr: u64) -> Option<&'static [u8]> {
-        if !(0x10_0000..0x1000_0000).contains(&addr) {
+    /// Read an ACPI table at physical `addr`, identity-mapped below 256 MiB or
+    /// mapped through `slot` in the MMIO window for firmware tables above
+    /// 256 MiB (common on real hardware with 4+ GiB RAM).
+    fn table(addr: u64, slot: u64) -> Option<&'static [u8]> {
+        const HUGE: u64 = 2 * 1024 * 1024;
+        let (ptr, limit): (*const u8, u64) = if (0x10_0000..0x1000_0000).contains(&addr) {
+            (addr as *const u8, 0x1000_0000 - addr)
+        } else if (0x1000_0000..0x1_0000_0000).contains(&addr) {
+            let p = unsafe { crate::graphics::map_device_slot(addr, slot)? };
+            let off = addr & (HUGE - 1);
+            (p as *const u8, HUGE - off)
+        } else {
+            return None;
+        };
+        if limit < 36 {
             return None;
         }
-        // SAFETY: firmware tables in mapped low RAM; read-only.
-        let head = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
+        // SAFETY: firmware table mapped read-only in low RAM or MMIO slot.
+        let head = unsafe { core::slice::from_raw_parts(ptr, 36) };
         let len = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
-        if !(36..=0x1_0000).contains(&len) || addr + len as u64 > 0x1000_0000 {
+        if !(36..=0x1_0000).contains(&len) || (len as u64) > limit {
             return None;
         }
-        // SAFETY: as above, for the table's own length.
-        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+        // SAFETY: table length verified within the mapped window.
+        Some(unsafe { core::slice::from_raw_parts(ptr, len) })
     }
 
     fn find_madt(rsdp: &[u8]) -> Option<Madt> {
         let (rev, rsdt, xsdt) = parse_rsdp(rsdp)?;
-        let (root, wide) = if rev >= 2 && xsdt != 0 { (table(xsdt)?, true) } else { (table(u64::from(rsdt))?, false) };
+        // Slot 509 holds RSDT/XSDT; slot 511 holds each inspected child table.
+        let (root, wide) = if rev >= 2 && xsdt != 0 { (table(xsdt, 509)?, true) } else { (table(u64::from(rsdt), 509)?, false) };
         let step = if wide { 8 } else { 4 };
         let mut at = 36;
         while at + step <= root.len() {
             let addr = if wide { u64::from_le_bytes(root[at..at + 8].try_into().ok()?) } else { u64::from(u32::from_le_bytes(root[at..at + 4].try_into().ok()?)) };
-            if let Some(t) = table(addr) {
+            if let Some(t) = table(addr, 511) {
                 if &t[..4] == b"APIC" {
                     return parse_madt(t);
                 }
