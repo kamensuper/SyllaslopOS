@@ -109,6 +109,10 @@ pub mod nr {
     pub const BOOT_MOD: u64 = 1020;
     /// NET_GET(url_ptr, url_len, buf_ptr, buf_len): HTTP/HTTPS GET into buf; returns body bytes or -errno.
     pub const NET_GET: u64 = 1021;
+    /// FB_INFO(out_ptr): write [width, height, pitch, bpp] as four u32s.
+    pub const FB_INFO: u64 = 1022;
+    /// FB_BLIT(x, y, px_ptr, count): blit a horizontal span of 32-bit pixels directly to the framebuffer.
+    pub const FB_BLIT: u64 = 1023;
 }
 
 /// Error numbers, returned negated.

@@ -529,6 +529,31 @@ fn aperture(video: Video) -> Option<(u64, u64)> {
     (end <= MAX_MMIO && end - start <= MAX_MAPPING).then_some((start, end))
 }
 
+
+/// Return `(width, height, pitch, bpp)` of the active hardware framebuffer.
+pub fn fb_info() -> Option<(u32, u32, u32, u32)> {
+    // SAFETY: CRASH_TARGET is written once on the boot CPU during framebuffer attach.
+    let target = unsafe { *CRASH_TARGET.0.get() }?;
+    let v = target.1;
+    Some((v.width, v.height, v.pitch, u32::from(v.bpp)))
+}
+
+/// Copy `pixels` (0x00RRGGBB) into row `y` starting at `x` of the hardware framebuffer.
+pub fn fb_blit_row(x: u32, y: u32, pixels: &[u32]) -> bool {
+    let Some((base, v)) = (unsafe { *CRASH_TARGET.0.get() }) else { return false; };
+    if y >= v.height || x >= v.width || v.bpp != 32 {
+        return false;
+    }
+    let count = pixels.len().min((v.width - x) as usize);
+    let row_ptr = (base + y as usize * v.pitch as usize) as *mut u32;
+    unsafe {
+        for i in 0..count {
+            core::ptr::write_volatile(row_ptr.add(x as usize + i), pixels[i]);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -53,6 +53,8 @@ pub mod nr {
     pub const AUDIO_WRITE: u64 = 1019;
     pub const BOOT_MOD: u64 = 1020;
     pub const NET_GET: u64 = 1021;
+    pub const FB_INFO: u64 = 1022;
+    pub const FB_BLIT: u64 = 1023;
 }
 
 #[inline(always)]
@@ -600,6 +602,21 @@ pub fn boot_mod_read(name: &[u8], offset: u64, buf: &mut [u8]) -> i64 {
 /// Fetch an HTTP/HTTPS URL into `buf`; returns body length or negative errno.
 pub fn net_get(url: &[u8], buf: &mut [u8]) -> i64 {
     syscall4(nr::NET_GET, url.as_ptr() as u64, url.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
+/// Query hardware framebuffer `(width, height, pitch, bpp)` for ring-3 display servers.
+pub fn fb_info() -> Option<(u32, u32, u32, u32)> {
+    let mut out = [0u32; 4];
+    if syscall(nr::FB_INFO, out.as_mut_ptr() as u64, 0, 0) == 0 {
+        Some((out[0], out[1], out[2], out[3]))
+    } else {
+        None
+    }
+}
+
+/// Blit a horizontal span of 32-bit pixels directly to the hardware framebuffer.
+pub fn fb_blit_row(x: u32, y: u32, pixels: &[u32]) -> i64 {
+    syscall4(nr::FB_BLIT, x as u64, y as u64, pixels.as_ptr() as u64, pixels.len() as u64)
 }
 
 /// Move the end of the heap; returns the new (or unchanged) end.

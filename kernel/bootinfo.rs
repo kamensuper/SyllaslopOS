@@ -288,7 +288,7 @@ pub fn register(info: BootInfo<'static>) {
 /// Look up a multiboot2 module by name, returning `(phys_start, byte_len)`.
 #[cfg(target_os = "none")]
 pub fn module_range(name: &str) -> Option<(u64, u64)> {
-    let info = unsafe { SAVED_BOOT.as_ref()? };
+    let info = unsafe { (*core::ptr::addr_of!(SAVED_BOOT)).as_ref()? };
     let m = info.module(name)?;
     if m.end <= m.start || m.start < (2 << 20) {
         return None;

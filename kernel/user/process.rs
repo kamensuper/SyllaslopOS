@@ -1297,6 +1297,34 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 Err(_) => -EIO,
             }
         }
+        nr::FB_INFO => {
+            let Some((w, h, pitch, bpp)) = crate::graphics::fb_info() else {
+                return -EIO;
+            };
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&w.to_le_bytes());
+            out[4..8].copy_from_slice(&h.to_le_bytes());
+            out[8..12].copy_from_slice(&pitch.to_le_bytes());
+            out[12..16].copy_from_slice(&bpp.to_le_bytes());
+            if p.space.write(a, &out) { 0 } else { -EFAULT }
+        }
+        nr::FB_BLIT => {
+            let count = (f.r10 as usize).min(2048);
+            if count == 0 { return 0; }
+            let mut raw = [0u8; 2048 * 4];
+            if !p.space.read(c, &mut raw[..count * 4]) {
+                return -EFAULT;
+            }
+            let mut px = [0u32; 2048];
+            for i in 0..count {
+                px[i] = u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+            }
+            if crate::graphics::fb_blit_row(a as u32, b as u32, &px[..count]) {
+                count as i64
+            } else {
+                -EINVAL
+            }
+        }
         nr::STATFS => {
             let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
                 return -EIO;
