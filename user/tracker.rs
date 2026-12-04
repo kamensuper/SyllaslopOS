@@ -7,7 +7,7 @@
 //! volume, D pattern break, E1/E2 fine slides, EA/EB fine volume, EC note
 //! cut, F speed and tempo. Vibrato and tremolo (4, 6, 7) play the note
 //! without the wobble.
-use super::RATE;
+pub const RATE: u32 = 48_000;
 
 #[derive(Clone, Copy, Default)]
 struct Sample {

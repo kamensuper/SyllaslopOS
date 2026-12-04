@@ -5,7 +5,6 @@
 //! evaluator, and Appearance its `theme` command.
 use super::accessories;
 use super::browser::Browser;
-use super::media::Media;
 use super::canvas::{
     self, on_dark, on_light, Painter, Style, Wallpaper, DARK, FACE, FACE_DARK, FIELD, GHOST,
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
@@ -317,7 +316,6 @@ pub struct Apps {
     /// Why DOOM is unavailable, shown in its window.
     pub doom_problem: &'static str,
     pub browser: Browser,
-    pub media: Media,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
     /// Wander windows after the first.
@@ -340,7 +338,6 @@ impl Apps {
             doom: None,
             doom_problem: "No game data was loaded.",
             browser: Browser::new(),
-            media: Media::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
             more_browsers: [const { None }; EXTRA],
@@ -603,7 +600,6 @@ impl Apps {
                     b.opened();
                 }
             }
-            Program::Media => self.media.opened(),
             _ => {}
         }
     }
@@ -639,7 +635,7 @@ impl Apps {
         let is = |x: &[u8]| ext.eq_ignore_ascii_case(x) && ext.len() < path.len();
         let program = if is(b"html") || is(b"htm") {
             Program::Browser
-        } else if is(b"wav") {
+        } else if is(b"wav") || is(b"mod") {
             Program::Media
         } else if is(b"png") || is(b"ppm") || is(b"jpg") || is(b"jpeg") {
             Program::Viewer
@@ -661,7 +657,11 @@ impl Apps {
                         edit_file(&path[..n]);
                         return Reply::Ignored;
                     }
-                    Program::Media => self.media.open_path(&path[..n]),
+                    // Each audio file starts /bin/media in ring 3.
+                    Program::Media => {
+                        play_media(&path[..n]);
+                        return Reply::Ignored;
+                    }
                     // Each picture starts its own /bin/view process.
                     Program::Viewer => {
                         view_picture(&path[..n]);
@@ -772,10 +772,9 @@ impl Apps {
             }
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
             Program::Editor => Reply::Ignored,
-            Program::Media => self.media.key(key),
             Program::Viewer => Reply::Ignored,
             Program::Files => Reply::Ignored,
-            Program::Clock | Program::Appearance => Reply::Ignored,
+            Program::Clock | Program::Appearance | Program::Media => Reply::Ignored,
         }
     }
 
@@ -804,7 +803,6 @@ impl Apps {
             Program::Appearance => self.appearance_click(content, x, y, services),
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.click(content, x, y)),
             Program::Editor => Reply::Ignored,
-            Program::Media => self.media.click(content, x, y),
             Program::Viewer => Reply::Ignored,
             Program::Files => Reply::Ignored,
             _ => Reply::Ignored,
@@ -980,8 +978,7 @@ impl Apps {
             }
             Program::Files => {}
             Program::Editor => {}
-            Program::Media => self.media.draw(painter, content, style),
-            Program::Viewer => {}
+            Program::Viewer | Program::Media => {}
         }
     }
 }
@@ -1038,6 +1035,14 @@ pub fn view_picture(path: &[u8]) {
     use crate::console::unix::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/view") {
         let _ = crate::user::launch(&file, &[b"view", path]);
+    }
+}
+
+/// Start /bin/media on `path` (a WAV or MOD file from Files).
+pub fn play_media(path: &[u8]) {
+    use crate::console::unix::{resolve, Path};
+    if let Some(file) = resolve(&Path::ROOT, b"/bin/media") {
+        let _ = crate::user::launch(&file, &[b"media", path]);
     }
 }
 

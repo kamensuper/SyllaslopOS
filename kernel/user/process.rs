@@ -389,6 +389,8 @@ unsafe impl Sync for ProcSlot {}
 static PROCS: [ProcSlot; MAX] = [const { ProcSlot(core::cell::UnsafeCell::new(Process::EMPTY)) }; MAX];
 /// Bitmask of slots parked in `State::Syscall` awaiting BSP service.
 static WAITING_SYSCALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// PID that last wrote audio; stopped automatically if it exits or faults.
+static AUDIO_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The slot of the program running now (valid while it runs).
 /// The PIT interrupts ring 3 (see `init_preemption`).
 static mut PREEMPT: bool = false;
@@ -1200,6 +1202,43 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
             (Err(e), _) | (_, Err(e)) => e,
         },
+        nr::AUDIO_WRITE => {
+            if a == 0 && b == 0 {
+                crate::audio::stop();
+                AUDIO_OWNER.store(0, Ordering::Release);
+                return 0;
+            }
+            const CHUNK: usize = crate::audio::FRAMES * 4; // 1024 stereo i16 frames = 4096 B
+            let len = b as usize;
+            if len == 0 || len % CHUNK != 0 || len > CHUNK * 8 {
+                return -EINVAL;
+            }
+            let mut staging = [0u8; CHUNK * 8];
+            if !p.space.read(a, &mut staging[..len]) {
+                return -EFAULT;
+            }
+            let mut offset = 0usize;
+            let res = crate::audio::feed(&mut |buf| {
+                if offset + CHUNK > len {
+                    return false;
+                }
+                let src = &staging[offset..offset + CHUNK];
+                for (i, pair) in src.chunks_exact(2).enumerate() {
+                    buf[i] = i16::from_le_bytes([pair[0], pair[1]]);
+                }
+                offset += CHUNK;
+                true
+            });
+            match res {
+                Ok(_) => {
+                    if offset > 0 {
+                        AUDIO_OWNER.store(p.pid, Ordering::Release);
+                    }
+                    offset as i64
+                }
+                Err(_) => -EIO,
+            }
+        }
         nr::STATFS => {
             let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
                 return -EIO;
@@ -1655,6 +1694,9 @@ fn release(slot: usize, commit: bool) {
     let p = &mut procs()[slot];
     close_all(p, commit);
     super::window::close_owned(p.pid);
+    if AUDIO_OWNER.compare_exchange(p.pid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        crate::audio::stop();
+    }
     let pid = p.pid;
     for e in exits().iter_mut().filter(|e| e.0 == pid) {
         *e = (0, 0, 0);

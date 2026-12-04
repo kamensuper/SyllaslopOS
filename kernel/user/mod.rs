@@ -103,6 +103,8 @@ pub mod nr {
     pub const SYSINFO: u64 = 1017;
     /// RENAME(old_path, new_path): rename or atomically replace a file.
     pub const RENAME: u64 = 1018;
+    /// AUDIO_WRITE(ptr, bytes): queue 48 kHz 16-bit stereo PCM frames (multiple of 4096 B), or (0, 0) to stop.
+    pub const AUDIO_WRITE: u64 = 1019;
 }
 
 /// Error numbers, returned negated.

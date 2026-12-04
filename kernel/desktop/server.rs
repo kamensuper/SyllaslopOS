@@ -717,6 +717,7 @@ impl Server {
             Program::Files => Some((b"/bin/files", b"files")),
             Program::Monitor => Some((b"/bin/monitor", b"monitor")),
             Program::About => Some((b"/bin/about", b"about")),
+            Program::Media => Some((b"/bin/media", b"media")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -857,9 +858,6 @@ impl Server {
     fn close(&mut self, program: impl Into<Win>, fx: &mut Effects) {
         let program: Win = program.into();
         self.apps.closed(program);
-        if program == Program::Media {
-            self.apps.media.stop();
-        }
         let Some(index) = self.index_win(program) else {
             return;
         };
@@ -1045,12 +1043,6 @@ impl Server {
         self.damage.add(shadowed(frame));
         self.damage_dock();
         fx.notice = Some(Notice::Opened(Program::User));
-    }
-
-    pub fn pump_media(&mut self) {
-        if self.apps.media.pump() && self.is_open(Program::Media) {
-            self.damage_content(Program::Media);
-        }
     }
 
     /// Run Wander's deferred page load (after its "Loading" status has been
@@ -1485,24 +1477,24 @@ mod tests {
         let mut desk = Server::new(SCREEN, true);
         let opened = desk.open(Program::Terminal, &services);
         assert_eq!(opened.notice, Some(Notice::Opened(Program::Terminal)));
-        desk.open(Program::Media, &services);
-        assert_eq!(desk.focused(), Some(Program::Media));
+        desk.open(Program::Browser, &services);
+        assert_eq!(desk.focused(), Some(Program::Browser));
         let again = desk.open(Program::Terminal, &services);
         assert_eq!(again.notice, Some(Notice::Focused(Program::Terminal)));
         // Raising the window that already has focus reports nothing.
         assert_eq!(desk.open(Program::Terminal, &services).notice, None);
         assert_eq!(desk.windows().len(), 2);
         let next = desk.key(Key::NextWindow, &services);
-        assert_eq!(next.notice, Some(Notice::Focused(Program::Media)));
+        assert_eq!(next.notice, Some(Notice::Focused(Program::Browser)));
         let closed = desk.key(Key::CloseWindow, &services);
-        assert_eq!(closed.notice, Some(Notice::Closed(Program::Media)));
+        assert_eq!(closed.notice, Some(Notice::Closed(Program::Browser)));
         assert_eq!(desk.focused(), Some(Program::Terminal));
         for program in Program::ALL {
             desk.open(program, &services);
         }
         // Clock, Calculator, Image Viewer, Text Editor, Files, System
-        // Monitor and About are ring-3 programs: no kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 7);
+        // Monitor, About and Media Player are ring-3 programs: no kernel windows.
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 8);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
         assert!(desk.index(Program::Viewer).is_none());
@@ -1510,6 +1502,7 @@ mod tests {
         assert!(desk.index(Program::Files).is_none());
         assert!(desk.index(Program::Monitor).is_none());
         assert!(desk.index(Program::About).is_none());
+        assert!(desk.index(Program::Media).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }
@@ -1597,7 +1590,7 @@ mod tests {
     fn the_corner_grip_resizes_within_limits() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::Media, &services);
+        desk.open(Program::Browser, &services);
         let frame = desk.windows()[0].frame;
         point(&mut desk, &services, frame.right() - 5, frame.bottom() - 5);
         desk.motion(moved(0, 0, true), &services);
@@ -1620,7 +1613,7 @@ mod tests {
     fn title_buttons_zoom_minimise_and_close() {
         let services = Services::default();
         let mut desk = Server::new(SCREEN, true);
-        desk.open(Program::Media, &services);
+        desk.open(Program::Browser, &services);
         let frame = desk.windows()[0].frame;
         point(&mut desk, &services, frame.x + 100, frame.y + 10);
         desk.motion(moved(0, 0, true), &services);
@@ -1632,26 +1625,26 @@ mod tests {
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 15, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Browser)));
         let zoomed = desk.windows()[0].frame;
         assert_eq!(zoomed, desk.work_area());
         point(&mut desk, &services, zoomed.right() - 15, zoomed.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Media)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Zoomed(Program::Browser)));
         assert_eq!(desk.windows()[0].frame, dragged);
 
         point(&mut desk, &services, dragged.right() - 34, dragged.y + 14);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Browser)));
         assert_eq!(desk.focused(), None);
         let task = dock::task(SCREEN, 0, 1);
         point(&mut desk, &services, task.x + 10, task.y + 10);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::Media)));
-        assert_eq!(desk.focused(), Some(Program::Media));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Focused(Program::Browser)));
+        assert_eq!(desk.focused(), Some(Program::Browser));
         // A second click on the focused task button hides it again.
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Media)));
-        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::Media)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Hidden(Program::Browser)));
+        assert_eq!(desk.key(Key::NextWindow, &services).notice, Some(Notice::Focused(Program::Browser)));
 
         point(&mut desk, &services, dragged.x + 12, dragged.y + 12);
-        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::Media)));
+        assert_eq!(click(&mut desk, &services).notice, Some(Notice::Closed(Program::Browser)));
         assert!(desk.windows().is_empty());
     }
 
@@ -1800,13 +1793,13 @@ mod tests {
         let screen = Rect::new(0, 0, 1024, 768);
         let services = Services::default();
         let mut desk = Server::new(screen, true);
-        desk.open(Program::Media, &services);
+        desk.open(Program::Browser, &services);
         desk.open(Program::Terminal, &services);
         let tile = dock::task(screen, 1, 2);
         let (cx, cy) = desk.cursor;
         desk.motion(Motion { dx: (tile.x + 10) as i32 - cx as i32, dy: (tile.y + 5) as i32 - cy as i32, buttons: Default::default(), wheel: 0 }, &services);
         assert_eq!(desk.dock_hover, Some(1));
-        let tip = dock::tooltip(screen, 1, 2, Program::Media.title().as_bytes());
+        let tip = dock::tooltip(screen, 1, 2, Program::Browser.title().as_bytes());
         assert!(tip.y >= dock::bar(screen).bottom(), "below a top Dock");
         assert!(desk.damage.rects().iter().any(|r| r.intersect(tip) == tip), "the tooltip area is repainted");
         desk.motion(Motion { dx: 0, dy: 300, buttons: Default::default(), wheel: 0 }, &services);

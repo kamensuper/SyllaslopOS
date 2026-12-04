@@ -50,6 +50,7 @@ pub mod nr {
     pub const KILL: u64 = 1006;
     pub const PIPE: u64 = 1007;
     pub const RENAME: u64 = 1018;
+    pub const AUDIO_WRITE: u64 = 1019;
 }
 
 #[inline(always)]
@@ -127,6 +128,17 @@ pub fn create(path: &[u8]) -> i64 {
 /// Open a file for adding to its end, creating it if needed.
 pub fn append(path: &[u8]) -> i64 {
     open_with(path, O_WRONLY | O_CREAT | O_APPEND)
+}
+
+/// Queue 48 kHz 16-bit stereo PCM samples (multiple of 2048 i16s = 4096 B).
+/// Returns bytes accepted (0 if the DMA ring is full) or a negative errno.
+pub fn audio_write(samples: &[i16]) -> i64 {
+    syscall(nr::AUDIO_WRITE, samples.as_ptr() as u64, (samples.len() * 2) as u64, 0)
+}
+
+/// Stop audio playback and flush queued DMA buffers.
+pub fn audio_stop() {
+    let _ = syscall(nr::AUDIO_WRITE, 0, 0, 0);
 }
 
 /// An input event from a window (see docs/usermode.md).

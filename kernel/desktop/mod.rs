@@ -10,7 +10,6 @@
 mod accessories;
 mod apps;
 mod browser;
-mod media;
 mod customize;
 mod datetime;
 pub mod prefs;
@@ -166,7 +165,6 @@ pub fn run(
                 console::serial_prompt(&mut serial, terminal);
             }
         }
-        desk.pump_media();
         desk.pump_browser();
         if let Some((result, waiters)) = crate::time::pump() {
             if desk.time_synced(result, waiters) {
