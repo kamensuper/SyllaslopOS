@@ -8,7 +8,6 @@ mod codec;
 mod crypto;
 mod console;
 mod desktop;
-mod doom;
 mod graphics;
 mod input;
 mod io;

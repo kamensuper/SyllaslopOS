@@ -274,6 +274,34 @@ fn quad(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
+
+#[cfg(target_os = "none")]
+static mut SAVED_BOOT: Option<BootInfo<'static>> = None;
+
+/// Record the multiboot2 info blob so ring-3 programs can read boot modules
+/// (such as /boot/doom.wad) via `nr::BOOT_MOD`.
+#[cfg(target_os = "none")]
+pub fn register(info: BootInfo<'static>) {
+    unsafe { SAVED_BOOT = Some(info); }
+}
+
+/// Look up a multiboot2 module by name, returning `(phys_start, byte_len)`.
+#[cfg(target_os = "none")]
+pub fn module_range(name: &str) -> Option<(u64, u64)> {
+    let info = unsafe { SAVED_BOOT.as_ref()? };
+    let m = info.module(name)?;
+    if m.end <= m.start || m.start < (2 << 20) {
+        return None;
+    }
+    Some((m.start, m.end - m.start))
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn register(_info: BootInfo<'static>) {}
+
+#[cfg(not(target_os = "none"))]
+pub fn module_range(_name: &str) -> Option<(u64, u64)> { None }
+
 #[cfg(test)]
 mod tests {
     use super::*;

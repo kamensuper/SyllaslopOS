@@ -19,7 +19,18 @@ mod specials;
 mod wad;
 
 use crate::arena::Arena;
-use crate::input::Key;
+/// Minimal key set understood by DOOM's menus and weapon hotkeys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    Enter,
+    Escape,
+    Tab,
+    Up,
+    Down,
+    Left,
+    Right,
+    Char(u8),
+}
 use fixed::{cosine, mul, sine, Fixed, UNIT};
 use gfx::Gfx;
 use level::Level;

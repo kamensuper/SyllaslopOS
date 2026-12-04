@@ -10,7 +10,6 @@ use super::canvas::{
     HIGHLIGHT, INK, LIGHT, MUTED_DARK, PAPER, SCHEMES, SHADOW, TERM_BACK,
 };
 use crate::console::{self, Console, Line, Services, Tap, Tone, View, SCROLLBACK};
-use crate::doom::{self as game, Game};
 use crate::graphics::{Color, Rect, BODY, MAX_SCALE, SMALL};
 use crate::input::Key;
 use crate::time::DateTime;
@@ -312,9 +311,7 @@ pub fn report(services: &Services, which: u8, out: &mut [u8]) -> usize {
 pub struct Apps {
     pub terminal: Console,
     pub wallpaper: Wallpaper,
-    pub doom: Option<Game>,
     /// Why DOOM is unavailable, shown in its window.
-    pub doom_problem: &'static str,
     pub browser: Browser,
     /// 0 the Theme page, 1 the Customize page.
     pub appearance_page: u8,
@@ -335,8 +332,6 @@ impl Apps {
         Self {
             terminal: Console::new(),
             wallpaper: Wallpaper::ALL[super::prefs::load().wallpaper as usize % Wallpaper::ALL.len()],
-            doom: None,
-            doom_problem: "No game data was loaded.",
             browser: Browser::new(),
             appearance_page: 0,
             more: [const { None }; TERMINALS],
@@ -763,13 +758,7 @@ impl Apps {
                 Reply::Console(console.event(key, services))
             }
             Program::Monitor | Program::About | Program::Calculator => Reply::Ignored,
-            Program::Doom => {
-                // The game redraws on its next frame; nothing to repaint now.
-                if let Some(game) = self.doom.as_mut() {
-                    game.key(key);
-                }
-                Reply::Ignored
-            }
+            Program::Doom => Reply::Ignored,
             Program::Browser => self.browser_at(win.inst).map_or(Reply::Ignored, |b| b.key(key)),
             Program::Editor => Reply::Ignored,
             Program::Viewer => Reply::Ignored,
@@ -970,7 +959,7 @@ impl Apps {
                 }
             }
             Program::About => {}
-            Program::Doom => doom(painter, content, self.doom.as_ref(), self.doom_problem),
+            Program::Doom => {}
             Program::Browser => {
                 if let Some(b) = self.browser_ref(win.inst) {
                     b.draw(painter, content, style);
@@ -1057,59 +1046,6 @@ pub fn picture_rect(area: Rect) -> Rect {
 }
 
 /// DOOM's frame, scaled to fill the window at 4:3 with black bars.
-fn doom(painter: &mut Painter<'_>, content: Rect, game: Option<&Game>, problem: &str) {
-    let Some(game) = game else {
-        painter.fill(content, Color(0, 0, 0));
-        let lines: [&[u8]; 4] = [
-            b"DOOM needs its game data.",
-            problem.as_bytes(),
-            b"Put a DOOM 1 style IWAD (Freedoom works) at /boot/doom.wad;",
-            b"`make` fetches Freedoom 0.13 and adds it to the desktop image.",
-        ];
-        for (row, line) in lines.iter().enumerate() {
-            let y = content.y + 40 + row as u32 * (BODY.h + 8);
-            let fore = if row == 0 { Color(255, 80, 60) } else { LIGHT };
-            painter.text(Rect::new(content.x + 24, y, content.w.saturating_sub(48), BODY.h), line, &BODY, 1, fore, Color(0, 0, 0));
-        }
-        return;
-    };
-    let picture = picture_rect(content);
-    let black = Color(0, 0, 0);
-    painter.fill(Rect::new(content.x, content.y, content.w, picture.y - content.y), black);
-    painter.fill(Rect::new(content.x, picture.bottom(), content.w, content.bottom() - picture.bottom()), black);
-    painter.fill(Rect::new(content.x, picture.y, picture.x - content.x, picture.h), black);
-    painter.fill(Rect::new(picture.right(), picture.y, content.right() - picture.right(), picture.h), black);
-    let area = picture.intersect(painter.clip);
-    if area.is_empty() {
-        return;
-    }
-    let palette = game.palette();
-    let pixels = game.pixels();
-    let mut colors = [Color(0, 0, 0); 256];
-    for (index, color) in colors.iter_mut().enumerate() {
-        *color = Color(palette[index * 3], palette[index * 3 + 1], palette[index * 3 + 2]);
-    }
-    let mut row = [Color(0, 0, 0); 2048];
-    let width = (area.w as usize).min(row.len());
-    let mut columns = [0u16; 2048];
-    for (i, column) in columns[..width].iter_mut().enumerate() {
-        let x = area.x - picture.x + i as u32;
-        *column = (x as usize * game::WIDTH / picture.w as usize).min(game::WIDTH - 1) as u16;
-    }
-    let mut last = usize::MAX;
-    for y in area.y..area.bottom() {
-        let source = ((y - picture.y) as usize * game::HEIGHT / picture.h as usize).min(game::HEIGHT - 1);
-        if source != last {
-            let line = &pixels[source * game::WIDTH..(source + 1) * game::WIDTH];
-            for (out, &column) in row[..width].iter_mut().zip(&columns[..width]) {
-                *out = colors[usize::from(line[usize::from(column)])];
-            }
-            last = source;
-        }
-        painter.pixels(area.x, y, &row[..width]);
-    }
-}
-
 fn tab_rect(content: Rect, tab: usize) -> Rect {
     Rect::new(content.x + 8 + tab as u32 * 104, content.y + 8, 100, 24)
 }

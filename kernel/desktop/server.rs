@@ -252,36 +252,6 @@ impl Server {
         self.selected_icon
     }
 
-    /// Hand DOOM its loaded game, or say why there is none.
-    pub fn attach_doom(&mut self, game: Result<crate::doom::Game, &'static str>) {
-        match game {
-            Ok(game) => self.apps.doom = Some(game),
-            Err(problem) => self.apps.doom_problem = problem,
-        }
-    }
-
-    /// Whether a DOOM window is showing and wants frames.
-    pub fn doom_visible(&self) -> bool {
-        self.apps.doom.is_some()
-            && self
-                .index(Program::Doom)
-                .is_some_and(|index| !self.stack[index].hidden)
-    }
-
-    /// Advance the game to `now_ms` with the keys held down. The world runs
-    /// only while its window has focus. Returns a map that just started.
-    pub fn animate(&mut self, now_ms: u64, controls: crate::doom::Controls) -> Option<[u8; 4]> {
-        if !self.doom_visible() {
-            return None;
-        }
-        let focused = self.focused() == Some(Program::Doom) && self.menu.is_none();
-        let game = self.apps.doom.as_mut()?;
-        if game.advance(now_ms, controls, focused) {
-            self.damage_content(Program::Doom);
-        }
-        self.apps.doom.as_mut()?.take_announcement()
-    }
-
     pub fn invalidate(&mut self) {
         self.damage.add(self.screen);
     }
@@ -718,6 +688,7 @@ impl Server {
             Program::Monitor => Some((b"/bin/monitor", b"monitor")),
             Program::About => Some((b"/bin/about", b"about")),
             Program::Media => Some((b"/bin/media", b"media")),
+            Program::Doom => Some((b"/bin/doom", b"doom")),
             _ => None,
         };
         if let Some((file, name)) = program_file {
@@ -1494,7 +1465,7 @@ mod tests {
         }
         // Clock, Calculator, Image Viewer, Text Editor, Files, System
         // Monitor, About and Media Player are ring-3 programs: no kernel windows.
-        assert_eq!(desk.windows().len(), Program::ALL.len() - 8);
+        assert_eq!(desk.windows().len(), Program::ALL.len() - 9);
         assert!(desk.index(Program::Clock).is_none());
         assert!(desk.index(Program::Calculator).is_none());
         assert!(desk.index(Program::Viewer).is_none());
@@ -1503,6 +1474,7 @@ mod tests {
         assert!(desk.index(Program::Monitor).is_none());
         assert!(desk.index(Program::About).is_none());
         assert!(desk.index(Program::Media).is_none());
+        assert!(desk.index(Program::Doom).is_none());
         for window in desk.windows() {
             assert_eq!(window.frame.intersect(desk.work_area()), window.frame);
         }

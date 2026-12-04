@@ -105,6 +105,8 @@ pub mod nr {
     pub const RENAME: u64 = 1018;
     /// AUDIO_WRITE(ptr, bytes): queue 48 kHz 16-bit stereo PCM frames (multiple of 4096 B), or (0, 0) to stop.
     pub const AUDIO_WRITE: u64 = 1019;
+    /// BOOT_MOD(name_ptr, offset, buf_ptr, len): query size (buf=0,len=0) or read bytes from a multiboot2 module.
+    pub const BOOT_MOD: u64 = 1020;
 }
 
 /// Error numbers, returned negated.

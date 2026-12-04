@@ -51,6 +51,7 @@ pub mod nr {
     pub const PIPE: u64 = 1007;
     pub const RENAME: u64 = 1018;
     pub const AUDIO_WRITE: u64 = 1019;
+    pub const BOOT_MOD: u64 = 1020;
 }
 
 #[inline(always)]
@@ -578,6 +579,21 @@ pub fn hour12() -> bool {
 
 pub fn time() -> i64 {
     syscall(nr::TIME, 0, 0, 0)
+}
+
+/// Monotonic milliseconds since boot.
+pub fn now_ms() -> u64 {
+    syscall(nr::TIME, 3, 0, 0).max(0) as u64
+}
+
+/// Byte length of multiboot2 module `name`, or negative errno.
+pub fn boot_mod_size(name: &[u8]) -> i64 {
+    with_c_path(name, |p| syscall4(nr::BOOT_MOD, p, 0, 0, 0), -36)
+}
+
+/// Read bytes from multiboot2 module `name` starting at `offset` into `buf`.
+pub fn boot_mod_read(name: &[u8], offset: u64, buf: &mut [u8]) -> i64 {
+    with_c_path(name, |p| syscall4(nr::BOOT_MOD, p, offset, buf.as_mut_ptr() as u64, buf.len() as u64), -36)
 }
 
 /// Move the end of the heap; returns the new (or unchanged) end.

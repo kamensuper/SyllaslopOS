@@ -10,7 +10,6 @@ mod crypto;
 mod console;
 mod crash;
 mod desktop;
-mod doom;
 mod graphics;
 mod input;
 mod interrupts;

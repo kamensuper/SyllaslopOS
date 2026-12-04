@@ -1052,6 +1052,7 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
         nr::TIME => match a {
             1 => i64::from(crate::desktop::prefs::get().offset()),
             2 => i64::from(crate::desktop::prefs::get().hour12),
+            3 => crate::timer::now_ms().unwrap_or(0) as i64,
             _ => crate::time::now().unwrap_or(0),
         },
         nr::WIN_CREATE => {
@@ -1238,6 +1239,35 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 }
                 Err(_) => -EIO,
             }
+        }
+        nr::BOOT_MOD => {
+            let mut nbuf = [0u8; 64];
+            let mut nlen = 0usize;
+            while nlen < nbuf.len() {
+                let mut byte = [0u8; 1];
+                if !p.space.read(a + nlen as u64, &mut byte) {
+                    return -EFAULT;
+                }
+                if byte[0] == 0 { break; }
+                nbuf[nlen] = byte[0];
+                nlen += 1;
+            }
+            let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else { return -EINVAL; };
+            let Some((phys, total)) = crate::bootinfo::module_range(name) else { return -ENOENT; };
+            let len = f.r10;
+            if c == 0 && len == 0 {
+                return total as i64;
+            }
+            if b >= total {
+                return 0;
+            }
+            let avail = (total - b).min(len).min(1 << 20) as usize;
+            // SAFETY: boot module sits in identity-mapped RAM above 2 MiB and is read-only.
+            let slice = unsafe { core::slice::from_raw_parts((phys + b) as *const u8, avail) };
+            if !p.space.write(c, slice) {
+                return -EFAULT;
+            }
+            avail as i64
         }
         nr::STATFS => {
             let Some((free, total)) = storage::with_fs(|fs| (fs.free_bytes(), fs.total_bytes())) else {
