@@ -2,14 +2,17 @@
 //! window of the address space, and talk to the kernel through SYSCALL.
 //! See docs/usermode.md for the design.
 //!
-//! `memory` and `elf` are plain code with host tests; `process` holds the
-//! parts that touch the CPU and runs only in the kernel.
+//! `memory`, `elf` and `slots` are plain code with host tests; `process`
+//! holds the parts that touch the CPU and runs only in the kernel.
 
 pub mod elf;
 pub mod memory;
 pub mod window;
 #[cfg(target_os = "none")]
 mod process;
+// Only `process` calls it, and the host build has no `process`.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod slots;
 
 #[cfg(target_os = "none")]
 pub use process::{ap_run, eof, fault, hz, input, interrupt, is_async, kill, kill_owned, launch, list, pump, run, set_async, spawn, spawn_pipeline};
