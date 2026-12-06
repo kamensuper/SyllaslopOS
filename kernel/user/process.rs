@@ -37,6 +37,17 @@ const FILES: usize = 8;
 const IN: usize = 1024;
 const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 
+/// TEMPORARY (OD-4): one line on COM1 for the DOOM and Wander diagnosis.
+/// Removed again before this branch is ready for review.
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        // SAFETY: COM1 writes are polled port I/O at CPL0; a line from here
+        // can only interleave with the desktop's own output.
+        let mut com1 = unsafe { crate::serial::Com1::steal() };
+        let _ = write!(com1, "\r\nDIAG {}\r\n", format_args!($($arg)*));
+    }};
+}
+
 const PARKED: u64 = 0;
 /// `read` has nothing yet: park until input comes.
 const WAIT_INPUT: i64 = i64::MIN;
@@ -679,11 +690,21 @@ fn frames() -> Option<&'static mut Frames> {
         if !POOL_READY {
             let mut want = POOL_FRAMES;
             while want >= 256 {
+                let before = crate::arena::ram().remaining();
                 if let Some(pages) = crate::arena::ram().slice::<Page>(want) {
                     *addr_of_mut!(FRAMES) = Frames::new(pages);
                     POOL_READY = true;
+                    diag!(
+                        "pool frames={} ({} KiB) asked={} arena_before={} KiB arena_after={} KiB",
+                        want,
+                        want * 4,
+                        POOL_FRAMES,
+                        before / 1024,
+                        crate::arena::ram().remaining() / 1024
+                    );
                     break;
                 }
+                diag!("pool frames={} refused, arena has {} KiB", want, before / 1024);
                 want = if want > 4096 { 4096 } else { want / 2 };
             }
         }
@@ -1253,8 +1274,12 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 nlen += 1;
             }
             let Ok(name) = core::str::from_utf8(&nbuf[..nlen]) else { return -EINVAL; };
-            let Some((phys, total)) = crate::bootinfo::module_range(name) else { return -ENOENT; };
+            let range = crate::bootinfo::module_range(name);
             let len = f.r10;
+            if c == 0 && len == 0 {
+                diag!("boot_mod size pid={} name='{}' range(phys,len)={:?}", p.pid, name, range);
+            }
+            let Some((phys, total)) = range else { return -ENOENT; };
             if c == 0 && len == 0 {
                 return total as i64;
             }
@@ -1286,7 +1311,39 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
             }
             // SAFETY: syscalls execute exclusively on the BSP.
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(NET_SCRATCH) };
-            match crate::net::get(&ubuf[..ulen], &mut scratch[..cap]) {
+            let began = crate::timer::now_ms();
+            diag!(
+                "net_get enter pid={} cpu={} url='{}' cap={} now_ms={:?}",
+                p.pid,
+                crate::smp::cpu(),
+                core::str::from_utf8(&ubuf[..ulen]).unwrap_or("?"),
+                cap,
+                began
+            );
+            {
+                let rsp: u64;
+                // SAFETY: reads a register.
+                unsafe { asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+                // SAFETY: takes the address only; nothing is read or written.
+                let base = unsafe { addr_of_mut!(KERNEL_STACKS[crate::smp::cpu()]) } as u64;
+                diag!(
+                    "net_get stack: rsp={:#x} in dispatch, kernel stack {:#x}..{:#x} ({} bytes), {} bytes left below rsp",
+                    rsp,
+                    base,
+                    base + KSTACK as u64,
+                    KSTACK,
+                    rsp.wrapping_sub(base) as i64
+                );
+                crate::net::DIAG_STACK_BASE.store(base, Ordering::Relaxed);
+            }
+            let fetched = crate::net::get(&ubuf[..ulen], &mut scratch[..cap]);
+            diag!(
+                "net_get exit pid={} result={:?} now_ms={:?}",
+                p.pid,
+                fetched.as_ref().map(|r| r.body_len).map_err(|e| *e),
+                crate::timer::now_ms()
+            );
+            match fetched {
                 Ok(resp) => {
                     let n = resp.body_len.min(cap);
                     if !p.space.write(c, &scratch[..n]) {
@@ -1674,11 +1731,35 @@ fn brk(p: &mut Process, to: u64) -> i64 {
         return p.brk as i64;
     };
     let mut page = p.brk.div_ceil(PAGE) * PAGE;
+    let first = page;
+    let free_before = f.available();
     while page < to {
         if p.space.map(f, page, WRITABLE | no_exec()).is_none() {
+            diag!(
+                "brk FAIL pid={} brk={:#x} to={:#x} asked_pages={} mapped_pages={} pool_free_before={} pool_free_now={} pool_total={}",
+                p.pid,
+                p.brk,
+                to,
+                to.saturating_sub(first).div_ceil(PAGE),
+                (page - first) / PAGE,
+                free_before,
+                f.available(),
+                f.total()
+            );
             return p.brk as i64;
         }
         page += PAGE;
+    }
+    if page - first >= 256 * PAGE {
+        diag!(
+            "brk ok pid={} to={:#x} pages={} pool_free_before={} pool_free_now={} pool_total={}",
+            p.pid,
+            to,
+            (page - first) / PAGE,
+            free_before,
+            f.available(),
+            f.total()
+        );
     }
     p.brk = p.brk.max(to);
     p.brk as i64
