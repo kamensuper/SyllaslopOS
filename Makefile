@@ -9,6 +9,8 @@ GRUB_PLATFORM ?= /usr/lib/grub/i386-pc
 GRUB_DEFAULT ?= console
 QEMU_DISPLAY ?= gtk
 KERNEL_INPUTS := $(shell find kernel -type f \( -name '*.rs' -o -name '*.outline' -o -name '*.bin' \))
+# The syscall numbers, compiled into both the kernel and the programs.
+ABI_INPUTS := $(wildcard abi/*.rs)
 QEMU ?= qemu-system-x86_64
 QEMU_BIOS ?=
 QEMU_MEMORY ?= 128M
@@ -64,7 +66,7 @@ wad:
 $(BUILD)/boot.o: arch/x86_64/boot.S Makefile | $(BUILD)
 	$(AS) --64 -o $@ $<
 
-$(BUILD)/libkernel.a: kernel/main.rs $(KERNEL_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
+$(BUILD)/libkernel.a: kernel/main.rs $(KERNEL_INPUTS) $(ABI_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
 	$(ANNOTATE) --title kernel-build -- $(RUSTC) --edition=2021 --crate-name syllaslopos --crate-type staticlib \
 		--target x86_64-unknown-none -C code-model=kernel -C relocation-model=static \
 		-C opt-level=2 -C panic=abort -C codegen-units=1 -o $@ $<
@@ -93,7 +95,7 @@ USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.r
 USER_TARGET := x86_64-unknown-linux-gnu
 USER_LLD := $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(shell $(RUSTC) -vV | sed -n 's/^host: //p')/bin/rust-lld
 
-$(BUILD)/bin/%: user/bin/%.rs user/syl.rs user/font.bin user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
+$(BUILD)/bin/%: user/bin/%.rs user/syl.rs $(ABI_INPUTS) user/font.bin user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
 	mkdir -p "$(BUILD)/bin"
 	$(RUSTC) --edition=2021 --crate-name $* --target $(USER_TARGET) -C opt-level=2 \
 		-C panic=abort -C relocation-model=static -C strip=symbols \
@@ -135,7 +137,7 @@ test: check $(ISO)
 	sha256sum "$(KERNEL)" "$(ISO)"
 	$(PYTHON) tools/boot-check.py "$(BUILD)/boot.log" -- $(QEMU) $(QEMU_FLAGS) $(QEMU_HEADLESS)
 
-$(BUILD)/host-tests: kernel/host_tests.rs $(KERNEL_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
+$(BUILD)/host-tests: kernel/host_tests.rs $(KERNEL_INPUTS) $(ABI_INPUTS) rust-toolchain.toml Makefile | $(BUILD)
 	$(ANNOTATE) --title host-tests-build -- $(RUSTC) --edition=2021 --test -C opt-level=1 \
 		-C overflow-checks=on -C debug-assertions=on -o $@ $<
 

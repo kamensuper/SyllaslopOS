@@ -49,71 +49,9 @@ impl Ran {
     }
 }
 
-/// System call numbers (the program side is in user/syl.rs).
-pub mod nr {
-    pub const READ: u64 = 0;
-    pub const WRITE: u64 = 1;
-    pub const OPEN: u64 = 2;
-    pub const CLOSE: u64 = 3;
-    pub const SEEK: u64 = 8;
-    pub const BRK: u64 = 12;
-    pub const YIELD: u64 = 24;
-    pub const SLEEP: u64 = 35;
-    pub const GETPID: u64 = 39;
-    pub const EXIT: u64 = 60;
-    pub const GETCWD: u64 = 79;
-    pub const CHDIR: u64 = 80;
-    pub const TIME: u64 = 201;
-    /// Windows for programs (SyllaslopOS's own numbers, past Linux's).
-    pub const WIN_CREATE: u64 = 1000;
-    pub const WIN_BLIT: u64 = 1001;
-    pub const WIN_EVENT: u64 = 1002;
-    pub const WIN_CLOSE: u64 = 1003;
-    /// Programs starting programs (spawn-style, no fork).
-    pub const SPAWN: u64 = 1004;
-    pub const WAIT: u64 = 1005;
-    pub const KILL: u64 = 1006;
-    /// A pipe a program hands to its children (see `spawn_child`).
-    pub const PIPE: u64 = 1007;
-    /// READDIR(path, buf, len): a folder's entries, one per line, folders
-    /// ending in '/'. Returns the bytes written (whole lines only).
-    pub const READDIR: u64 = 1008;
-    /// WALLPAPER(path): ask the desktop to make that picture the wallpaper.
-    pub const WALLPAPER: u64 = 1009;
-    /// CLIP_GET(buf, len): the desktop clipboard's text; returns its length
-    /// (copied up to len). CLIP_SET(buf, len): replace it.
-    pub const CLIP_GET: u64 = 1010;
-    pub const CLIP_SET: u64 = 1011;
-    /// OPEN_DOC(path): ask the desktop to open a file in its program (as
-    /// Files does: pictures in /bin/view, text in /bin/edit, pages in
-    /// Wander, WAV in Media).
-    pub const OPEN_DOC: u64 = 1012;
-    /// MKDIR(path) / REMOVE(path): make a folder; delete a file or an empty
-    /// folder.
-    pub const MKDIR: u64 = 1013;
-    pub const REMOVE: u64 = 1014;
-    /// LIST(path, buf, len): as READDIR, each line `name<TAB>size`.
-    pub const LIST: u64 = 1015;
-    /// STATFS(out): the disk's free and total bytes (two u64).
-    pub const STATFS: u64 = 1016;
-    /// SYSINFO(which, buf, len): a report as text, one line each, the
-    /// first byte of a line its tone (A accent, T text, M muted). 0-3 are
-    /// the System Monitor's tabs (sysinfo, cpu, memory, devices), 4 the
-    /// version line. Returns the full length (copied up to len).
-    pub const SYSINFO: u64 = 1017;
-    /// RENAME(old_path, new_path): rename or atomically replace a file.
-    pub const RENAME: u64 = 1018;
-    /// AUDIO_WRITE(ptr, bytes): queue 48 kHz 16-bit stereo PCM frames (multiple of 4096 B), or (0, 0) to stop.
-    pub const AUDIO_WRITE: u64 = 1019;
-    /// BOOT_MOD(name_ptr, offset, buf_ptr, len): query size (buf=0,len=0) or read bytes from a multiboot2 module.
-    pub const BOOT_MOD: u64 = 1020;
-    /// NET_GET(url_ptr, url_len, buf_ptr, buf_len): HTTP/HTTPS GET into buf; returns body bytes or -errno.
-    pub const NET_GET: u64 = 1021;
-    /// FB_INFO(out_ptr): write [width, height, pitch, bpp] as four u32s.
-    pub const FB_INFO: u64 = 1022;
-    /// FB_BLIT(x, y, px_ptr, count): blit a horizontal span of 32-bit pixels directly to the framebuffer.
-    pub const FB_BLIT: u64 = 1023;
-}
+/// System call numbers, shared with the program runtime (user/syl.rs).
+#[path = "../../abi/nr.rs"]
+pub mod nr;
 
 /// Error numbers, returned negated.
 pub mod errno {
@@ -180,4 +118,98 @@ pub fn run(
     _sink: &mut dyn FnMut(&[u8]),
 ) -> Result<Ran, &'static str> {
     Err("programs run only inside SyllaslopOS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nr;
+
+    /// Every number, written out a second time on purpose: abi/nr.rs is the
+    /// one table kernel and programs compile, and this is the record of what
+    /// it must keep saying. A renumbering fails here, not in a guest.
+    const PINNED: [(&str, u64, u64); 37] = [
+        ("READ", nr::READ, 0),
+        ("WRITE", nr::WRITE, 1),
+        ("OPEN", nr::OPEN, 2),
+        ("CLOSE", nr::CLOSE, 3),
+        ("SEEK", nr::SEEK, 8),
+        ("BRK", nr::BRK, 12),
+        ("YIELD", nr::YIELD, 24),
+        ("SLEEP", nr::SLEEP, 35),
+        ("GETPID", nr::GETPID, 39),
+        ("EXIT", nr::EXIT, 60),
+        ("GETCWD", nr::GETCWD, 79),
+        ("CHDIR", nr::CHDIR, 80),
+        ("TIME", nr::TIME, 201),
+        ("WIN_CREATE", nr::WIN_CREATE, 1000),
+        ("WIN_BLIT", nr::WIN_BLIT, 1001),
+        ("WIN_EVENT", nr::WIN_EVENT, 1002),
+        ("WIN_CLOSE", nr::WIN_CLOSE, 1003),
+        ("SPAWN", nr::SPAWN, 1004),
+        ("WAIT", nr::WAIT, 1005),
+        ("KILL", nr::KILL, 1006),
+        ("PIPE", nr::PIPE, 1007),
+        ("READDIR", nr::READDIR, 1008),
+        ("WALLPAPER", nr::WALLPAPER, 1009),
+        ("CLIP_GET", nr::CLIP_GET, 1010),
+        ("CLIP_SET", nr::CLIP_SET, 1011),
+        ("OPEN_DOC", nr::OPEN_DOC, 1012),
+        ("MKDIR", nr::MKDIR, 1013),
+        ("REMOVE", nr::REMOVE, 1014),
+        ("LIST", nr::LIST, 1015),
+        ("STATFS", nr::STATFS, 1016),
+        ("SYSINFO", nr::SYSINFO, 1017),
+        ("RENAME", nr::RENAME, 1018),
+        ("AUDIO_WRITE", nr::AUDIO_WRITE, 1019),
+        ("BOOT_MOD", nr::BOOT_MOD, 1020),
+        ("NET_GET", nr::NET_GET, 1021),
+        ("FB_INFO", nr::FB_INFO, 1022),
+        ("FB_BLIT", nr::FB_BLIT, 1023),
+    ];
+
+    #[test]
+    fn syscall_numbers_keep_their_values() {
+        for (name, now, pinned) in PINNED {
+            assert_eq!(now, pinned, "{name} was renumbered");
+        }
+    }
+
+    #[test]
+    fn syscall_numbers_are_distinct() {
+        for (i, a) in PINNED.iter().enumerate() {
+            for b in &PINNED[i + 1..] {
+                assert_ne!(a.1, b.1, "{} and {} share a number", a.0, b.0);
+            }
+        }
+    }
+
+    /// A constant added to abi/nr.rs without a row above would go unpinned.
+    #[test]
+    fn every_number_in_the_table_is_pinned() {
+        let table = include_str!("../../abi/nr.rs");
+        let declared = table.lines().filter(|l| l.starts_with("pub const ")).count();
+        assert_eq!(declared, PINNED.len());
+        for (name, _, value) in PINNED {
+            let mut line = [0u8; 64];
+            let text = format_line(&mut line, name, value);
+            assert!(table.lines().any(|l| l == text), "{name} is missing from abi/nr.rs");
+        }
+    }
+
+    fn format_line<'a>(buffer: &'a mut [u8; 64], name: &str, value: u64) -> &'a str {
+        use core::fmt::Write;
+        struct Cursor<'b>(&'b mut [u8], usize);
+        impl Write for Cursor<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let end = self.1 + s.len();
+                self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+                self.1 = end;
+                Ok(())
+            }
+        }
+        let mut cursor = Cursor(buffer, 0);
+        write!(cursor, "pub const {name}: u64 = {value};").expect("the line fits");
+        let len = cursor.1;
+        core::str::from_utf8(&buffer[..len]).expect("ASCII")
+    }
 }

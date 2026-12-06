@@ -27,35 +27,9 @@ global_asm!(
     ".popsection",
 );
 
-pub mod nr {
-    pub const READ: u64 = 0;
-    pub const WRITE: u64 = 1;
-    pub const OPEN: u64 = 2;
-    pub const CLOSE: u64 = 3;
-    pub const SEEK: u64 = 8;
-    pub const BRK: u64 = 12;
-    pub const YIELD: u64 = 24;
-    pub const SLEEP: u64 = 35;
-    pub const GETPID: u64 = 39;
-    pub const EXIT: u64 = 60;
-    pub const GETCWD: u64 = 79;
-    pub const CHDIR: u64 = 80;
-    pub const TIME: u64 = 201;
-    pub const WIN_CREATE: u64 = 1000;
-    pub const WIN_BLIT: u64 = 1001;
-    pub const WIN_EVENT: u64 = 1002;
-    pub const WIN_CLOSE: u64 = 1003;
-    pub const SPAWN: u64 = 1004;
-    pub const WAIT: u64 = 1005;
-    pub const KILL: u64 = 1006;
-    pub const PIPE: u64 = 1007;
-    pub const RENAME: u64 = 1018;
-    pub const AUDIO_WRITE: u64 = 1019;
-    pub const BOOT_MOD: u64 = 1020;
-    pub const NET_GET: u64 = 1021;
-    pub const FB_INFO: u64 = 1022;
-    pub const FB_BLIT: u64 = 1023;
-}
+/// System call numbers, shared with the kernel (kernel/user/mod.rs).
+#[path = "../abi/nr.rs"]
+pub mod nr;
 
 #[inline(always)]
 pub fn syscall(n: u64, a: u64, b: u64, c: u64) -> i64 {
