@@ -229,10 +229,8 @@ impl Files {
     }
 
     fn refresh(&mut self) {
-        let mut z = [0u8; 257];
-        z[..self.path_len].copy_from_slice(self.path());
         let mut raw = [0u8; 2048];
-        let got = syl::syscall(1015, z.as_ptr() as u64, raw.as_mut_ptr() as u64, raw.len() as u64);
+        let got = syl::list(self.path(), &mut raw);
         self.count = 0;
         if got < 0 {
             self.message = syl::error(got).as_bytes();
@@ -258,10 +256,9 @@ impl Files {
             out += name.len();
             self.count += 1;
         }
-        let mut fs = [0u8; 16];
-        if syl::syscall(1016, fs.as_mut_ptr() as u64, 0, 0) == 0 {
-            self.free = u64::from_le_bytes(fs[..8].try_into().unwrap());
-            self.total = u64::from_le_bytes(fs[8..].try_into().unwrap());
+        if let Some((free, total)) = syl::statfs() {
+            self.free = free;
+            self.total = total;
         }
         if self.selected.is_some_and(|s| s >= self.count) {
             self.selected = None;
@@ -318,8 +315,7 @@ impl Files {
             self.go(&full[..n]);
             return;
         }
-        full[n] = 0;
-        self.message = if syl::syscall(1012, full.as_ptr() as u64, 0, 0) == 0 { b"Opening." } else { b"The desktop is busy; try again." };
+        self.message = if syl::open_doc(&full[..n]) == 0 { b"Opening." } else { b"The desktop is busy; try again." };
     }
 
     fn create(&mut self, folder: bool) {
@@ -345,8 +341,7 @@ impl Files {
             let mut full = [0u8; 257];
             let n = self.join(&name[..k], &mut full);
             let r = if folder {
-                full[n] = 0;
-                syl::syscall(1013, full.as_ptr() as u64, 0, 0)
+                syl::mkdir(&full[..n])
             } else {
                 let fd = syl::create(&full[..n]);
                 if fd >= 0 {
@@ -381,8 +376,7 @@ impl Files {
         let k = self.items[i].len as usize;
         name[..k].copy_from_slice(self.name(i));
         let n = self.join(&name[..k], &mut full);
-        full[n] = 0;
-        let r = syl::syscall(1014, full.as_ptr() as u64, 0, 0);
+        let r = syl::remove(&full[..n]);
         if r < 0 {
             self.message = syl::error(r).as_bytes();
         } else {

@@ -535,6 +535,59 @@ pub fn getcwd(buf: &mut [u8]) -> Option<&[u8]> {
     (n >= 0).then(|| &buf[..n as usize])
 }
 
+/// List the folder at `path` into `buf`, one name per line, folders ending
+/// in `/`; returns the bytes written (whole lines) or a negative error.
+pub fn readdir(path: &[u8], buf: &mut [u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::READDIR, p, buf.as_mut_ptr() as u64, buf.len() as u64), -36)
+}
+
+/// As `readdir`, each name followed by a tab and its size in bytes.
+pub fn list(path: &[u8], buf: &mut [u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::LIST, p, buf.as_mut_ptr() as u64, buf.len() as u64), -36)
+}
+
+pub fn mkdir(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::MKDIR, p, 0, 0), -36)
+}
+
+/// Delete a file or an empty folder.
+pub fn remove(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::REMOVE, p, 0, 0), -36)
+}
+
+/// `(free, total)` bytes on the data disk.
+pub fn statfs() -> Option<(u64, u64)> {
+    let mut out = [0u64; 2];
+    (syscall(nr::STATFS, out.as_mut_ptr() as u64, 0, 0) == 0).then(|| (u64::from_le(out[0]), u64::from_le(out[1])))
+}
+
+/// Ask the desktop to open the document at `path` in its usual program.
+pub fn open_doc(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::OPEN_DOC, p, 0, 0), -36)
+}
+
+/// Ask the desktop to use the picture at `path` as its wallpaper.
+pub fn wallpaper(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::WALLPAPER, p, 0, 0), -36)
+}
+
+/// Copy the clipboard into `buf`; returns the clipboard's length, which may
+/// be more than `buf` holds.
+pub fn clip_get(buf: &mut [u8]) -> i64 {
+    syscall(nr::CLIP_GET, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+/// Replace the clipboard; returns the bytes kept.
+pub fn clip_set(data: &[u8]) -> i64 {
+    syscall(nr::CLIP_SET, data.as_ptr() as u64, data.len() as u64, 0)
+}
+
+/// Read system report `which` (0-3 the System Monitor tabs, 4 the version)
+/// into `buf`; returns the report's length, which may be more than `buf` holds.
+pub fn sysinfo(which: u8, buf: &mut [u8]) -> i64 {
+    syscall(nr::SYSINFO, u64::from(which), buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
 pub fn getpid() -> i64 {
     syscall(nr::GETPID, 0, 0, 0)
 }

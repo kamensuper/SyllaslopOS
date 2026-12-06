@@ -139,8 +139,7 @@ fn is_audio_name(name: &[u8]) -> bool {
 
 fn scan_music(tracks: &mut [Track; MAX_TRACKS]) -> usize {
     let mut dir_buf = [0u8; 2048];
-    let dir = b"/Music\0";
-    let n = syl::syscall(1008, dir.as_ptr() as u64, dir_buf.as_mut_ptr() as u64, dir_buf.len() as u64);
+    let n = syl::readdir(b"/Music", &mut dir_buf);
     let mut count = 0usize;
     if n > 0 {
         for line in dir_buf[..n as usize].split(|&b| b == b'\n') {

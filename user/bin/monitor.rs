@@ -74,7 +74,7 @@ fn draw(cv: &mut syl::Canvas, cw: u32, ch: u32, current: usize, report: &[u8]) {
 }
 
 fn fetch(which: usize, buf: &mut [u8]) -> usize {
-    let n = syl::syscall(1017, which as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+    let n = syl::sysinfo(which as u8, buf);
     (n.max(0) as usize).min(buf.len())
 }
 
