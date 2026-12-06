@@ -6,9 +6,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 // Content size: the old Monitor's 488 x 360 frame less the decoration.
 const W: u32 = 482;

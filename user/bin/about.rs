@@ -4,9 +4,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 // Content size: the old About's 420 x 290 frame less the decoration.
 const W: u32 = 414;

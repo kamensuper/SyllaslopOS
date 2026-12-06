@@ -4,9 +4,9 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
-#[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 const W: u32 = 760;
 const H: u32 = 520;

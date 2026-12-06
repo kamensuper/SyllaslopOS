@@ -1,17 +1,18 @@
-//! syl: the runtime every SyllaslopOS program includes. It starts the
-//! program, wraps the system calls (kernel/user/process.rs), and gives
+//! syl: the runtime library every SyllaslopOS program links (built once
+//! as libsyl.rlib, see the Makefile). It starts the program, wraps the
+//! system calls (kernel/user/process.rs), and gives
 //! print!/println!/eprintln!.
 //!
 //! A program is one file in user/bin:
 //!
 //!     #![no_std]
 //!     #![no_main]
-//!     #[path = "../syl.rs"]
 //!     #[macro_use]
-//!     mod syl;
+//!     extern crate syl;
+//!     syl::entry!(main);
 //!     fn main(args: syl::Args) -> i32 { println!("hi"); 0 }
 
-#![allow(dead_code, unused_macros)]
+#![no_std]
 
 use core::arch::{asm, global_asm};
 use core::fmt;
@@ -697,15 +698,36 @@ impl fmt::Write for Fd {
     }
 }
 
+#[macro_export]
 macro_rules! print {
-    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(1), $($t)*); }};
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::Fd(1), $($t)*); }};
 }
+#[macro_export]
 macro_rules! println {
-    () => { print!("\n") };
-    ($($t:tt)*) => {{ print!($($t)*); print!("\n"); }};
+    () => { $crate::print!("\n") };
+    ($($t:tt)*) => {{ $crate::print!($($t)*); $crate::print!("\n"); }};
 }
+#[macro_export]
 macro_rules! eprintln {
-    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(2), $($t)*); let _ = $crate::syl::write(2, b"\n"); }};
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::Fd(2), $($t)*); let _ = $crate::write(2, b"\n"); }};
+}
+
+/// Name the program's `fn(syl::Args) -> i32` as its entry. A library
+/// cannot see the program's `main`, so this exports it under the one
+/// symbol `syl_start` calls; a wrong signature fails to compile here.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[no_mangle]
+        fn syl_main(args: $crate::Args) -> i32 {
+            let main: fn($crate::Args) -> i32 = $main;
+            main(args)
+        }
+    };
+}
+
+extern "Rust" {
+    fn syl_main(args: Args) -> i32;
 }
 
 /// The command line: args[0] is the program's name.
@@ -744,7 +766,9 @@ impl Args {
 extern "C" fn syl_start(sp: *const u64) -> ! {
     // SAFETY: the kernel starts us with argc, then argv, at the stack top.
     let args = unsafe { Args { argc: *sp as usize, argv: sp.add(1) as *const *const u8 } };
-    let code = crate::main(args);
+    // SAFETY: `entry!` defines syl_main with exactly this signature; a
+    // program without it fails to link.
+    let code = unsafe { syl_main(args) };
     exit(code)
 }
 

@@ -2,9 +2,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 static mut BODY: [u8; 256 * 1024] = [0u8; 256 * 1024];
 

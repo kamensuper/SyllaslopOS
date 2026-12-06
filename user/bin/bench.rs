@@ -3,9 +3,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn cycles() -> u64 {
     let (lo, hi): (u32, u32);

@@ -10,9 +10,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 #[path = "../../kernel/codec/inflate.rs"]
 #[allow(dead_code)]
 mod inflate;

@@ -4,9 +4,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn main(args: syl::Args) -> i32 {
     let seconds: i64 = args.get(1).and_then(|a| syl::text(a).parse().ok()).unwrap_or(10);

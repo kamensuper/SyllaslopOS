@@ -85,8 +85,8 @@ $(BUILD)/mkdisk: tools/mkdisk.rs kernel/storage/fat.rs kernel/storage/sample.rs
 $(DISK): | $(BUILD)/mkdisk
 	"$(BUILD)/mkdisk" "$(DISK)"
 
-# Programs for ring 3 (user/bin/*.rs, see user/syl.rs), built for the bare
-# x86-64 target and linked into the user window by user/link.ld.
+# Programs for ring 3 (user/bin/*.rs), each linked with the runtime library
+# (user/syl.rs) into the user window by user/link.ld.
 USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.rs))
 
 # Built for x86_64-unknown-linux-gnu, not -none: its precompiled core uses
@@ -95,12 +95,18 @@ USER_PROGRAMS := $(patsubst user/bin/%.rs,$(BUILD)/bin/%,$(wildcard user/bin/*.r
 USER_TARGET := x86_64-unknown-linux-gnu
 USER_LLD := $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(shell $(RUSTC) -vV | sed -n 's/^host: //p')/bin/rust-lld
 
-$(BUILD)/bin/%: user/bin/%.rs user/syl.rs $(ABI_INPUTS) user/font.bin user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
+# The runtime, compiled once; every program links it with --extern.
+$(BUILD)/libsyl.rlib: user/syl.rs $(ABI_INPUTS) user/font.bin rust-toolchain.toml | $(BUILD)
+	$(RUSTC) --edition=2021 --crate-name syl --crate-type rlib --target $(USER_TARGET) -C opt-level=2 \
+		-C panic=abort -C relocation-model=static -C codegen-units=1 -o $@ $<
+
+$(BUILD)/bin/%: user/bin/%.rs $(BUILD)/libsyl.rlib user/link.ld rust-toolchain.toml $(wildcard kernel/codec/*.rs)
 	mkdir -p "$(BUILD)/bin"
 	$(RUSTC) --edition=2021 --crate-name $* --target $(USER_TARGET) -C opt-level=2 \
 		-C panic=abort -C relocation-model=static -C strip=symbols \
 		-C linker=$(USER_LLD) -C linker-flavor=ld.lld -C link-arg=-static \
-		-C link-arg=-Tuser/link.ld -C link-arg=--gc-sections -o $@ $<
+		-C link-arg=-Tuser/link.ld -C link-arg=--gc-sections \
+		--extern syl="$(BUILD)/libsyl.rlib" -o $@ $<
 
 .PHONY: programs
 programs: $(USER_PROGRAMS)
