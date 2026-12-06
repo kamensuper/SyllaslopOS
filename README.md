@@ -33,6 +33,7 @@ xorriso qemu-system-x86-core qemu-ui-gtk python3` and use the GRUB tool names
 | `make test-faults` | Boots once per fatal fault kind and checks the COM1 report and the crash screen |
 | `make test-console` | Runs host tests, drives PS/2 and COM1 in the guest, checks the desktop and captures VGA screenshots |
 | `make test-desktop` | Drives the desktop with the PS/2 keyboard and mouse and captures screenshots |
+| `make test-bench` | Prints what 1,000 `TIME` calls and one `FB_BLIT` frame cost from `/bin/bench`, on one and two CPUs |
 | `make debug` | Pauses QEMU for GDB on `127.0.0.1:1234` |
 
 A separate image configured for text-mode recovery can be built and run with

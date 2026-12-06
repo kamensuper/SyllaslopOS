@@ -42,7 +42,7 @@ QEMU_FLAGS := -machine pc-i440fx-7.2 -accel $(QEMU_ACCEL) -cpu qemu64 -m $(QEMU_
 	-no-reboot
 QEMU_HEADLESS := -display none -monitor none -serial stdio -audiodev none,id=snd
 
-.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop run run-serial run-desktop debug clean
+.PHONY: all icons wallpapers font roots wad check test test-host test-console test-faults test-desktop test-bench run run-serial run-desktop debug clean
 all: $(ISO)
 
 $(sort $(BUILD) $(OUT)):
@@ -168,6 +168,7 @@ test-console: $(ISO) test-host
 		--resolution 800x600x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 	$(ANNOTATE) --title recovery-check -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-recovery" --iso "$(BUILD)/recovery/syllaslopos.iso" \
 		--qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+	$(MAKE) test-bench
 	$(MAKE) test-desktop
 
 # Each fatal fault halts the guest, so every kind gets its own boot. The
@@ -191,6 +192,18 @@ test-desktop:
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
 	$(ANNOTATE) --title desktop-check-smp2 -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-desktop-smp2" --iso "$(BUILD)/desktop/syllaslopos.iso" \
 		--desktop --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
+
+# What system calls cost from ring 3, printed as BENCH lines: /bin/bench
+# times 1,000 TIME calls and one frame sent a row at a time with FB_BLIT.
+# The frame draws over the desktop, so it gets boots of its own, and the
+# second has two CPUs, where CPU 0 serves the calls a program makes on the
+# other. test-console runs this ahead of the desktop check.
+test-bench:
+	$(MAKE) BUILD="$(BUILD)/desktop" OUT="$(OUT)" GRUB_DEFAULT=desktop all
+	$(ANNOTATE) --title bench -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-bench" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+		--bench --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)")
+	$(ANNOTATE) --title bench-smp2 -- $(PYTHON) tools/console-check.py --output "$(BUILD)/screens-bench-smp2" --iso "$(BUILD)/desktop/syllaslopos.iso" \
+		--bench --disk "$(BUILD)/desktop/disk.img" --resolution 1024x768x32 --qemu $(QEMU) $(if $(QEMU_BIOS),-bios "$(QEMU_BIOS)") -smp 2
 
 run: $(ISO)
 	$(QEMU) $(QEMU_FLAGS) -display "$(QEMU_DISPLAY)" -monitor none -serial stdio -audiodev $(QEMU_AUDIO),id=snd

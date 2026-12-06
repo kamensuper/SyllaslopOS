@@ -588,6 +588,44 @@ FAULTS = {
 CRASH_BACKDROP = bytes((38, 12, 16))
 
 
+# What /bin/bench prints (user/bin/bench.rs), and the colour of its frame.
+BENCH_LINES = (
+    rb"getpid \d+ cycles/call, seek \d+ cycles/call",
+    rb"bench time: 1000 calls, \d+ cycles, \d+ cycles/call, \d+ ms",
+    rb"bench frame: (\d+) rows of (\d+) px, \d+ cycles, \d+ cycles/row, \d+ ms",
+)
+BENCH_INK = bytes((0x33, 0x66, 0x99))
+
+
+def bench(guest, resolution):
+    """Print what system calls cost from ring 3: 1,000 TIME calls and one
+    frame sent a row at a time with FB_BLIT. /bin/bench writes its figures
+    in the first Terminal, which COM1 mirrors. The frame draws over the
+    desktop, so this is a boot of its own."""
+    width, height = (int(n) for n in resolution.split("x")[:2])
+    guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0, timeout=90)
+    start = len(guest.serial_log)
+    guest.serial(b"/bin/bench frame\r")
+    guest.wait_for(b"bench frame: ", start, timeout=120)
+    guest.wait_for(b"\r\n", guest.serial_log.index(b"bench frame: ", start))
+    text = ANSI.sub(b"", guest.serial_log[start:])
+    figures = [re.search(rb"^" + line + rb"\r$", text, re.M) for line in BENCH_LINES]
+    assert all(figures), f"bench printed {text!r}"
+    assert (int(figures[2][1]), int(figures[2][2])) == (height, width), figures[2][0]
+    for line in figures:
+        print("BENCH: " + line[0].decode().strip(), flush=True)
+    # The frame reached the display: the desktop repaints only what changes
+    # (at most the Terminal, as the figures arrive), so the rest keeps it.
+    pixels = guest.grab("bench-frame").split(b"\n", 3)[3]
+    covered = sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] == BENCH_INK) * 3 / len(pixels)
+    assert covered > 0.25, f"the frame covers {covered:.3%} of the display"
+    # The system is still there after 768 unowned writes to the display.
+    start = len(guest.serial_log)
+    guest.serial(b"echo after bench\r")
+    guest.wait_for(b"\r\nafter bench\r\n", start)
+    assert guest.process.poll() is None, "QEMU exited during the benchmark"
+
+
 def fault(guest, kind, resolution):
     guest.wait_for(b"SYLLASLOPOS: exceptions armed, ", 0)
     if resolution:
@@ -617,6 +655,7 @@ def main():
     parser.add_argument("--resolution")
     parser.add_argument("--fault", choices=sorted(FAULTS))
     parser.add_argument("--desktop", action="store_true", help="drive the windowed desktop")
+    parser.add_argument("--bench", action="store_true", help="print system call timings from /bin/bench on the desktop image")
     parser.add_argument("--disk", type=Path, help="FAT32 data disk (with /bin), attached read-only to the image")
     parser.add_argument("--qemu", nargs=argparse.REMAINDER, required=True)
     options = parser.parse_args()
@@ -637,10 +676,14 @@ def main():
     guest = Guest(command, folder)
     try:
         guest.connect()
-        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0, timeout=90 if options.desktop else TIMEOUT)
+        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0, timeout=90 if options.desktop or options.bench else TIMEOUT)
         if options.fault:
             fault(guest, options.fault, options.resolution)
             print(f"PASS: fault {options.fault} reported" + (f" on VGA {options.resolution}" if options.resolution else " on COM1"))
+        elif options.bench:
+            resolution = options.resolution or "1024x768x32"
+            bench(guest, resolution)
+            print(f"PASS: system call timings at {resolution}")
         elif options.desktop:
             resolution = options.resolution or "1024x768x32"
             desktop(guest, resolution)
