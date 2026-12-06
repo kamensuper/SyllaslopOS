@@ -938,6 +938,7 @@ impl<N: Nic> Stack<N> {
     /// Advance `f` by at most `budget` receive attempts, keeping the reply
     /// in `out` (the same buffer every call). Pending means "call again".
     pub fn step(&mut self, f: &mut Fetch, out: &mut [u8], budget: u32) -> Step {
+        diag_stack("step");
         for _ in 0..budget {
             match f.phase {
                 Phase::Finished => return Step::Done(Err("This fetch is already over.")),
@@ -1171,13 +1172,91 @@ impl<N: Nic> Stack<N> {
     /// done; the body ends up at the front.
     pub fn get(&mut self, url: &[u8], out: &mut [u8]) -> Result<Response, &'static str> {
         let mut f = self.begin(url)?;
+        // TEMPORARY (OD-4): report each phase change and a heartbeat.
+        let started = self.nic.millis();
+        let mut phase = f.phase;
+        let mut steps = 0u64;
+        let mut beat = started;
+        diag(format_args!("get begin phase={:?} configured={} ms={:?}", f.phase, self.configured, started));
         loop {
-            if let Step::Done(result) = self.step(&mut f, out, STEP_BUDGET) {
+            let step = self.step(&mut f, out, STEP_BUDGET);
+            steps += 1;
+            let now = self.nic.millis();
+            if f.phase != phase {
+                diag(format_args!(
+                    "get phase {:?} -> {:?} steps={} tries={} idle={} wire={} ms={:?}",
+                    phase, f.phase, steps, f.tries, f.idle, f.wire, now
+                ));
+                phase = f.phase;
+            }
+            let due = match (beat, now) {
+                (Some(a), Some(b)) => b.saturating_sub(a) >= 5000,
+                _ => steps % 256 == 0,
+            };
+            if due {
+                beat = now;
+                diag(format_args!(
+                    "get alive phase={:?} steps={} tries={} idle={} wire={} ms={:?}",
+                    f.phase, steps, f.tries, f.idle, f.wire, now
+                ));
+            }
+            if let Step::Done(result) = step {
+                diag(format_args!(
+                    "get done ok={} err={:?} steps={} wire={} ms={:?} (began {:?})",
+                    result.is_ok(),
+                    result.as_ref().err(),
+                    steps,
+                    f.wire,
+                    now,
+                    started
+                ));
                 return result;
             }
         }
     }
 }
+
+/// TEMPORARY (OD-4): the lowest address of the kernel stack the caller of
+/// `get` runs on (0 when not known), set by the NET_GET system call.
+pub static DIAG_STACK_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// TEMPORARY (OD-4): report the stack pointer inside `what` against the
+/// stack's lowest address, and stop the machine if it is below it.
+#[cfg(target_os = "none")]
+fn diag_stack(what: &str) {
+    use core::sync::atomic::Ordering;
+    let base = DIAG_STACK_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let rsp: u64;
+    // SAFETY: reads a register.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags)) };
+    if rsp < base {
+        diag(format_args!("STACK OVERFLOW in {what}: rsp={rsp:#x} is {} bytes BELOW the kernel stack base {base:#x}; halting", base - rsp));
+        loop {
+            // SAFETY: stops this CPU; interrupts are off in the kernel.
+            unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        }
+    }
+    DIAG_STACK_BASE.store(0, Ordering::Relaxed);
+    diag(format_args!("stack ok in {what}: rsp={rsp:#x}, {} bytes above the kernel stack base {base:#x}", rsp - base));
+}
+
+#[cfg(not(target_os = "none"))]
+fn diag_stack(_what: &str) {}
+
+/// TEMPORARY (OD-4): one line on COM1 for the Wander diagnosis.
+#[cfg(target_os = "none")]
+fn diag(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    // SAFETY: COM1 writes are polled port I/O at CPL0.
+    let mut com1 = unsafe { crate::serial::Com1::steal() };
+    let _ = write!(com1, "\r\nDIAG net {args}\r\n");
+}
+
+#[cfg(not(target_os = "none"))]
+fn diag(_args: core::fmt::Arguments<'_>) {}
 
 /// How `step` reports a finished time sync (its seconds are in `now`);
 /// `time_step` turns it into the result.
