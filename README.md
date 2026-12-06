@@ -37,7 +37,9 @@ xorriso qemu-system-x86-core qemu-ui-gtk python3` and use the GRUB tool names
 
 A separate image configured for text-mode recovery can be built and run with
 `make BUILD=build/recovery GRUB_DEFAULT=serial run-serial`. For an 800×600
-image, use `make BUILD=build/compact GRUB_DEFAULT=compact run`.
+image, use `make BUILD=build/compact GRUB_DEFAULT=compact run`. Add
+`OUT=build` to either to reuse the kernel and programs already compiled in
+`build/` and stage only the image and its data disk, as the test targets do.
 
 ## Use the console
 
