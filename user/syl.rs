@@ -1,17 +1,18 @@
-//! syl: the runtime every SyllaslopOS program includes. It starts the
-//! program, wraps the system calls (kernel/user/process.rs), and gives
+//! syl: the runtime library every SyllaslopOS program links (built once
+//! as libsyl.rlib, see the Makefile). It starts the program, wraps the
+//! system calls (kernel/user/process.rs), and gives
 //! print!/println!/eprintln!.
 //!
 //! A program is one file in user/bin:
 //!
 //!     #![no_std]
 //!     #![no_main]
-//!     #[path = "../syl.rs"]
 //!     #[macro_use]
-//!     mod syl;
+//!     extern crate syl;
+//!     syl::entry!(main);
 //!     fn main(args: syl::Args) -> i32 { println!("hi"); 0 }
 
-#![allow(dead_code, unused_macros)]
+#![no_std]
 
 use core::arch::{asm, global_asm};
 use core::fmt;
@@ -27,35 +28,9 @@ global_asm!(
     ".popsection",
 );
 
-pub mod nr {
-    pub const READ: u64 = 0;
-    pub const WRITE: u64 = 1;
-    pub const OPEN: u64 = 2;
-    pub const CLOSE: u64 = 3;
-    pub const SEEK: u64 = 8;
-    pub const BRK: u64 = 12;
-    pub const YIELD: u64 = 24;
-    pub const SLEEP: u64 = 35;
-    pub const GETPID: u64 = 39;
-    pub const EXIT: u64 = 60;
-    pub const GETCWD: u64 = 79;
-    pub const CHDIR: u64 = 80;
-    pub const TIME: u64 = 201;
-    pub const WIN_CREATE: u64 = 1000;
-    pub const WIN_BLIT: u64 = 1001;
-    pub const WIN_EVENT: u64 = 1002;
-    pub const WIN_CLOSE: u64 = 1003;
-    pub const SPAWN: u64 = 1004;
-    pub const WAIT: u64 = 1005;
-    pub const KILL: u64 = 1006;
-    pub const PIPE: u64 = 1007;
-    pub const RENAME: u64 = 1018;
-    pub const AUDIO_WRITE: u64 = 1019;
-    pub const BOOT_MOD: u64 = 1020;
-    pub const NET_GET: u64 = 1021;
-    pub const FB_INFO: u64 = 1022;
-    pub const FB_BLIT: u64 = 1023;
-}
+/// System call numbers, shared with the kernel (kernel/user/mod.rs).
+#[path = "../abi/nr.rs"]
+pub mod nr;
 
 #[inline(always)]
 pub fn syscall(n: u64, a: u64, b: u64, c: u64) -> i64 {
@@ -561,6 +536,59 @@ pub fn getcwd(buf: &mut [u8]) -> Option<&[u8]> {
     (n >= 0).then(|| &buf[..n as usize])
 }
 
+/// List the folder at `path` into `buf`, one name per line, folders ending
+/// in `/`; returns the bytes written (whole lines) or a negative error.
+pub fn readdir(path: &[u8], buf: &mut [u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::READDIR, p, buf.as_mut_ptr() as u64, buf.len() as u64), -36)
+}
+
+/// As `readdir`, each name followed by a tab and its size in bytes.
+pub fn list(path: &[u8], buf: &mut [u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::LIST, p, buf.as_mut_ptr() as u64, buf.len() as u64), -36)
+}
+
+pub fn mkdir(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::MKDIR, p, 0, 0), -36)
+}
+
+/// Delete a file or an empty folder.
+pub fn remove(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::REMOVE, p, 0, 0), -36)
+}
+
+/// `(free, total)` bytes on the data disk.
+pub fn statfs() -> Option<(u64, u64)> {
+    let mut out = [0u64; 2];
+    (syscall(nr::STATFS, out.as_mut_ptr() as u64, 0, 0) == 0).then(|| (u64::from_le(out[0]), u64::from_le(out[1])))
+}
+
+/// Ask the desktop to open the document at `path` in its usual program.
+pub fn open_doc(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::OPEN_DOC, p, 0, 0), -36)
+}
+
+/// Ask the desktop to use the picture at `path` as its wallpaper.
+pub fn wallpaper(path: &[u8]) -> i64 {
+    with_c_path(path, |p| syscall(nr::WALLPAPER, p, 0, 0), -36)
+}
+
+/// Copy the clipboard into `buf`; returns the clipboard's length, which may
+/// be more than `buf` holds.
+pub fn clip_get(buf: &mut [u8]) -> i64 {
+    syscall(nr::CLIP_GET, buf.as_mut_ptr() as u64, buf.len() as u64, 0)
+}
+
+/// Replace the clipboard; returns the bytes kept.
+pub fn clip_set(data: &[u8]) -> i64 {
+    syscall(nr::CLIP_SET, data.as_ptr() as u64, data.len() as u64, 0)
+}
+
+/// Read system report `which` (0-3 the System Monitor tabs, 4 the version)
+/// into `buf`; returns the report's length, which may be more than `buf` holds.
+pub fn sysinfo(which: u8, buf: &mut [u8]) -> i64 {
+    syscall(nr::SYSINFO, u64::from(which), buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+
 pub fn getpid() -> i64 {
     syscall(nr::GETPID, 0, 0, 0)
 }
@@ -670,15 +698,36 @@ impl fmt::Write for Fd {
     }
 }
 
+#[macro_export]
 macro_rules! print {
-    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(1), $($t)*); }};
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::Fd(1), $($t)*); }};
 }
+#[macro_export]
 macro_rules! println {
-    () => { print!("\n") };
-    ($($t:tt)*) => {{ print!($($t)*); print!("\n"); }};
+    () => { $crate::print!("\n") };
+    ($($t:tt)*) => {{ $crate::print!($($t)*); $crate::print!("\n"); }};
 }
+#[macro_export]
 macro_rules! eprintln {
-    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::syl::Fd(2), $($t)*); let _ = $crate::syl::write(2, b"\n"); }};
+    ($($t:tt)*) => {{ use core::fmt::Write as _; let _ = write!($crate::Fd(2), $($t)*); let _ = $crate::write(2, b"\n"); }};
+}
+
+/// Name the program's `fn(syl::Args) -> i32` as its entry. A library
+/// cannot see the program's `main`, so this exports it under the one
+/// symbol `syl_start` calls; a wrong signature fails to compile here.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[no_mangle]
+        fn syl_main(args: $crate::Args) -> i32 {
+            let main: fn($crate::Args) -> i32 = $main;
+            main(args)
+        }
+    };
+}
+
+extern "Rust" {
+    fn syl_main(args: Args) -> i32;
 }
 
 /// The command line: args[0] is the program's name.
@@ -717,7 +766,9 @@ impl Args {
 extern "C" fn syl_start(sp: *const u64) -> ! {
     // SAFETY: the kernel starts us with argc, then argv, at the stack top.
     let args = unsafe { Args { argc: *sp as usize, argv: sp.add(1) as *const *const u8 } };
-    let code = crate::main(args);
+    // SAFETY: `entry!` defines syl_main with exactly this signature; a
+    // program without it fails to link.
+    let code = unsafe { syl_main(args) };
     exit(code)
 }
 

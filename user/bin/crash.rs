@@ -3,9 +3,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn main(args: syl::Args) -> i32 {
     let how = args.get(1).unwrap_or(b"null");

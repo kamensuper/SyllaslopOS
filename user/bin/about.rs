@@ -4,9 +4,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 // Content size: the old About's 420 x 290 frame less the decoration.
 const W: u32 = 414;
@@ -60,7 +61,7 @@ fn main(_: syl::Args) -> i32 {
         return 1;
     }
     let mut raw = [0u8; 128];
-    let n = (syl::syscall(1017, 4, raw.as_mut_ptr() as u64, raw.len() as u64).max(0) as usize).min(raw.len());
+    let n = (syl::sysinfo(4, &mut raw).max(0) as usize).min(raw.len());
     let line = raw[..n].split(|&b| b == b'\n').next().unwrap_or(b"");
     let version = if line.len() > 1 { &line[1..] } else { &b"Syllaslop Desktop"[..] };
     let win = syl::win_create(w, h, b"About Syllaslop");

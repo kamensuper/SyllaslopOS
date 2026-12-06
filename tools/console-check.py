@@ -120,11 +120,42 @@ class Guest:
     def serial(self, text):
         os.write(self.port, text)
 
-    def screen(self, name):
+    def grab(self, name):
+        """Dump the VGA scanout to `name`.ppm and return it."""
         path = self.folder / f"{name}.ppm"
         self.qmp("screendump", filename=str(path), format="ppm")
         data = path.read_bytes()
         assert data.startswith(b"P6\n") and len(data) > 640 * 480 * 3, path
+        return data
+
+    def screen(self, name):
+        data = self.grab(name)
+        publish(name, data)
+        return data
+
+    def wait_change(self, name, previous, area, timeout=TIMEOUT, interval=0.5):
+        """Poll the scanout until `area` of it differs from the same area of
+        `previous` and has stopped changing, then keep it as `name`. Ring-3
+        programs print nothing on COM1, so their window is the only sign of
+        what they did; the rest of the screen is left out because the Dock
+        clock changes on its own."""
+        deadline = time.monotonic() + timeout
+        before = crop(previous, area)
+        while True:
+            data = self.grab(name)
+            if crop(data, area) != before:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"waiting for the window to change for {name!r}: timed out after {timeout} s")
+            time.sleep(interval)
+        # A dump can land in the middle of a redraw: take the first picture
+        # that two dumps in a row agree on, or the last one if it never rests.
+        for _ in range(6):
+            time.sleep(interval)
+            again = self.grab(name)
+            if crop(again, area) == crop(data, area):
+                break
+            data = again
         publish(name, data)
         return data
 
@@ -437,68 +468,113 @@ def programs(guest):
     run(b"echo after sh", b"\r\nafter sh\r\n")
 
 
-def wander(guest):
-    """Open Wander from the launcher and load real pages over QEMU's user
-    network. The live fetches depend on the runner's internet, so their
-    results are printed, not asserted."""
+def crop(ppm, area):
+    """The pixels of the screenshot inside `area`, an (x, y, width, height)
+    rectangle."""
+    _, size, _, pixels = ppm.split(b"\n", 3)
+    width = int(size.split()[0])
+    x, y, w, h = area
+    return b"".join(pixels[(row * width + x) * 3:(row * width + x + w) * 3] for row in range(y, y + h))
+
+
+def count(ppm, colour, area):
+    """How many pixels inside `area` of the screenshot are exactly `colour`."""
+    pixels = crop(ppm, area)
+    return sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] == colour)
+
+
+def launch(guest, downs):
+    """Start the launcher entry `downs` rows below the first; the caller
+    waits from the returned transcript position."""
     start = len(guest.serial_log)
     guest.key("ctrl-esc")
     guest.wait_for(b"SLC DESKTOP menu open", start)
-    for _ in range(7):
+    for _ in range(downs):
         guest.key("down")
     start = len(guest.serial_log)
     guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open browser", start)
-    guest.wait_for(b"SLC DESKTOP wander done about:home", start, timeout=30)
+    return start
+
+
+# Where the two windows' contents are at 1024x768 at this point of the
+# walk, measured on the screenshots of CI runs 47700145499 and 47700148574:
+# DOOM is 640 x 400 and Wander 760 x 520 (W and H in user/bin/doom.rs and
+# user/bin/wander.rs). The pointer rests inside both and is not moved.
+DOOM_AREA = (276, 296, 640, 400)
+WANDER_AREA = (216, 236, 760, 520)
+# Both programs draw their error text in this colour (0xfda4af: ERR in
+# user/bin/wander.rs, the "No WAD found" line in user/bin/doom.rs).
+ERROR_INK = bytes((0xfd, 0xa4, 0xaf))
+
+
+def wander(guest):
+    """Open Wander from the launcher and load real pages over QEMU's user
+    network. Whether a live fetch succeeds depends on the runner's internet,
+    so that is printed, not asserted; that it ends, either way, is asserted.
+
+    /bin/wander is a ring-3 program: the desktop reports its window as
+    `program` and it writes nothing to COM1, so each step is checked by its
+    window changing."""
+    before = guest.screen("wander-before")
+    start = launch(guest, 7)
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    page = guest.wait_change("wander-home", before, WANDER_AREA, timeout=30)
     for name, url in [("wander-http", "http://example.com/"), ("wander-https", "https://example.com/")]:
-        start = len(guest.serial_log)
-        guest.key("tab")
-        guest.ps2(url + "\n")
-        try:
-            guest.wait_for(b"SLC DESKTOP wander ", start, timeout=120)
-            time.sleep(0.3)
-            text = ANSI.sub(b"", guest.serial_log[start:]).decode("ascii", "replace")
-            line = next(l for l in text.splitlines() if "SLC DESKTOP wander " in l)
-            print(f"live {name}: {line.split('SLC DESKTOP wander ', 1)[1]}", flush=True)
-        except RuntimeError as error:
-            print(f"live {name}: no result ({error})", flush=True)
-        guest.screen(name)
+        # `l` puts the caret in the address bar, which still holds the last
+        # address: erase it, then type the new one.
+        guest.key("l")
+        for _ in range(24):
+            guest.key("backspace")
+        guest.ps2(url)
+        time.sleep(0.5)
+        typed = guest.screen(name + "-typed")
+        assert crop(typed, WANDER_AREA) != crop(page, WANDER_AREA), f"typing {url} did not change Wander's window"
+        guest.key("ret")
+        # Wander redraws only when the fetch returns, with "Loaded" or
+        # "Fetch failed" in its status line.
+        page = guest.wait_change(name, typed, WANDER_AREA, timeout=120)
+        failed = count(page, ERROR_INK, WANDER_AREA)
+        print(f"live {name}: {'fetch failed' if failed else 'loaded'} ({failed} error-coloured pixels)", flush=True)
     start = len(guest.serial_log)
     guest.key("alt-f4")
-    guest.wait_for(b"SLC DESKTOP close browser", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    guest.wait_change("wander-closed", page, WANDER_AREA)
 
 
 def doom(guest):
-    """Open DOOM from the launcher, start E1M1, walk, show the automap."""
-    start = len(guest.serial_log)
-    guest.key("ctrl-esc")
-    guest.wait_for(b"SLC DESKTOP menu open", start)
-    for _ in range(6):
-        guest.key("down")
-    start = len(guest.serial_log)
-    guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open doom", start)
-    time.sleep(0.5)
+    """Open DOOM from the launcher, start E1M1, walk, show the automap.
+
+    /bin/doom is a ring-3 program: the desktop reports its window as
+    `program` and it writes nothing to COM1, so each step is checked by its
+    window changing."""
+    before = guest.screen("doom-before")
+    start = launch(guest, 6)
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    # The window says it is loading the WAD, then shows the title; the WAD
+    # is 28 MB, so allow the load some time before looking.
+    guest.wait_change("doom-loading", before, DOOM_AREA, timeout=30)
+    time.sleep(5.0)
     title = guest.screen("doom-title")
-    if b"SYLLASLOPOS: doom ready" in guest.serial_log:
-        start = len(guest.serial_log)
-        guest.key("ret")
-        guest.wait_for(b"SLC DESKTOP doom E1M1", start, timeout=30)
-        time.sleep(1.5)
-        level = guest.screen("doom-e1m1")
-        assert level != title, "starting E1M1 did not change the picture"
-        guest.key("up", delay=0.3, hold=700)
-        guest.key("left", delay=0.3, hold=300)
-        walked = guest.screen("doom-walk")
-        assert walked != level, "walking did not change the view"
-        guest.key("tab", delay=0.5)
-        guest.screen("doom-automap")
-        guest.key("tab", delay=0.2)
-    else:
-        print("note: no WAD in the image; checked DOOM's explanation only")
+    assert not count(title, ERROR_INK, DOOM_AREA), "DOOM shows an error instead of its title (see doom-title.ppm)"
+    guest.key("ret")
+    try:
+        level = guest.wait_change("doom-e1m1", title, DOOM_AREA, timeout=30)
+    except RuntimeError as error:
+        raise AssertionError("starting E1M1 did not change the picture") from error
+    for _ in range(4):
+        guest.key("w", delay=0.2)
+    guest.key("a", delay=0.3)
+    walked = guest.screen("doom-walk")
+    assert crop(walked, DOOM_AREA) != crop(level, DOOM_AREA), "walking did not change the view"
+    guest.key("tab", delay=0.5)
+    automap = guest.screen("doom-automap")
+    assert crop(automap, DOOM_AREA) != crop(walked, DOOM_AREA), "the automap did not change the view"
+    guest.key("tab", delay=0.2)
+    last = guest.grab("doom-last")
     start = len(guest.serial_log)
     guest.key("alt-f4")
-    guest.wait_for(b"SLC DESKTOP close doom", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    guest.wait_change("doom-closed", last, DOOM_AREA)
 
 
 # Serial lines each fatal fault must produce, in order.
@@ -510,6 +586,44 @@ FAULTS = {
     "stack": [b"CPU EXCEPTION #DF double fault (vector 8)", b"kernel stack guard (stack overflow)"],
 }
 CRASH_BACKDROP = bytes((38, 12, 16))
+
+
+# What /bin/bench prints (user/bin/bench.rs), and the colour of its frame.
+BENCH_LINES = (
+    rb"getpid \d+ cycles/call, seek \d+ cycles/call",
+    rb"bench time: 1000 calls, \d+ cycles, \d+ cycles/call, \d+ ms",
+    rb"bench frame: (\d+) rows of (\d+) px, \d+ cycles, \d+ cycles/row, \d+ ms",
+)
+BENCH_INK = bytes((0x33, 0x66, 0x99))
+
+
+def bench(guest, resolution):
+    """Print what system calls cost from ring 3: 1,000 TIME calls and one
+    frame sent a row at a time with FB_BLIT. /bin/bench writes its figures
+    in the first Terminal, which COM1 mirrors. The frame draws over the
+    desktop, so this is a boot of its own."""
+    width, height = (int(n) for n in resolution.split("x")[:2])
+    guest.wait_for(b"SLC DESKTOP READY " + resolution.encode() + b" pointer ps2", 0, timeout=90)
+    start = len(guest.serial_log)
+    guest.serial(b"/bin/bench frame\r")
+    guest.wait_for(b"bench frame: ", start, timeout=120)
+    guest.wait_for(b"\r\n", guest.serial_log.index(b"bench frame: ", start))
+    text = ANSI.sub(b"", guest.serial_log[start:])
+    figures = [re.search(rb"^" + line + rb"\r$", text, re.M) for line in BENCH_LINES]
+    assert all(figures), f"bench printed {text!r}"
+    assert (int(figures[2][1]), int(figures[2][2])) == (height, width), figures[2][0]
+    for line in figures:
+        print("BENCH: " + line[0].decode().strip(), flush=True)
+    # The frame reached the display: the desktop repaints only what changes
+    # (at most the Terminal, as the figures arrive), so the rest keeps it.
+    pixels = guest.grab("bench-frame").split(b"\n", 3)[3]
+    covered = sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] == BENCH_INK) * 3 / len(pixels)
+    assert covered > 0.25, f"the frame covers {covered:.3%} of the display"
+    # The system is still there after 768 unowned writes to the display.
+    start = len(guest.serial_log)
+    guest.serial(b"echo after bench\r")
+    guest.wait_for(b"\r\nafter bench\r\n", start)
+    assert guest.process.poll() is None, "QEMU exited during the benchmark"
 
 
 def fault(guest, kind, resolution):
@@ -541,6 +655,7 @@ def main():
     parser.add_argument("--resolution")
     parser.add_argument("--fault", choices=sorted(FAULTS))
     parser.add_argument("--desktop", action="store_true", help="drive the windowed desktop")
+    parser.add_argument("--bench", action="store_true", help="print system call timings from /bin/bench on the desktop image")
     parser.add_argument("--disk", type=Path, help="FAT32 data disk (with /bin), attached read-only to the image")
     parser.add_argument("--qemu", nargs=argparse.REMAINDER, required=True)
     options = parser.parse_args()
@@ -561,10 +676,14 @@ def main():
     guest = Guest(command, folder)
     try:
         guest.connect()
-        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0, timeout=90 if options.desktop else TIMEOUT)
+        guest.wait_for(b"SYLLASLOPOS: x86_64 kernel entry ok", 0, timeout=90 if options.desktop or options.bench else TIMEOUT)
         if options.fault:
             fault(guest, options.fault, options.resolution)
             print(f"PASS: fault {options.fault} reported" + (f" on VGA {options.resolution}" if options.resolution else " on COM1"))
+        elif options.bench:
+            resolution = options.resolution or "1024x768x32"
+            bench(guest, resolution)
+            print(f"PASS: system call timings at {resolution}")
         elif options.desktop:
             resolution = options.resolution or "1024x768x32"
             desktop(guest, resolution)

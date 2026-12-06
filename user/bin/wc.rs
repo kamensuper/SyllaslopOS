@@ -2,9 +2,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn main(_: syl::Args) -> i32 {
     let (mut lines, mut words, mut bytes) = (0u64, 0u64, 0u64);

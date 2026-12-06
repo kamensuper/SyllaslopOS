@@ -10,9 +10,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 #[path = "../../kernel/codec/inflate.rs"]
 #[allow(dead_code)]
 mod inflate;
@@ -257,11 +258,9 @@ impl Lister {
 
     /// List `dir`; false (and the old listing kept) if it is no folder.
     fn enter(&mut self, dir: &[u8]) -> bool {
-        let mut z = [0u8; 257];
         let n = dir.len().min(255);
-        z[..n].copy_from_slice(&dir[..n]);
         let mut text = [0u8; 2048];
-        let got = syl::syscall(1008, z.as_ptr() as u64, text.as_mut_ptr() as u64, text.len() as u64);
+        let got = syl::readdir(&dir[..n], &mut text);
         if got < 0 {
             return false;
         }
@@ -728,9 +727,7 @@ fn main(args: syl::Args) -> i32 {
                 app.pan = (0, 0);
             }
             Some(2) if app.picture.is_some() => {
-                let mut z = [0u8; 257];
-                z[..app.path_len].copy_from_slice(&app.path[..app.path_len]);
-                app.message = if syl::syscall(1009, z.as_ptr() as u64, 0, 0) == 0 { "set as wallpaper" } else { "the wallpaper could not be set" };
+                app.message = if syl::wallpaper(&app.path[..app.path_len]) == 0 { "set as wallpaper" } else { "the wallpaper could not be set" };
             }
             Some(3) => {
                 if app.listing {

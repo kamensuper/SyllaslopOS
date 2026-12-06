@@ -5,9 +5,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn sum(n: u32) -> f64 {
     let mut total = 0.0f64;

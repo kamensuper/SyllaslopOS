@@ -239,10 +239,11 @@ for `x86_64-unknown-none` (soft-float) and never touches these registers,
 so nothing else has to save them.
 
 Programs are built for `x86_64-unknown-linux-gnu`, `no_std`, so the
-precompiled `core` uses SSE as well; `syl.rs` supplies memcpy, memmove,
-memset, memcmp and bcmp (string instructions) and a dummy
-rust_eh_personality, and the toolchain's rust-lld links them with
-`user/link.ld`. `/bin/fpu [N]` sums 1/(i*i + k) twice and checks the runs
+precompiled `core` uses SSE as well; `syl.rs` is compiled once as
+`libsyl.rlib` and supplies memcpy, memmove, memset, memcmp and bcmp
+(string instructions) and a dummy rust_eh_personality, and the
+toolchain's rust-lld links each program against it with `user/link.ld`.
+A program names its entry with `syl::entry!(main)`. `/bin/fpu [N]` sums 1/(i*i + k) twice and checks the runs
 agree bit for bit: three copies at once give the same values as the host
 on 1 and 2 CPUs.
 

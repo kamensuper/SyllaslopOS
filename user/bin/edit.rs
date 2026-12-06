@@ -8,9 +8,10 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
 #[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 const W: u32 = 640;
 const H: u32 = 480;
@@ -66,11 +67,9 @@ impl Panel {
     }
 
     fn enter(&mut self, dir: &[u8]) -> bool {
-        let mut z = [0u8; 257];
         let n = dir.len().min(255);
-        z[..n].copy_from_slice(&dir[..n]);
         let mut raw = [0u8; 2048];
-        let got = syl::syscall(1008, z.as_ptr() as u64, raw.as_mut_ptr() as u64, raw.len() as u64);
+        let got = syl::readdir(&dir[..n], &mut raw);
         if got < 0 {
             return false;
         }
@@ -428,7 +427,7 @@ impl Ed {
             3 | 24 => {
                 let (start, end) = (self.line_start(self.cursor), self.line_end(self.cursor));
                 let end = if end < self.len { end + 1 } else { end };
-                syl::syscall(1011, self.text[start..].as_ptr() as u64, (end - start).min(CLIP) as u64, 0);
+                syl::clip_set(&self.text[start..start + (end - start).min(CLIP)]);
                 if k == 24 {
                     for _ in start..end {
                         self.delete(start);
@@ -438,7 +437,7 @@ impl Ed {
             }
             22 => {
                 let mut clip = [0u8; CLIP];
-                let n = syl::syscall(1010, clip.as_mut_ptr() as u64, CLIP as u64, 0).clamp(0, CLIP as i64) as usize;
+                let n = syl::clip_get(&mut clip).clamp(0, CLIP as i64) as usize;
                 for &b in &clip[..n] {
                     match b {
                         b'\n' => self.insert(b"\n"),

@@ -2,9 +2,9 @@
 #![no_std]
 #![no_main]
 
-#[path = "../syl.rs"]
-#[macro_use]
-mod syl;
+extern crate syl;
+
+syl::entry!(main);
 
 fn main(args: syl::Args) -> i32 {
     for (i, a) in args.iter().skip(1).enumerate() {
