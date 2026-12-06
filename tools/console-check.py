@@ -133,24 +133,27 @@ class Guest:
         publish(name, data)
         return data
 
-    def wait_change(self, name, previous, timeout=TIMEOUT, interval=0.5):
-        """Poll the scanout until it differs from `previous` and has stopped
-        changing, then keep it as `name`. Ring-3 programs print nothing on
-        COM1, so the picture is the only sign of what they did."""
+    def wait_change(self, name, previous, area, timeout=TIMEOUT, interval=0.5):
+        """Poll the scanout until `area` of it differs from the same area of
+        `previous` and has stopped changing, then keep it as `name`. Ring-3
+        programs print nothing on COM1, so their window is the only sign of
+        what they did; the rest of the screen is left out because the Dock
+        clock changes on its own."""
         deadline = time.monotonic() + timeout
+        before = crop(previous, area)
         while True:
             data = self.grab(name)
-            if data != previous:
+            if crop(data, area) != before:
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"waiting for the screen to change for {name!r}: timed out after {timeout} s")
+                raise RuntimeError(f"waiting for the window to change for {name!r}: timed out after {timeout} s")
             time.sleep(interval)
         # A dump can land in the middle of a redraw: take the first picture
         # that two dumps in a row agree on, or the last one if it never rests.
         for _ in range(6):
             time.sleep(interval)
             again = self.grab(name)
-            if again == data:
+            if crop(again, area) == crop(data, area):
                 break
             data = again
         publish(name, data)
@@ -465,9 +468,18 @@ def programs(guest):
     run(b"echo after sh", b"\r\nafter sh\r\n")
 
 
-def count(ppm, colour):
-    """How many pixels of the screenshot are exactly `colour`."""
-    pixels = ppm.split(b"\n", 3)[3]
+def crop(ppm, area):
+    """The pixels of the screenshot inside `area`, an (x, y, width, height)
+    rectangle."""
+    _, size, _, pixels = ppm.split(b"\n", 3)
+    width = int(size.split()[0])
+    x, y, w, h = area
+    return b"".join(pixels[(row * width + x) * 3:(row * width + x + w) * 3] for row in range(y, y + h))
+
+
+def count(ppm, colour, area):
+    """How many pixels inside `area` of the screenshot are exactly `colour`."""
+    pixels = crop(ppm, area)
     return sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] == colour)
 
 
@@ -484,23 +496,29 @@ def launch(guest, downs):
     return start
 
 
-# Wander draws a failed load's status line in this colour (ERR in
-# user/bin/wander.rs).
-WANDER_ERROR = bytes((0xfd, 0xa4, 0xaf))
+# Where the two windows' contents are at 1024x768 at this point of the
+# walk, measured on the screenshots of CI runs 47700145499 and 47700148574:
+# DOOM is 640 x 400 and Wander 760 x 520 (W and H in user/bin/doom.rs and
+# user/bin/wander.rs). The pointer rests inside both and is not moved.
+DOOM_AREA = (276, 296, 640, 400)
+WANDER_AREA = (216, 236, 760, 520)
+# Both programs draw their error text in this colour (0xfda4af: ERR in
+# user/bin/wander.rs, the "No WAD found" line in user/bin/doom.rs).
+ERROR_INK = bytes((0xfd, 0xa4, 0xaf))
 
 
 def wander(guest):
     """Open Wander from the launcher and load real pages over QEMU's user
-    network. The live fetches depend on the runner's internet, so their
-    results are printed, not asserted.
+    network. Whether a live fetch succeeds depends on the runner's internet,
+    so that is printed, not asserted; that it ends, either way, is asserted.
 
     /bin/wander is a ring-3 program: the desktop reports its window as
-    `program` and it writes nothing to COM1, so each step is checked by the
-    picture changing."""
+    `program` and it writes nothing to COM1, so each step is checked by its
+    window changing."""
     before = guest.screen("wander-before")
     start = launch(guest, 7)
     guest.wait_for(b"SLC DESKTOP open program", start)
-    home = guest.wait_change("wander-home", before, timeout=30)
+    page = guest.wait_change("wander-home", before, WANDER_AREA, timeout=30)
     for name, url in [("wander-http", "http://example.com/"), ("wander-https", "https://example.com/")]:
         # `l` puts the caret in the address bar, which still holds the last
         # address: erase it, then type the new one.
@@ -509,63 +527,54 @@ def wander(guest):
             guest.key("backspace")
         guest.ps2(url)
         time.sleep(0.5)
-        typed = guest.grab(name + "-typed")
-        print(f"probe {name}: typing changed the picture: {typed != home}", flush=True)
+        typed = guest.screen(name + "-typed")
+        assert crop(typed, WANDER_AREA) != crop(page, WANDER_AREA), f"typing {url} did not change Wander's window"
         guest.key("ret")
-        try:
-            page = guest.wait_change(name, typed, timeout=120)
-            failed = count(page, WANDER_ERROR)
-            print(f"live {name}: {'fetch failed' if failed else 'loaded'} ({failed} error-coloured pixels)", flush=True)
-        except RuntimeError as error:
-            print(f"live {name}: no result ({error})", flush=True)
-            page = guest.screen(name)
-        home = page
+        # Wander redraws only when the fetch returns, with "Loaded" or
+        # "Fetch failed" in its status line.
+        page = guest.wait_change(name, typed, WANDER_AREA, timeout=120)
+        failed = count(page, ERROR_INK, WANDER_AREA)
+        print(f"live {name}: {'fetch failed' if failed else 'loaded'} ({failed} error-coloured pixels)", flush=True)
     start = len(guest.serial_log)
     guest.key("alt-f4")
     guest.wait_for(b"SLC DESKTOP close program", start)
-    closed = guest.wait_change("wander-closed", home)
-    print(f"probe wander: closed picture equals the one before launch: {closed == before}", flush=True)
+    guest.wait_change("wander-closed", page, WANDER_AREA)
 
 
 def doom(guest):
     """Open DOOM from the launcher, start E1M1, walk, show the automap.
 
     /bin/doom is a ring-3 program: the desktop reports its window as
-    `program` and it writes nothing to COM1, so each step is checked by the
-    picture changing."""
+    `program` and it writes nothing to COM1, so each step is checked by its
+    window changing."""
     before = guest.screen("doom-before")
     start = launch(guest, 6)
     guest.wait_for(b"SLC DESKTOP open program", start)
-    # The window first says it is loading the WAD (28 MB, copied out of the
-    # boot module), then shows the title or why there is no game.
-    loading = guest.wait_change("doom-loading", before, timeout=30)
-    try:
-        title = guest.wait_change("doom-title", loading, timeout=90)
-        print("probe doom: the picture changed after the loading screen", flush=True)
-    except RuntimeError as error:
-        print(f"probe doom: {error}", flush=True)
-        title = guest.screen("doom-title")
+    # The window says it is loading the WAD, then shows the title; the WAD
+    # is 28 MB, so allow the load some time before looking.
+    guest.wait_change("doom-loading", before, DOOM_AREA, timeout=30)
+    time.sleep(5.0)
+    title = guest.screen("doom-title")
+    assert not count(title, ERROR_INK, DOOM_AREA), "DOOM shows an error instead of its title (see doom-title.ppm)"
     guest.key("ret")
     try:
-        level = guest.wait_change("doom-e1m1", title, timeout=30)
-        print("probe doom: Enter changed the picture", flush=True)
+        level = guest.wait_change("doom-e1m1", title, DOOM_AREA, timeout=30)
     except RuntimeError as error:
-        print(f"probe doom: {error}", flush=True)
-        level = guest.screen("doom-e1m1")
+        raise AssertionError("starting E1M1 did not change the picture") from error
     for _ in range(4):
         guest.key("w", delay=0.2)
     guest.key("a", delay=0.3)
     walked = guest.screen("doom-walk")
-    print(f"probe doom: walking changed the view: {walked != level}", flush=True)
+    assert crop(walked, DOOM_AREA) != crop(level, DOOM_AREA), "walking did not change the view"
     guest.key("tab", delay=0.5)
     automap = guest.screen("doom-automap")
-    print(f"probe doom: Tab changed the view: {automap != walked}", flush=True)
+    assert crop(automap, DOOM_AREA) != crop(walked, DOOM_AREA), "the automap did not change the view"
     guest.key("tab", delay=0.2)
+    last = guest.grab("doom-last")
     start = len(guest.serial_log)
     guest.key("alt-f4")
     guest.wait_for(b"SLC DESKTOP close program", start)
-    closed = guest.wait_change("doom-closed", guest.grab("doom-last"))
-    print(f"probe doom: closed picture equals the one before launch: {closed == before}", flush=True)
+    guest.wait_change("doom-closed", last, DOOM_AREA)
 
 
 # Serial lines each fatal fault must produce, in order.
