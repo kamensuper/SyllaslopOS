@@ -13,6 +13,7 @@ mod input;
 mod io;
 mod net;
 mod paging;
+mod path;
 mod rtc;
 mod time;
 mod user;

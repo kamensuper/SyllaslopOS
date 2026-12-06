@@ -29,7 +29,7 @@ pub enum Event<'a> {
     Ended { owner: u8, pid: u32, name: &'a [u8], outcome: Outcome, message: &'a [u8], background: bool },
 }
 
-use crate::console::unix::Path;
+use crate::path::Path;
 
 /// How a program ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

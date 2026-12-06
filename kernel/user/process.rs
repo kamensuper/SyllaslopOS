@@ -20,7 +20,7 @@ use super::memory::{bytes, Frames, Page, Space, NO_EXEC, PAGE, USER, WRITABLE};
 use super::nr;
 use super::slots::{self, BSP_OWNER, FREE_OWNER};
 use super::{Outcome, Ran};
-use crate::console::unix::{self, Path};
+use crate::path::{self, Path};
 use crate::interrupts::{self, Frame, USER_CODE, USER_DATA};
 use crate::storage::{self, Entry, Error};
 
@@ -1062,7 +1062,7 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 Ok(path) => path,
                 Err(e) => return e,
             };
-            match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+            match storage::with_fs(|fs| path::canonical(fs, &path)) {
                 None => -EIO,
                 Some(Err(e)) => errno_of(e),
                 Some(Ok((_, e))) if !e.dir => -ENOTDIR,
@@ -1505,7 +1505,7 @@ fn user_path(p: &Process, va: u64) -> Result<Path, i64> {
     let Some(text) = p.space.read_c_string(va, &mut buf) else {
         return Err(-EFAULT);
     };
-    unix::resolve(&p.cwd, text).ok_or(-ENAMETOOLONG)
+    path::resolve(&p.cwd, text).ok_or(-ENAMETOOLONG)
 }
 
 fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
@@ -1520,7 +1520,7 @@ fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
         if flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
             return -EINVAL;
         }
-        let entry = match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+        let entry = match storage::with_fs(|fs| path::canonical(fs, &path)) {
             None => return -EIO,
             Some(Err(e)) => return errno_of(e),
             Some(Ok((_, e))) if e.dir => return -EISDIR,
@@ -1534,7 +1534,7 @@ fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
         return -ENAMETOOLONG;
     }
     let found = storage::with_fs(|fs| -> Result<(Entry, Option<Entry>), Error> {
-        let (_, dir) = unix::canonical(fs, &path.parent())?;
+        let (_, dir) = path::canonical(fs, &path.parent())?;
         if !dir.dir {
             return Err(Error::NotADirectory);
         }
@@ -1714,7 +1714,7 @@ fn load(p: &mut Process, f: &mut Frames, program: &Path, args: &[&[u8]]) -> Resu
     let nx = no_exec();
     let stack_bottom = STACK_TOP - STACK_PAGES * PAGE;
     let image = storage::with_fs(|fs| -> Result<elf::Image, &'static str> {
-        let (_, e) = unix::canonical(fs, program).map_err(|e| e.message())?;
+        let (_, e) = path::canonical(fs, program).map_err(|e| e.message())?;
         if e.dir {
             return Err("is a folder");
         }

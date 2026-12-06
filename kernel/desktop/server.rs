@@ -693,7 +693,7 @@ impl Server {
             _ => None,
         };
         if let Some((file, name)) = program_file {
-            use crate::console::unix::{resolve, Path};
+            use crate::path::{resolve, Path};
             if let Some(path) = resolve(&Path::ROOT, file) {
                 let _ = crate::user::launch(&path, &[name]);
             }
