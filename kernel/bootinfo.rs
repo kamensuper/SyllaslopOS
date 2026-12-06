@@ -144,6 +144,29 @@ impl<'a> BootInfo<'a> {
         best
     }
 
+    /// Where the last boot module that reaches into the mapped window
+    /// ends, whatever its name (0 without one). A module wholly above the
+    /// window cannot overlap anything the kernel maps.
+    pub fn modules_end(&self) -> u64 {
+        self.tags()
+            .filter(|&(kind, _)| kind == 3)
+            .filter_map(|(_, raw)| Some((u64::from(word(raw, 0)?), u64::from(word(raw, 4)?))))
+            .filter(|&(start, end)| start < end && start < MAPPED_RAM)
+            .map(|(_, end)| end)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The RAM the kernel's arena may own: the largest usable stretch of
+    /// the identity map above the kernel image (which ends at physical
+    /// `kernel_end`), every boot module and this boot information,
+    /// starting on a 2 MiB boundary.
+    pub fn arena_span(&self, kernel_end: u64) -> Option<(u64, u64)> {
+        const ALIGN: u64 = 2 << 20;
+        let floor = kernel_end.max(self.modules_end()).max(self.end()).max(ALIGN);
+        self.free_span(floor.div_ceil(ALIGN) * ALIGN, MAPPED_RAM)
+    }
+
     fn tag(&self, kind: u32) -> Option<&'a [u8]> {
         let mut remaining = &self.data[8..];
         while !remaining.is_empty() {
@@ -375,5 +398,38 @@ mod tests {
         assert_eq!((module.start, module.end, module.name), (0x300000, 0x400000, "doom"));
         assert_eq!(boot.module("other"), None);
         assert_eq!(boot.end(), 0x1000 + 40);
+    }
+
+    #[test]
+    fn the_arena_starts_above_the_kernel_and_any_module() {
+        // One usable region, 1 MiB to 256 MiB, and a module not named doom.
+        let mut bytes = [0u8; 80];
+        for (offset, value) in [(0, 80u32), (8, 6), (12, 40), (16, 24), (40, 1), (48, 3), (52, 20), (76, 8)] {
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        bytes[32..40].copy_from_slice(&0x0ff0_0000u64.to_le_bytes());
+        bytes[56..60].copy_from_slice(&0x0080_0000u32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&0x00a0_0001u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"wad\0");
+        let boot = BootInfo::parse(0x1000, &bytes).unwrap();
+        assert_eq!(boot.modules_end(), 0x00a0_0001);
+        // The module ends above the kernel: round its end up to 2 MiB.
+        assert_eq!(boot.arena_span(0x0040_0000), Some((0x00c0_0000, MAPPED_RAM)));
+        // The kernel ends above the module.
+        assert_eq!(boot.arena_span(0x00e0_0000), Some((0x00e0_0000, MAPPED_RAM)));
+
+        // No module at all: the kernel image and the 2 MiB floor decide.
+        let mut bare = [0u8; 56];
+        for (offset, value) in [(0, 56u32), (8, 6), (12, 40), (16, 24), (40, 1), (52, 8)] {
+            bare[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bare[24..32].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        bare[32..40].copy_from_slice(&0x0ff0_0000u64.to_le_bytes());
+        let boot = BootInfo::parse(0x1000, &bare).unwrap();
+        assert_eq!(boot.modules_end(), 0);
+        assert_eq!(boot.arena_span(0x0030_0001), Some((0x0040_0000, MAPPED_RAM)));
+        assert_eq!(boot.arena_span(0), Some((0x0020_0000, MAPPED_RAM)));
+        assert_eq!(boot.arena_span(MAPPED_RAM), None);
     }
 }

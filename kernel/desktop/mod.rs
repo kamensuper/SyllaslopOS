@@ -28,8 +28,7 @@ use apps::Program;
 use server::{Effects, Server};
 
 use crate::arena::Arena;
-use crate::bootinfo::{BootInfo, MAPPED_RAM};
-use crate::timer::Clock;
+use crate::bootinfo::BootInfo;
 use crate::console::{self, Change, Services, Tone, View};
 use crate::graphics::Framebuffer;
 use crate::input::{Event, Keyboard, SerialKeys};
@@ -51,13 +50,7 @@ pub fn run(
     let video = frame.video();
     let mut services = Services::collect(boot, Some(video), true);
     let mut desk = Server::new(frame.bounds(), pointer);
-    // SAFETY: CPL0, interrupts masked; nothing else uses the PIT or port 0x61.
-    let clock = unsafe { Clock::calibrate() };
-    if let Some(b) = boot {
-        crate::bootinfo::register(*b);
-    }
-    init_ram(boot);
-    let _ = write!(serial, "SYLLASLOPOS: ram arena {} KiB free\r\n", crate::arena::ram().remaining() / 1024);
+    // `kernel_main` calibrated the clock and set up the RAM arena.
     // Draw each update off screen and copy only finished areas to the
     // display, so a dragged window never shows the wallpaper under it.
     let mut back = crate::arena::ram()
@@ -170,7 +163,7 @@ pub fn run(
             }
             None => {}
         }
-        desk.blink(clock.now_ms());
+        desk.blink(crate::timer::now_ms().unwrap_or(0));
         ticks = ticks.wrapping_add(1);
         if ticks % CLOCK_PERIOD == 0 {
             desk.tick(crate::time::now());
@@ -202,26 +195,6 @@ fn draw(desk: &mut Server, frame: &mut Framebuffer, back: Option<&mut Framebuffe
         }
     }
     frame.flush();
-}
-
-/// Give the kernel's arena the largest stretch of free RAM above the
-/// kernel image, the WAD module and the boot information.
-fn init_ram(boot: Option<&BootInfo<'static>>) {
-    const ALIGN: u64 = 2 << 20;
-    extern "C" {
-        static __kernel_end: u8;
-    }
-    let Some(boot) = boot else { return };
-    // SAFETY: only the symbol's address is taken; the linker defines it.
-    let kernel_end = unsafe { core::ptr::addr_of!(__kernel_end) as u64 } - crate::paging::KERNEL_BASE;
-    let module_end = boot.module("doom").map_or(0, |m| m.end);
-    let floor = kernel_end.max(module_end).max(boot.end()).max(ALIGN).div_ceil(ALIGN) * ALIGN;
-    if let Some((start, end)) = boot.free_span(floor, MAPPED_RAM) {
-        // SAFETY: the span is usable RAM inside the identity map, above the
-        // kernel image, the module and the boot information; nothing else
-        // in the kernel allocates physical memory, and this runs once.
-        unsafe { crate::arena::init_ram(start as usize, end as usize) };
-    }
 }
 
 /// Find the WAD GRUB loaded as the `doom` module and build the game's

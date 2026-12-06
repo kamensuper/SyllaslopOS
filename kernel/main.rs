@@ -97,6 +97,18 @@ pub extern "C" fn kernel_main(magic: u32, info_phys: u64) -> ! {
     }
     // SAFETY: the legacy PC i8042 ports are unclaimed and IRQs are masked.
     let keyboard = unsafe { input::Keyboard::init() };
+    // The millisecond clock and the RAM arena belong to the kernel, not to
+    // the desktop: programs need both whichever front end starts. This
+    // stays after `smp::start`, whose bring-up delays ran uncalibrated
+    // before too.
+    // SAFETY: CPL0, interrupts masked, called once; nothing else uses PIT
+    // channel 2 or port 0x61.
+    unsafe { timer::Clock::calibrate() };
+    if let Some(info) = boot {
+        bootinfo::register(info);
+        init_ram(&info);
+    }
+    let _ = write!(serial, "SYLLASLOPOS: ram arena {} KiB free\r\n", arena::ram().remaining() / 1024);
     let wants_desktop = boot.as_ref().is_some_and(|info| info.desktop());
     match (wants_desktop, framebuffer, keyboard) {
         (true, Some(frame), Some(keys)) => desktop::run(serial, keys, frame, boot.as_ref()),
@@ -106,6 +118,23 @@ pub extern "C" fn kernel_main(magic: u32, info_phys: u64) -> ! {
             }
             console::run(serial, keyboard, framebuffer, boot.as_ref())
         }
+    }
+}
+
+/// Give the kernel's arena the largest stretch of free RAM above the
+/// kernel image, the boot modules and the boot information.
+fn init_ram(boot: &bootinfo::BootInfo<'static>) {
+    extern "C" {
+        static __kernel_end: u8;
+    }
+    // Only the symbol's address is taken; the linker defines it.
+    let kernel_end = addr_of!(__kernel_end) as u64 - paging::KERNEL_BASE;
+    if let Some((start, end)) = boot.arena_span(kernel_end) {
+        // SAFETY: the span is usable RAM inside the identity map, above the
+        // kernel image, the modules and the boot information; nothing else
+        // in the kernel allocates physical memory, and this runs once,
+        // before anything allocates.
+        unsafe { arena::init_ram(start as usize, end as usize) };
     }
 }
 
