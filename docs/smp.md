@@ -65,7 +65,8 @@ the Terminal's `cpu` shows the count. Checked in QEMU with -smp 1, 2, 4.
   `dispatch` behind an escape point (`syllaslop_call_escape`), so a call
   that parks or exits lands back in the pump, as it does on one CPU. The
   kernel's tables (files, pipes, windows, storage) are only ever touched
-  by the BSP. User memory is read and written by walking the process's
+  by the BSP: `dispatch` asserts it runs on CPU 0, and a failure is a
+  kernel panic. User memory is read and written by walking the process's
   page tables in software, so the BSP can serve any process.
 - Faults on an AP mark the slot Faulted; the BSP reports and frees it.
   `kill` of a slot an AP holds is deferred until it comes back.

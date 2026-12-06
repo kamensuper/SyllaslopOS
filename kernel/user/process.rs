@@ -927,7 +927,13 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
     }
 }
 
+/// Every system call but the few in `fast_call`. It runs on the boot CPU
+/// only: the tables it reaches (files, pipes, exits, windows, the frame
+/// pool, storage) have no lock, and that rule is all that serialises them.
+/// An AP forwards its calls here through `syllaslop_syscall` and `pump`.
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
+    // A failure is a kernel bug, so it goes to the crash screen.
+    assert!(crate::smp::cpu() == 0, "system call dispatched off the boot CPU");
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
     // fd 0 / fd 1 redirected to a file act as that file's descriptor.
     // fd 2 sent where fd 1 goes (2>&1) is fd 1 from here on.
