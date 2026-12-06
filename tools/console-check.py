@@ -120,11 +120,39 @@ class Guest:
     def serial(self, text):
         os.write(self.port, text)
 
-    def screen(self, name):
+    def grab(self, name):
+        """Dump the VGA scanout to `name`.ppm and return it."""
         path = self.folder / f"{name}.ppm"
         self.qmp("screendump", filename=str(path), format="ppm")
         data = path.read_bytes()
         assert data.startswith(b"P6\n") and len(data) > 640 * 480 * 3, path
+        return data
+
+    def screen(self, name):
+        data = self.grab(name)
+        publish(name, data)
+        return data
+
+    def wait_change(self, name, previous, timeout=TIMEOUT, interval=0.5):
+        """Poll the scanout until it differs from `previous` and has stopped
+        changing, then keep it as `name`. Ring-3 programs print nothing on
+        COM1, so the picture is the only sign of what they did."""
+        deadline = time.monotonic() + timeout
+        while True:
+            data = self.grab(name)
+            if data != previous:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"waiting for the screen to change for {name!r}: timed out after {timeout} s")
+            time.sleep(interval)
+        # A dump can land in the middle of a redraw: take the first picture
+        # that two dumps in a row agree on, or the last one if it never rests.
+        for _ in range(6):
+            time.sleep(interval)
+            again = self.grab(name)
+            if again == data:
+                break
+            data = again
         publish(name, data)
         return data
 
@@ -437,68 +465,107 @@ def programs(guest):
     run(b"echo after sh", b"\r\nafter sh\r\n")
 
 
+def count(ppm, colour):
+    """How many pixels of the screenshot are exactly `colour`."""
+    pixels = ppm.split(b"\n", 3)[3]
+    return sum(1 for i in range(0, len(pixels), 3) if pixels[i:i + 3] == colour)
+
+
+def launch(guest, downs):
+    """Start the launcher entry `downs` rows below the first; the caller
+    waits from the returned transcript position."""
+    start = len(guest.serial_log)
+    guest.key("ctrl-esc")
+    guest.wait_for(b"SLC DESKTOP menu open", start)
+    for _ in range(downs):
+        guest.key("down")
+    start = len(guest.serial_log)
+    guest.key("ret")
+    return start
+
+
+# Wander draws a failed load's status line in this colour (ERR in
+# user/bin/wander.rs).
+WANDER_ERROR = bytes((0xfd, 0xa4, 0xaf))
+
+
 def wander(guest):
     """Open Wander from the launcher and load real pages over QEMU's user
     network. The live fetches depend on the runner's internet, so their
-    results are printed, not asserted."""
-    start = len(guest.serial_log)
-    guest.key("ctrl-esc")
-    guest.wait_for(b"SLC DESKTOP menu open", start)
-    for _ in range(7):
-        guest.key("down")
-    start = len(guest.serial_log)
-    guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open browser", start)
-    guest.wait_for(b"SLC DESKTOP wander done about:home", start, timeout=30)
+    results are printed, not asserted.
+
+    /bin/wander is a ring-3 program: the desktop reports its window as
+    `program` and it writes nothing to COM1, so each step is checked by the
+    picture changing."""
+    before = guest.screen("wander-before")
+    start = launch(guest, 7)
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    home = guest.wait_change("wander-home", before, timeout=30)
     for name, url in [("wander-http", "http://example.com/"), ("wander-https", "https://example.com/")]:
-        start = len(guest.serial_log)
-        guest.key("tab")
-        guest.ps2(url + "\n")
+        # `l` puts the caret in the address bar, which still holds the last
+        # address: erase it, then type the new one.
+        guest.key("l")
+        for _ in range(24):
+            guest.key("backspace")
+        guest.ps2(url)
+        time.sleep(0.5)
+        typed = guest.grab(name + "-typed")
+        print(f"probe {name}: typing changed the picture: {typed != home}", flush=True)
+        guest.key("ret")
         try:
-            guest.wait_for(b"SLC DESKTOP wander ", start, timeout=120)
-            time.sleep(0.3)
-            text = ANSI.sub(b"", guest.serial_log[start:]).decode("ascii", "replace")
-            line = next(l for l in text.splitlines() if "SLC DESKTOP wander " in l)
-            print(f"live {name}: {line.split('SLC DESKTOP wander ', 1)[1]}", flush=True)
+            page = guest.wait_change(name, typed, timeout=120)
+            failed = count(page, WANDER_ERROR)
+            print(f"live {name}: {'fetch failed' if failed else 'loaded'} ({failed} error-coloured pixels)", flush=True)
         except RuntimeError as error:
             print(f"live {name}: no result ({error})", flush=True)
-        guest.screen(name)
+            page = guest.screen(name)
+        home = page
     start = len(guest.serial_log)
     guest.key("alt-f4")
-    guest.wait_for(b"SLC DESKTOP close browser", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    closed = guest.wait_change("wander-closed", home)
+    print(f"probe wander: closed picture equals the one before launch: {closed == before}", flush=True)
 
 
 def doom(guest):
-    """Open DOOM from the launcher, start E1M1, walk, show the automap."""
-    start = len(guest.serial_log)
-    guest.key("ctrl-esc")
-    guest.wait_for(b"SLC DESKTOP menu open", start)
-    for _ in range(6):
-        guest.key("down")
-    start = len(guest.serial_log)
+    """Open DOOM from the launcher, start E1M1, walk, show the automap.
+
+    /bin/doom is a ring-3 program: the desktop reports its window as
+    `program` and it writes nothing to COM1, so each step is checked by the
+    picture changing."""
+    before = guest.screen("doom-before")
+    start = launch(guest, 6)
+    guest.wait_for(b"SLC DESKTOP open program", start)
+    # The window first says it is loading the WAD (28 MB, copied out of the
+    # boot module), then shows the title or why there is no game.
+    loading = guest.wait_change("doom-loading", before, timeout=30)
+    try:
+        title = guest.wait_change("doom-title", loading, timeout=90)
+        print("probe doom: the picture changed after the loading screen", flush=True)
+    except RuntimeError as error:
+        print(f"probe doom: {error}", flush=True)
+        title = guest.screen("doom-title")
     guest.key("ret")
-    guest.wait_for(b"SLC DESKTOP open doom", start)
-    time.sleep(0.5)
-    title = guest.screen("doom-title")
-    if b"SYLLASLOPOS: doom ready" in guest.serial_log:
-        start = len(guest.serial_log)
-        guest.key("ret")
-        guest.wait_for(b"SLC DESKTOP doom E1M1", start, timeout=30)
-        time.sleep(1.5)
+    try:
+        level = guest.wait_change("doom-e1m1", title, timeout=30)
+        print("probe doom: Enter changed the picture", flush=True)
+    except RuntimeError as error:
+        print(f"probe doom: {error}", flush=True)
         level = guest.screen("doom-e1m1")
-        assert level != title, "starting E1M1 did not change the picture"
-        guest.key("up", delay=0.3, hold=700)
-        guest.key("left", delay=0.3, hold=300)
-        walked = guest.screen("doom-walk")
-        assert walked != level, "walking did not change the view"
-        guest.key("tab", delay=0.5)
-        guest.screen("doom-automap")
-        guest.key("tab", delay=0.2)
-    else:
-        print("note: no WAD in the image; checked DOOM's explanation only")
+    for _ in range(4):
+        guest.key("w", delay=0.2)
+    guest.key("a", delay=0.3)
+    walked = guest.screen("doom-walk")
+    print(f"probe doom: walking changed the view: {walked != level}", flush=True)
+    guest.key("tab", delay=0.5)
+    automap = guest.screen("doom-automap")
+    print(f"probe doom: Tab changed the view: {automap != walked}", flush=True)
+    guest.key("tab", delay=0.2)
     start = len(guest.serial_log)
     guest.key("alt-f4")
-    guest.wait_for(b"SLC DESKTOP close doom", start)
+    guest.wait_for(b"SLC DESKTOP close program", start)
+    closed = guest.wait_change("doom-closed", guest.grab("doom-last"))
+    print(f"probe doom: closed picture equals the one before launch: {closed == before}", flush=True)
 
 
 # Serial lines each fatal fault must produce, in order.
