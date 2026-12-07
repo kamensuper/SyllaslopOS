@@ -4,7 +4,7 @@ mod outline;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub use framebuffer::{map_device, map_device_slot, sync_ap_pat, crash_screen, fb_blit_row, fb_info, Framebuffer};
+pub use framebuffer::{crash_screen, fb_blit_row, fb_info, Framebuffer};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {

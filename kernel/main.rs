@@ -14,6 +14,7 @@ mod graphics;
 mod input;
 mod interrupts;
 mod io;
+mod mmio;
 mod net;
 mod paging;
 mod path;
