@@ -1,41 +1,14 @@
-use core::arch::{asm, x86_64::__cpuid};
+use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::ptr::{addr_of_mut, write_volatile};
+use core::ptr::write_volatile;
 
 use crate::bootinfo::{BootInfo, Channel, Video};
+use crate::mmio::{self, Caching, HUGE_PAGE, MAX_MMIO, MIN_MMIO};
 
 use super::{mix, render, Atlas, Color, Font, Ink, Rect, BODY, MAX_GLYPH_BYTES, MAX_SCALE};
 
-const HUGE_PAGE: u64 = 2 * 1024 * 1024;
-const WINDOW: u64 = 0xffff_ff00_0000_0000;
+/// The largest framebuffer aperture `attach` will map.
 const MAX_MAPPING: u64 = 64 * 1024 * 1024;
-const MIN_MMIO: u64 = 0xc000_0000;
-const MAX_MMIO: u64 = 0x1_0000_0000;
-
-const PAT_MSR: u32 = 0x277;
-const PAT_WRITE_COMBINING: u64 = 0x01;
-/// PAT entry reprogrammed for write-combining. The boot tables select only
-/// entry 0 (PAT, PCD and PWT clear), so no live mapping uses entry 7.
-const WC_ENTRY: u64 = 7;
-
-extern "C" {
-    static mut mmio_page_directory: [u64; 512];
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Caching {
-    WriteCombining,
-    Uncached,
-}
-
-impl Caching {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WriteCombining => "write-combining",
-            Self::Uncached => "uncached",
-        }
-    }
-}
 
 pub struct Framebuffer {
     base: *mut u8,
@@ -54,68 +27,6 @@ unsafe impl Sync for CrashTarget {}
 
 static CRASH_TARGET: CrashTarget = CrashTarget(UnsafeCell::new(None));
 
-/// Device-window slots reserved for permanent MMIO mappings (framebuffer uses
-/// low slots from 0; slot 510 is LAPIC; slots 509 & 511 are ACPI/temp).
-const FIRST_DEVICE_SLOT: usize = 480;
-const DEVICE_SLOT_COUNT: usize = 29; // slots 480..509
-static mut DEVICE_PAGES: [u64; DEVICE_SLOT_COUNT] = [0; DEVICE_SLOT_COUNT];
-
-/// Map the 2 MiB page holding device registers at `phys` uncached (PCD|PWT,
-/// PAT entry 3) into a dedicated slot in the device window and return its
-/// virtual address. Reuses an existing slot if the same 2 MiB page is already
-/// mapped, so multiple MMIO devices coexist without clobbering each other.
-///
-/// # Safety
-/// `phys` must be a device's MMIO range below 4 GiB that is not RAM; call
-/// on the boot CPU.
-pub unsafe fn map_device(phys: u64) -> Option<*mut u8> {
-    if !(MIN_MMIO..MAX_MMIO).contains(&phys) {
-        return None;
-    }
-    let page = phys & !(HUGE_PAGE - 1);
-    let table = core::ptr::addr_of_mut!(DEVICE_PAGES);
-    for i in 0..DEVICE_SLOT_COUNT {
-        let cur = (*table)[i];
-        if cur == page {
-            let virtual_addr = WINDOW + (FIRST_DEVICE_SLOT + i) as u64 * HUGE_PAGE;
-            return Some((virtual_addr + (phys - page)) as *mut u8);
-        }
-        if cur == 0 {
-            let ptr = map_device_slot(phys, (FIRST_DEVICE_SLOT + i) as u64)?;
-            (*table)[i] = page;
-            return Some(ptr);
-        }
-    }
-    None
-}
-
-/// Program PAT entry 7 for write-combining on an application processor so its
-/// memory types match the boot CPU before it touches the framebuffer.
-///
-/// # Safety
-/// Call once per AP in CPL0 with interrupts masked.
-pub unsafe fn sync_ap_pat() {
-    let _ = write_combining_flags();
-}
-
-/// As `map_device`, into window slot `slot` (510 holds the local APIC for
-/// good).
-///
-/// # Safety
-/// As `map_device`; `slot` must not be one the framebuffer uses.
-pub unsafe fn map_device_slot(phys: u64, slot: u64) -> Option<*mut u8> {
-    if !(MIN_MMIO..MAX_MMIO).contains(&phys) || slot > 511 {
-        return None;
-    }
-    let page = phys & !(HUGE_PAGE - 1);
-    let nx = if __cpuid(0x8000_0001).edx & (1 << 20) != 0 { 1 << 63 } else { 0 };
-    let entries = addr_of_mut!(mmio_page_directory).cast::<u64>();
-    write_volatile(entries.add(slot as usize), page | nx | (1 << 4) | (1 << 3) | 0x83);
-    let virtual_addr = WINDOW + slot * HUGE_PAGE;
-    asm!("invlpg [{}]", in(reg) virtual_addr, options(nostack, preserves_flags));
-    Some((virtual_addr + (phys - page)) as *mut u8)
-}
-
 impl Framebuffer {
     /// Call once, on the boot CPU with interrupts masked and the entry
     /// stub's page tables active. The GRUB framebuffer must still be owned.
@@ -125,24 +36,11 @@ impl Framebuffer {
         if !boot.clear_of_ram(start, end) {
             return None;
         }
-        let nx = if __cpuid(0x8000_0001).edx & (1 << 20) != 0 {
-            1 << 63
-        } else {
-            0
-        };
-        let (cache, caching) = write_combining_flags();
-        let entries = addr_of_mut!(mmio_page_directory).cast::<u64>();
-        // Write exclusively to virgin entries. The framebuffer aperture does
-        // not alias the initial RAM mapping, so a write-combining leaf here
-        // cannot conflict with a cached alias of the same memory.
-        for slot in 0..((end - start) / HUGE_PAGE) {
-            let physical = start + slot * HUGE_PAGE;
-            write_volatile(entries.add(slot as usize), physical | nx | cache | 0x83);
-            let virtual_addr = WINDOW + slot * HUGE_PAGE;
-            asm!("invlpg [{}]", in(reg) virtual_addr, options(nostack, preserves_flags));
-        }
-
-        let base = (WINDOW + video.phys - start) as *mut u8;
+        let (cache, caching) = mmio::write_combining_flags();
+        // `aperture` and `clear_of_ram` establish what `map_aperture` needs:
+        // 2 MiB bounds inside the device range, no RAM, at most 32 leaves.
+        let window = mmio::map_aperture(start, end, cache);
+        let base = window.add((video.phys - start) as usize);
         *CRASH_TARGET.0.get() = Some((base as usize, video));
         Some(Self {
             base,
@@ -453,44 +351,6 @@ pub unsafe fn crash_screen<'a>(lines: impl Iterator<Item = &'a [u8]>) {
     frame.flush();
 }
 
-/// Select write-combining through PAT entry 7, or fall back to UC when the
-/// CPU has no PAT. Requires CPL0 on the boot CPU with interrupts masked.
-unsafe fn write_combining_flags() -> (u64, Caching) {
-    if __cpuid(1).edx & (1 << 16) == 0 {
-        return ((1 << 3) | (1 << 4), Caching::Uncached);
-    }
-    let low: u32;
-    let high: u32;
-    asm!("rdmsr", in("ecx") PAT_MSR, out("eax") low, out("edx") high, options(nomem, nostack));
-    let pat = u64::from(low) | (u64::from(high) << 32);
-    let shift = WC_ENTRY * 8;
-    let wanted = (pat & !(0xff << shift)) | (PAT_WRITE_COMBINING << shift);
-    if wanted != pat {
-        // No live translation selects this entry, so changing it cannot alter
-        // the type of mapped memory. Flush caches and TLBs around the update.
-        asm!("wbinvd", options(nostack, preserves_flags));
-        asm!(
-            "wrmsr",
-            in("ecx") PAT_MSR,
-            in("eax") wanted as u32,
-            in("edx") (wanted >> 32) as u32,
-            options(nostack, preserves_flags)
-        );
-        asm!(
-            "mov {tmp}, cr3",
-            "mov cr3, {tmp}",
-            tmp = out(reg) _,
-            options(nostack, preserves_flags)
-        );
-    }
-    (pat_flags(WC_ENTRY), Caching::WriteCombining)
-}
-
-/// PAT, PCD and PWT form the PAT index. For 2 MiB leaves PAT is bit 12.
-fn pat_flags(index: u64) -> u64 {
-    ((index & 3) << 3) | ((index & 4) << 10)
-}
-
 fn packed(color: Color, channels: [Channel; 3]) -> u32 {
     let [r, g, b] = channels;
     let sample =
@@ -601,12 +461,6 @@ mod tests {
         fb = video();
         fb.phys = 0xffff_fffc;
         assert!(aperture(fb).is_none());
-    }
-
-    #[test]
-    fn write_combining_selects_pat_entry_seven() {
-        assert_eq!(pat_flags(7), (1 << 3) | (1 << 4) | (1 << 12));
-        assert_eq!(pat_flags(0), 0);
     }
 
     #[test]

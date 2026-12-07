@@ -118,7 +118,7 @@ impl E1000 {
             if bar & 1 != 0 || (bar >> 1 & 3 == 2 && pci_read(0, dev, 0, 0x14) != 0) {
                 continue;
             }
-            let regs = crate::graphics::map_device(u64::from(bar & !0xf))?;
+            let regs = crate::mmio::map_device(u64::from(bar & !0xf))?;
             // Enable memory decoding and bus mastering.
             let command = pci_read(0, dev, 0, 0x04);
             pci_write(0, dev, 0, 0x04, (command & 0xffff) | 0x6);

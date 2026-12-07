@@ -12,9 +12,9 @@ use core::fmt::{self, Write as _};
 
 use super::commands::Services;
 use super::state::{Change, Console, Tone};
+pub use crate::path::{canonical, resolve, Path};
 use crate::storage::{self, Entry, Error, Volume};
 
-pub const PATH_MAX: usize = 160;
 const ARGS: usize = 12;
 /// Characters per console line.
 const WIDTH: usize = 96;
@@ -25,92 +25,6 @@ const LONG: usize = 1024;
 const COPY_MAX: usize = 4 << 20;
 #[cfg(not(target_os = "none"))]
 const COPY_MAX: usize = 1 << 20;
-
-/// An absolute, normalised path such as `/Music/song.wav`.
-#[derive(Clone, Copy)]
-pub struct Path {
-    buf: [u8; PATH_MAX],
-    len: usize,
-}
-
-impl Path {
-    pub const ROOT: Self = {
-        let mut buf = [0u8; PATH_MAX];
-        buf[0] = b'/';
-        Self { buf, len: 1 }
-    };
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    fn push(&mut self, part: &[u8]) -> bool {
-        let slash = usize::from(self.len > 1);
-        if self.len + slash + part.len() > PATH_MAX {
-            return false;
-        }
-        if slash == 1 {
-            self.buf[self.len] = b'/';
-            self.len += 1;
-        }
-        self.buf[self.len..self.len + part.len()].copy_from_slice(part);
-        self.len += part.len();
-        true
-    }
-
-    fn pop(&mut self) {
-        self.len = storage::parent(self.bytes()).len();
-    }
-
-    /// The last part (empty for the root).
-    pub fn name(&self) -> &[u8] {
-        let b = self.bytes();
-        match b.iter().rposition(|&c| c == b'/') {
-            Some(i) => &b[i + 1..],
-            None => b,
-        }
-    }
-
-    pub fn parent(&self) -> Self {
-        let mut p = *self;
-        p.pop();
-        p
-    }
-}
-
-/// `arg` taken relative to `cwd`, with `.` and `..` resolved.
-pub fn resolve(cwd: &Path, arg: &[u8]) -> Option<Path> {
-    let mut p = if arg.first() == Some(&b'/') { Path::ROOT } else { *cwd };
-    for part in arg.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-        match part {
-            b"." => {}
-            b".." => p.pop(),
-            _ => {
-                if !p.push(part) {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(p)
-}
-
-/// Follow `path` from the root, returning it with each name spelled as
-/// on disk (FAT names ignore case) and the entry it names.
-pub fn canonical(fs: &mut Volume, path: &Path) -> Result<(Path, Entry), Error> {
-    let mut out = Path::ROOT;
-    let mut entry = fs.root_entry();
-    for part in path.bytes().split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-        if !entry.dir {
-            return Err(Error::NotADirectory);
-        }
-        entry = fs.find(entry.cluster, part)?;
-        if !out.push(entry.name()) {
-            return Err(Error::BadName);
-        }
-    }
-    Ok((out, entry))
-}
 
 /// Bytes shown as console text: tabs become spaces, other control and
 /// non-ASCII bytes become `?`.
@@ -1072,7 +986,7 @@ fn each_entry(
         };
         let done = storage::with_fs(|fs| {
             let (path, e) = canonical(fs, &path)?;
-            if path.len == 1 {
+            if path.is_root() {
                 return Err(Error::BadName);
             }
             if e.dir != want_dir {
@@ -2843,13 +2757,7 @@ mod tests {
     }
 
     #[test]
-    fn paths_resolve_and_arguments_split() {
-        let cwd = resolve(&Path::ROOT, b"/Music/Loops").unwrap();
-        assert_eq!(resolve(&cwd, b"..").unwrap().bytes(), b"/Music");
-        assert_eq!(resolve(&cwd, b"../../..").unwrap().bytes(), b"/");
-        assert_eq!(resolve(&cwd, b"./a//b/").unwrap().bytes(), b"/Music/Loops/a/b");
-        assert_eq!(resolve(&cwd, b"/x/../y").unwrap().bytes(), b"/y");
-        assert_eq!(cwd.name(), b"Loops");
+    fn arguments_split_and_names_match_patterns() {
         let (w, n) = split(r#"cp "High Tatras.png" 'a b'  c"#).unwrap();
         assert_eq!(&w[..n], ["cp", "High Tatras.png", "a b", "c"]);
         assert!(split("cat \"open").is_err());

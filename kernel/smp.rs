@@ -199,7 +199,7 @@ mod kernel {
         unsafe {
             crate::interrupts::install_ap(i);
             own_tables(i);
-            crate::graphics::sync_ap_pat();
+            crate::mmio::sync_ap_pat();
         }
         let id = (unsafe { core::arch::x86_64::__cpuid(1) }.ebx >> 24) as u8;
         if let Some(slot) = IDS.get(index as usize) {
@@ -297,7 +297,7 @@ mod kernel {
         let (ptr, limit): (*const u8, u64) = if (0x10_0000..0x1000_0000).contains(&addr) {
             (addr as *const u8, 0x1000_0000 - addr)
         } else if (0x1000_0000..0x1_0000_0000).contains(&addr) {
-            let p = unsafe { crate::graphics::map_device_slot(addr, slot)? };
+            let p = unsafe { crate::mmio::map_device_slot(addr, slot)? };
             let off = addr & (HUGE - 1);
             (p as *const u8, HUGE - off)
         } else {
@@ -367,7 +367,7 @@ mod kernel {
         unsafe { LISTED = madt.count.max(1) };
         let base = if madt.lapic != 0 { u64::from(madt.lapic) } else { 0xfee0_0000 };
         // SAFETY: the LAPIC registers are MMIO below 4 GiB, not RAM.
-        let Some(regs) = (unsafe { crate::graphics::map_device_slot(base, 510) }) else {
+        let Some(regs) = (unsafe { crate::mmio::map_device_slot(base, 510) }) else {
             let _ = write!(serial, "SYLLASLOPOS: cpus 1 (local APIC at {base:#x} not mappable)\r\n");
             return;
         };

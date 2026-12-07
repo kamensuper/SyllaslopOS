@@ -935,7 +935,7 @@ pub enum Open {
 
 /// Start /bin/edit on `path` (a text file from Files).
 pub fn edit_file(path: &[u8]) {
-    use crate::console::unix::{resolve, Path};
+    use crate::path::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/edit") {
         let _ = crate::user::launch(&file, &[b"edit", path]);
     }
@@ -944,7 +944,7 @@ pub fn edit_file(path: &[u8]) {
 /// Start /bin/view on `path` (a picture from Files); nothing happens when
 /// the program is missing or all program slots are taken.
 pub fn view_picture(path: &[u8]) {
-    use crate::console::unix::{resolve, Path};
+    use crate::path::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/view") {
         let _ = crate::user::launch(&file, &[b"view", path]);
     }
@@ -952,7 +952,7 @@ pub fn view_picture(path: &[u8]) {
 
 /// Start /bin/media on `path` (a WAV or MOD file from Files).
 pub fn play_media(path: &[u8]) {
-    use crate::console::unix::{resolve, Path};
+    use crate::path::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/media") {
         let _ = crate::user::launch(&file, &[b"media", path]);
     }
@@ -960,7 +960,7 @@ pub fn play_media(path: &[u8]) {
 
 /// Start /bin/wander on `path` (a local HTML page from Files).
 pub fn open_wander(path: &[u8]) {
-    use crate::console::unix::{resolve, Path};
+    use crate::path::{resolve, Path};
     if let Some(file) = resolve(&Path::ROOT, b"/bin/wander") {
         let _ = crate::user::launch(&file, &[b"wander", path]);
     }

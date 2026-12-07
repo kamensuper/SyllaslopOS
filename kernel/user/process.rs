@@ -18,8 +18,9 @@ use super::elf;
 use super::errno::*;
 use super::memory::{bytes, Frames, Page, Space, NO_EXEC, PAGE, USER, WRITABLE};
 use super::nr;
+use super::slots::{self, BSP_OWNER, FREE_OWNER};
 use super::{Outcome, Ran};
-use crate::console::unix::{self, Path};
+use crate::path::{self, Path};
 use crate::interrupts::{self, Frame, USER_CODE, USER_DATA};
 use crate::storage::{self, Entry, Error};
 
@@ -257,12 +258,10 @@ extern "C" {
 }
 
 /// Who holds each slot: FREE_OWNER (nobody: the BSP's pump or an AP may
-/// take it), BSP_OWNER (the pump is working on it) or the index of the AP
-/// running it. Taken with compare_exchange (Acquire), given back with a
-/// Release store, so slot contents move safely between CPUs.
+/// take it), BSP_OWNER (the boot CPU is working on it or still building
+/// the program in it) or the index of the AP running it. The rules are in
+/// `slots`.
 static OWNER: [AtomicU8; MAX] = [const { AtomicU8::new(FREE_OWNER) }; MAX];
-const FREE_OWNER: u8 = 0;
-const BSP_OWNER: u8 = 0xfe;
 /// kill() of a slot an AP holds: the pump frees it once it gets it back.
 static KILLED: [AtomicBool; MAX] = [const { AtomicBool::new(false) }; MAX];
 /// Programs run on the APs (and the BSP only serves their system calls).
@@ -276,11 +275,31 @@ fn smp_on() -> bool {
 }
 
 fn take(slot: usize, who: u8) -> bool {
-    OWNER[slot].compare_exchange(FREE_OWNER, who, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    slots::take(&OWNER, slot, who)
 }
 
 fn give_back(slot: usize) {
-    OWNER[slot].store(FREE_OWNER, Ordering::Release);
+    slots::give_back(&OWNER, slot);
+}
+
+/// Take a Free slot for the boot CPU and keep it, so no AP can look at the
+/// program being built there until `publish`. None: every slot is in use.
+fn claim() -> Option<usize> {
+    // SAFETY: `slots::claim` asks only about a slot it holds for this CPU.
+    slots::claim(&OWNER, slots::CLAIM_PASSES, |slot| unsafe { proc_slot(slot) }.state == State::Free)
+}
+
+/// Let the pump and the APs run the program `create` built in `slot`.
+/// Everything its first instruction can depend on (parent, pipes, fds,
+/// group, quiet) must be set before this.
+fn publish(slot: usize) {
+    give_back(slot);
+}
+
+/// Free a slot `create` returned that will never be published.
+fn discard(slot: usize) {
+    release(slot, false);
+    give_back(slot);
 }
 
 /// An AP's life once it has checked in: wait until programs may run here,
@@ -908,7 +927,13 @@ fn fast_call(p: &mut Process, f: &mut Frame) -> Option<i64> {
     }
 }
 
+/// Every system call but the few in `fast_call`. It runs on the boot CPU
+/// only: the tables it reaches (files, pipes, exits, windows, the frame
+/// pool, storage) have no lock, and that rule is all that serialises them.
+/// An AP forwards its calls here through `syllaslop_syscall` and `pump`.
 fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
+    // A failure is a kernel bug, so it goes to the crash screen.
+    assert!(crate::smp::cpu() == 0, "system call dispatched off the boot CPU");
     let (a, b, c) = (f.rdi, f.rsi, f.rdx);
     // fd 0 / fd 1 redirected to a file act as that file's descriptor.
     // fd 2 sent where fd 1 goes (2>&1) is fd 1 from here on.
@@ -1037,7 +1062,7 @@ fn dispatch(p: &mut Process, f: &mut Frame) -> i64 {
                 Ok(path) => path,
                 Err(e) => return e,
             };
-            match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+            match storage::with_fs(|fs| path::canonical(fs, &path)) {
                 None => -EIO,
                 Some(Err(e)) => errno_of(e),
                 Some(Ok((_, e))) if !e.dir => -ENOTDIR,
@@ -1480,7 +1505,7 @@ fn user_path(p: &Process, va: u64) -> Result<Path, i64> {
     let Some(text) = p.space.read_c_string(va, &mut buf) else {
         return Err(-EFAULT);
     };
-    unix::resolve(&p.cwd, text).ok_or(-ENAMETOOLONG)
+    path::resolve(&p.cwd, text).ok_or(-ENAMETOOLONG)
 }
 
 fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
@@ -1495,7 +1520,7 @@ fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
         if flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
             return -EINVAL;
         }
-        let entry = match storage::with_fs(|fs| unix::canonical(fs, &path)) {
+        let entry = match storage::with_fs(|fs| path::canonical(fs, &path)) {
             None => return -EIO,
             Some(Err(e)) => return errno_of(e),
             Some(Ok((_, e))) if e.dir => return -EISDIR,
@@ -1509,7 +1534,7 @@ fn open(p: &mut Process, va: u64, flags: u64) -> i64 {
         return -ENAMETOOLONG;
     }
     let found = storage::with_fs(|fs| -> Result<(Entry, Option<Entry>), Error> {
-        let (_, dir) = unix::canonical(fs, &path.parent())?;
+        let (_, dir) = path::canonical(fs, &path.parent())?;
         if !dir.dir {
             return Err(Error::NotADirectory);
         }
@@ -1689,7 +1714,7 @@ fn load(p: &mut Process, f: &mut Frames, program: &Path, args: &[&[u8]]) -> Resu
     let nx = no_exec();
     let stack_bottom = STACK_TOP - STACK_PAGES * PAGE;
     let image = storage::with_fs(|fs| -> Result<elf::Image, &'static str> {
-        let (_, e) = unix::canonical(fs, program).map_err(|e| e.message())?;
+        let (_, e) = path::canonical(fs, program).map_err(|e| e.message())?;
         if e.dir {
             return Err("is a folder");
         }
@@ -1738,13 +1763,20 @@ fn load(p: &mut Process, f: &mut Frames, program: &Path, args: &[&[u8]]) -> Resu
     Ok(())
 }
 
-/// Set up a program in a free slot; returns its slot.
+/// Set up a program in a free slot; returns its slot, still held by the
+/// boot CPU. The caller finishes it and then calls `publish` (or
+/// `discard`): until then neither the pump nor an AP can run it.
 fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool) -> Result<usize, &'static str> {
     let f = frames().ok_or("no memory for programs")?;
-    let slot = procs().iter().position(|p| p.state == State::Free).ok_or("too many programs running")?;
-    let p = &mut procs()[slot];
+    let slot = claim().ok_or("too many programs running")?;
+    // SAFETY: `claim` took `OWNER[slot]` for this CPU.
+    let p = unsafe { proc_slot(slot) };
     *p = Process::EMPTY;
-    p.space = Space::new(f).ok_or("out of memory")?;
+    let Some(space) = Space::new(f) else {
+        give_back(slot);
+        return Err("out of memory");
+    };
+    p.space = space;
     p.cwd = cwd;
     p.owner = owner;
     p.background = background;
@@ -1752,7 +1784,8 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     let n = name.len().min(32);
     p.name[..n].copy_from_slice(&name[..n]);
     p.name_len = n;
-    // SAFETY: one CPU.
+    // SAFETY: boot CPU only: programs are created by the desktop or
+    // console loop, or by `dispatch`.
     p.pid = unsafe {
         let pid = NEXT_PID;
         NEXT_PID += 1;
@@ -1768,11 +1801,12 @@ fn create(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: bool
     if let Err(e) = load(p, f, program, args) {
         p.space.destroy(f);
         p.state = State::Free;
+        give_back(slot);
         return Err(e);
     }
     p.state = State::Runnable;
+    // Nothing can have marked it since `claim`: only the boot CPU kills.
     KILLED[slot].store(false, Ordering::Relaxed);
-    give_back(slot); // publish the new slot to the APs
     Ok(slot)
 }
 
@@ -1828,7 +1862,9 @@ pub fn spawn(cwd: Path, program: &Path, args: &[&[u8]], owner: u8, background: b
     init_preemption();
     start_aps();
     let slot = create(cwd, program, args, owner, background)?;
-    Ok(procs()[slot].pid)
+    let pid = procs()[slot].pid;
+    publish(slot);
+    Ok(pid)
 }
 
 /// Start `program` for the desktop (a launcher or Dock entry): in `/`,
@@ -1838,7 +1874,9 @@ pub fn launch(program: &Path, args: &[&[u8]]) -> Result<u32, &'static str> {
     start_aps();
     let slot = create(Path::ROOT, program, args, 0, true)?;
     procs()[slot].quiet = true;
-    Ok(procs()[slot].pid)
+    let pid = procs()[slot].pid;
+    publish(slot);
+    Ok(pid)
 }
 
 /// Start the programs of a pipeline at once, each one's output piped
@@ -1884,7 +1922,7 @@ pub fn spawn_pipeline(
     }
     if let Some(e) = fail {
         for &slot in &slots[..made] {
-            release(slot, false);
+            discard(slot);
         }
         return Err(e);
     }
@@ -1894,7 +1932,12 @@ pub fn spawn_pipeline(
         procs()[slot].quiet = true;
     }
     procs()[slots[made - 1]].quiet = false;
-    Ok(procs()[slots[made - 1]].pid)
+    let pid = procs()[slots[made - 1]].pid;
+    // Only now, with every pipe wired, may any stage run.
+    for &slot in &slots[..made] {
+        publish(slot);
+    }
+    Ok(pid)
 }
 
 /// Give the programs about `budget_ms` of CPU, round robin, and report
@@ -2042,7 +2085,9 @@ fn spawn_child(p: &mut Process, path: u64, argv: u64, argc: u64, io: u64) -> i64
                     next += 1;
                 }
             }
-            i64::from(c.pid)
+            let pid = c.pid;
+            publish(slot);
+            i64::from(pid)
         }
         Err(_) => -ENOENT,
     }
@@ -2287,6 +2332,8 @@ pub fn run(
     if is_async() {
         init_preemption();
     }
+    // The slot stays held by the boot CPU for the whole run: it is stepped
+    // here and nowhere else.
     let slot = create(cwd, program, args, 255, false)?;
     // SAFETY: one CPU; cleared below before `stdin` goes away.
     unsafe { SYNC_IN = (stdin.as_ptr() as usize, stdin.len(), 0) };
@@ -2308,5 +2355,6 @@ pub fn run(
     let p = &procs()[slot];
     let ran = Ran { pid: p.pid, outcome, message: p.message, len: p.message_len };
     release(slot, matches!(outcome, Outcome::Exited(_)));
+    give_back(slot);
     Ok(ran)
 }

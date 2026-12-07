@@ -52,14 +52,21 @@ the Terminal's `cpu` shows the count. Checked in QEMU with -smp 1, 2, 4.
   loops: take a Runnable slot, run it until the timer, a system call or a
   fault takes it back, give it back; `sti; hlt` when there is nothing.
 - Slot ownership: one atomic per slot, FREE (anyone may take it), the
-  BSP's pump, or the AP running it; taken with compare_exchange (Acquire),
-  given back with a Release store, so the slot moves safely between CPUs.
+  BSP (its pump, or a program it is still building), or the AP running it;
+  taken with compare_exchange (Acquire), given back with a Release store,
+  so the slot moves safely between CPUs. The rules are in
+  `kernel/user/slots.rs`, with host tests.
+- A new program's slot is taken for the BSP before anything is written to
+  it (`claim`) and stays held until its parent, pipes, descriptors, group
+  and quiet flag are set (`publish`), so no AP can start a half-built
+  program. A program run by `run` is held by the BSP until it ends.
 - System calls made on an AP are forwarded: the AP saves the frame, marks
   the slot Syscall and gives it back. The BSP's pump serves it with
   `dispatch` behind an escape point (`syllaslop_call_escape`), so a call
   that parks or exits lands back in the pump, as it does on one CPU. The
   kernel's tables (files, pipes, windows, storage) are only ever touched
-  by the BSP. User memory is read and written by walking the process's
+  by the BSP: `dispatch` asserts it runs on CPU 0, and a failure is a
+  kernel panic. User memory is read and written by walking the process's
   page tables in software, so the BSP can serve any process.
 - Faults on an AP mark the slot Faulted; the BSP reports and frees it.
   `kill` of a slot an AP holds is deferred until it comes back.
